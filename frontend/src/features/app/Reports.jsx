@@ -27,6 +27,60 @@ function monthShort(key) {
   return MONTHS_ID[m - 1] || key;
 }
 
+// L-65/C-11 (KP-34 "keduanya"): rombongan N unit = 1 TRANSAKSI; unit (dokumen booking) tetap basis utilisasi.
+function TxnVsUnits({ tvu }) {
+  if (!tvu) return null;
+  const rows = [
+    { key: "single", label: "Booking tunggal", part: tvu.single || {} },
+    { key: "group", label: "Booking grup (multi-unit)", part: tvu.group || {} },
+  ];
+  return (
+    <section className="section-card" data-testid="reports-txn-units">
+      <div className="section-head">
+        <div className="flex items-center gap-2"><Route size={16} className="text-[#007AFF]" /><h2>Transaksi vs Unit</h2></div>
+        <span className="text-[11.5px] text-[#6B6B73]">Berangkat pada periode ini, tanpa yang dibatalkan</span>
+      </div>
+      <div className="section-body">
+        {!tvu.units ? (
+          <p className="py-6 text-center text-[13px] text-[#6B6B73]" data-testid="reports-txn-units-empty">Belum ada booking pada periode ini.</p>
+        ) : (
+          <div className="overflow-x-auto rounded-[12px] border border-[#EFF0F2]">
+            <table className="w-full text-[12.5px]">
+              <thead className="bg-[#FAFAFB] text-[10px] uppercase tracking-wide text-[#6B6B73]">
+                <tr><th className="px-3 py-2 text-left">Jenis</th><th className="px-3 py-2 text-right">Transaksi</th>
+                  <th className="px-3 py-2 text-right">Unit</th><th className="px-3 py-2 text-right">Nilai</th></tr>
+              </thead>
+              <tbody className="divide-y divide-[#F2F2F5]">
+                {rows.map((r) => (
+                  <tr key={r.key} data-testid={`reports-txn-${r.key}`}>
+                    <td className="px-3 py-2 text-[#3C3C43]">{r.label}</td>
+                    <td className="px-3 py-2 text-right font-semibold tabular-nums">{formatQty(r.part.transactions || 0)}</td>
+                    <td className="px-3 py-2 text-right tabular-nums">{formatQty(r.part.units || 0)}</td>
+                    <td className="px-3 py-2 text-right tabular-nums">{formatCurrency(r.part.value || 0)}</td>
+                  </tr>
+                ))}
+                <tr className="bg-[#FAFAFB] font-bold" data-testid="reports-txn-total">
+                  <td className="px-3 py-2">Total</td>
+                  <td className="px-3 py-2 text-right tabular-nums">{formatQty(tvu.transactions)}</td>
+                  <td className="px-3 py-2 text-right tabular-nums">{formatQty(tvu.units)}</td>
+                  <td className="px-3 py-2 text-right tabular-nums">{formatCurrency(tvu.value)}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        )}
+        {tvu.units ? (
+          <p className="mt-2 text-[11.5px] text-[#6B6B73]">
+            Rata-rata {formatQty(tvu.avg_units_per_group || 0)} unit per transaksi grup · {formatQty(tvu.group_unit_share_pct || 0)}% unit
+            berasal dari booking grup · rata-rata nilai per transaksi {formatCurrency(tvu.avg_value_per_transaction || 0)}.
+            Jumlah pesanan, RFM, dan konversi iklan dihitung per transaksi; utilisasi armada per unit.
+          </p>
+        ) : null}
+      </div>
+    </section>
+  );
+}
+
 function Kpi({ icon: Icon, label, value, color }) {
   return (
     <div className="kpi-card" data-testid={`rep-kpi-${label}`}>
@@ -215,7 +269,13 @@ export default function Reports() {
                 {statuses.map((b) => (
                   <div key={b.status} className="flex items-center justify-between rounded-[10px] border border-[#F2F2F5] px-3 py-2.5">
                     <StatusPill value={b.status} tone={STATUS_TONE[b.status] || "neutral"} />
-                    <span className="text-[14px] font-bold tabular-nums text-[#1C1C1E]">{formatQty(b.count)}</span>
+                    <span className="text-right">
+                      <span className="text-[14px] font-bold tabular-nums text-[#1C1C1E]">{formatQty(b.count)}</span>
+                      <span className="ml-1 text-[11.5px] text-[#6B6B73]">unit</span>
+                      {b.transactions != null && b.transactions !== b.count ? (
+                        <span className="block text-[11px] text-[#6B6B73]" data-testid={`reports-status-txn-${b.status}`}>{formatQty(b.transactions)} transaksi</span>
+                      ) : null}
+                    </span>
                   </div>
                 ))}
               </div>
@@ -265,6 +325,8 @@ export default function Reports() {
           </div>
         </section>
       </div>
+
+      <TxnVsUnits tvu={data.transactions_vs_units} />
 
       <section className="section-card" data-testid="reports-payroll">
         <div className="section-head">

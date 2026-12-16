@@ -1,11 +1,12 @@
 // BookingGroupDetail — satu transaksi multi-unit (GRP-xxxx): ringkasan TURUNAN dari unit (server), daftar unit,
 // pembayaran grup + alokasinya (titipan, PPh 23, kwitansi per penerimaan), invoice grup, batal sebagian dengan
-// PRATINJAU (denda → realokasi → refund), jadwal ulang subset, bukti transfer grup, tautan status publik.
+// PRATINJAU (denda → realokasi → refund), jadwal ulang subset, bukti transfer grup, tautan status publik,
+// perpanjang batas hold semua unit serentak, peringatan pembayaran ganda (lunak — tidak memblokir).
 import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { toast } from "sonner";
 import {
-  ArrowLeft, Ban, CalendarClock, Copy, FileText, Link2, Loader2, Receipt, Send, Users, Wallet,
+  AlertTriangle, ArrowLeft, Ban, CalendarClock, Copy, FileText, Hourglass, Link2, Loader2, Receipt, Send, Users, Wallet,
 } from "lucide-react";
 import apiClient from "@/services/apiClient";
 import { useResource } from "@/hooks/useResource";
@@ -23,6 +24,7 @@ const METHODS = [{ v: "transfer", l: "Transfer" }, { v: "cash", l: "Tunai" }, { 
 const LINE_TYPE = { dp: "DP", settlement: "pelunasan", realokasi: "realokasi", refund: "refund" };
 const KIND_LABEL = { receipt: "Penerimaan", refund: "Pengembalian", reallocation: "Realokasi antar-unit" };
 const INV_KIND = [{ v: "dp", l: "DP grup" }, { v: "settlement", l: "Pelunasan" }, { v: "full", l: "Tagihan penuh" }];
+const EXTEND_HOURS = [6, 12, 24, 48, 72];
 const newKey = () => (crypto?.randomUUID?.() || `grp-${Date.now()}-${Math.random()}`);
 const err = (e, fb) => toast.error(e?.response?.data?.detail || fb);
 const wib = (v) => (v ? `${v.length === 16 ? `${v}:00` : v}+07:00` : "");
@@ -72,13 +74,15 @@ function GroupPaymentDialog({ open, onOpenChange, group, onSaved }) {
   useEffect(() => {
     if (!open || !(Number(f.amount) > 0) || !group?.id) { setPreview(null); return undefined; }
     const t = setTimeout(() => {
-      apiClient.post(`/booking-groups/${group.id}/payments/preview`, { amount: Number(f.amount) })
+      apiClient.post(`/booking-groups/${group.id}/payments/preview`,
+        { amount: Number(f.amount), paid_at: f.paid_at ? wib(f.paid_at) : null })
         .then(({ data }) => setPreview(data)).catch(() => setPreview(null));
     }, 300);
     return () => clearTimeout(t);
-  }, [open, f.amount, group?.id]);
+  }, [open, f.amount, f.paid_at, group?.id]);
 
   const over = preview && preview.unplaced > 0;
+  const dups = preview?.possible_duplicates || [];
   const submit = async () => {
     setSaving(true);
     try {
@@ -88,6 +92,7 @@ function GroupPaymentDialog({ open, onOpenChange, group, onSaved }) {
       const { data } = await apiClient.post(`/booking-groups/${group.id}/payments`, body);
       toast.success(data.confirmed_units ? `Pembayaran tercatat · ${data.confirmed_units} unit dikonfirmasi`
         : data.unapplied_amount > 0 ? `Tercatat · titipan ${formatCurrency(data.unapplied_amount)}` : "Pembayaran grup tercatat");
+      if (data.possible_duplicate) toast.warning("Kemungkinan pembayaran ganda — cocokkan dengan mutasi bank (tidak diblokir)");
       onOpenChange(false); onSaved();
     } catch (e) { err(e, "Gagal mencatat pembayaran grup"); } finally { setSaving(false); }
   };
@@ -138,6 +143,17 @@ function GroupPaymentDialog({ open, onOpenChange, group, onSaved }) {
                     Catat sebagai <b>titipan</b> — nanti dialokasikan atau dikembalikan.</span>
                 </label>
               ) : null}
+            </div>
+          ) : null}
+          {dups.length ? (
+            <div className="flex gap-2 rounded-lg border border-[#FFE1B3] bg-[#FFF7EA] px-3 py-2 text-[12px] text-[#8C4A00]" data-testid="gp-duplicate-warning">
+              <AlertTriangle size={14} className="mt-0.5 flex-shrink-0" />
+              <span>
+                Kemungkinan <b>pembayaran ganda</b>: sudah ada {dups.length} penerimaan {formatCurrency(Number(f.amount))} pada tanggal
+                transfer yang sama / baru saja dicatat
+                ({dups.map((d) => `${formatDateTime(d.paid_at)}${d.receipt_no ? ` · ${d.receipt_no}` : ""}`).join("; ")}).
+                Cocokkan dengan mutasi bank. Tetap bisa disimpan bila memang transfer terpisah.
+              </span>
             </div>
           ) : null}
         </div>
@@ -304,6 +320,55 @@ function RescheduleDialog({ open, onOpenChange, group, onSaved }) {
   );
 }
 
+function ExtendHoldDialog({ open, onOpenChange, group, onSaved }) {
+  const [f, setF] = useState({ hours: "24", until: "", reason: "", key: "" });
+  const [saving, setSaving] = useState(false);
+  useEffect(() => { if (open) setF({ hours: "24", until: "", reason: "", key: newKey() }); }, [open]);
+  const holds = (group?.bookings || []).filter((b) => b.status === "hold").length;
+  const submit = async () => {
+    setSaving(true);
+    try {
+      const body = { reason: f.reason, idempotency_key: f.key,
+        ...(f.hours === "custom" ? { hold_expires_at: wib(f.until) } : { hours: Number(f.hours) }) };
+      const { data } = await apiClient.post(`/booking-groups/${group.id}/extend-hold`, body);
+      toast.success(`Batas hold ${holds} unit diperpanjang sampai ${formatDateTime(data.hold_expires_at)}`);
+      onOpenChange(false); onSaved();
+    } catch (e) { err(e, "Gagal memperpanjang hold"); } finally { setSaving(false); }
+  };
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-md" data-testid="group-extend-hold-dialog">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2"><Hourglass size={18} /> Perpanjang Batas Hold</DialogTitle>
+          <DialogDescription>
+            Semua {holds} unit hold diperpanjang bersama (satu batas untuk satu transaksi). Batas sekarang {formatDateTime(group?.hold_expires_at)}.
+            Pelanggan menerima satu WhatsApp. Maks. 7 hari dan sebelum unit pertama berangkat.
+          </DialogDescription>
+        </DialogHeader>
+        <div className="space-y-2">
+          <Select value={f.hours} onValueChange={(v) => setF((c) => ({ ...c, hours: v }))}>
+            <SelectTrigger data-testid="geh-hours"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              {EXTEND_HOURS.map((h) => <SelectItem key={h} value={String(h)}>+{h} jam</SelectItem>)}
+              <SelectItem value="custom">Pilih tanggal &amp; jam (WIB)</SelectItem>
+            </SelectContent>
+          </Select>
+          {f.hours === "custom" ? (
+            <Input type="datetime-local" value={f.until} onChange={(e) => setF((c) => ({ ...c, until: e.target.value }))} data-testid="geh-until" />
+          ) : null}
+          <Input value={f.reason} onChange={(e) => setF((c) => ({ ...c, reason: e.target.value }))} placeholder="Alasan (mis. pelanggan minta waktu transfer)" data-testid="geh-reason" />
+        </div>
+        <DialogFooter className="mt-2">
+          <button className="secondary-button" onClick={() => onOpenChange(false)}>Kembali</button>
+          <button className="primary-button" disabled={saving || (f.hours === "custom" && !f.until)} onClick={submit} data-testid="geh-submit">
+            {saving ? <Loader2 size={14} className="animate-spin" /> : null} Perpanjang
+          </button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 function CancelGroupDialog({ open, onOpenChange, group, onSaved }) {
   const [reason, setReason] = useState("");
   const [saving, setSaving] = useState(false);
@@ -351,6 +416,9 @@ function PaymentRow({ g, p, reload }) {
           {p.receipt_no ? <span className="ml-1 text-[#6B6B73]">· {p.receipt_no}</span> : null}
           {p.stamp_duty_required ? <span className="ml-1 status-pill tone-warning" title="Perlu dikonfirmasi ke konsultan">wajib meterai</span> : null}
           {titip > 0 ? <span className="ml-1 status-pill tone-info">titipan {formatCurrency(titip)}</span> : null}
+          {p.possible_duplicate ? (
+            <span className="ml-1 status-pill tone-warning" title={p.possible_duplicate.reason} data-testid={`gp-dup-${p.id}`}>kemungkinan ganda</span>
+          ) : null}
           {p.withholding ? <span className="ml-1 status-pill tone-neutral">PPh 23 {formatCurrency(p.withholding.amount)} ({p.withholding.status})</span> : null}
         </span>
         <b className="tabular-nums">{formatCurrency(p.amount)}</b>
@@ -446,6 +514,7 @@ export default function BookingGroupDetail() {
         {!legacy ? (
           <div className="flex flex-wrap gap-2">
             {live ? <button className="secondary-button" onClick={() => copyLink(false)} data-testid="group-public-link"><Link2 size={14} /> Tautan status</button> : null}
+            {s.status === "hold" ? <button className="secondary-button" onClick={() => setDlg("extend-hold")} data-testid="group-extend-hold-open"><Hourglass size={14} /> Perpanjang hold</button> : null}
             {live ? <button className="secondary-button" onClick={() => setDlg("reschedule")} data-testid="group-reschedule-open"><CalendarClock size={14} /> Jadwal ulang</button> : null}
             {live ? <button className="secondary-button !text-[#A8221A]" onClick={() => setDlg("cancel-units")} data-testid="group-cancel-units-open"><Ban size={14} /> Batalkan unit</button> : null}
             {!anyMoney && ["hold", "confirmed"].includes(s.status) ? <button className="secondary-button !text-[#A8221A]" onClick={() => setDlg("cancel")} data-testid="group-cancel-open"><Ban size={14} /> Batalkan grup</button> : null}
@@ -471,7 +540,8 @@ export default function BookingGroupDetail() {
       </div>
       {s.status === "hold" ? (
         <div className="rounded-lg border border-[#B9D5FF] bg-[#EAF2FF] px-3 py-2 text-[12.5px] text-[#0A5BD3]" data-testid="group-hold-note">
-          Unit dikunci sampai {formatDateTime(g.hold_expires_at)}. Semua unit dikonfirmasi serentak setelah DP grup ({formatCurrency(s.dp_required)}) lunas.
+          Unit dikunci sampai {formatDateTime(g.hold_expires_at)}
+          {(g.hold_extensions || []).length ? ` (diperpanjang ${g.hold_extensions.length}×)` : ""}. Semua unit dikonfirmasi serentak setelah DP grup ({formatCurrency(s.dp_required)}) lunas.
         </div>
       ) : null}
       {s.withholding_total > 0 ? (
@@ -590,6 +660,7 @@ export default function BookingGroupDetail() {
       <CancelUnitsDialog open={dlg === "cancel-units"} onOpenChange={close} group={g} onSaved={reload} />
       <RescheduleDialog open={dlg === "reschedule"} onOpenChange={close} group={g} onSaved={reload} />
       <CancelGroupDialog open={dlg === "cancel"} onOpenChange={close} group={g} onSaved={reload} />
+      <ExtendHoldDialog open={dlg === "extend-hold"} onOpenChange={close} group={g} onSaved={reload} />
     </div>
   );
 }

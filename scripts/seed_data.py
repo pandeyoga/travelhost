@@ -103,7 +103,7 @@ async def run():
                    # yatim (fee sopir & pencairan menunjuk sopir/trip yang sudah lenyap, grup booking tanpa
                    # anak, kunci/riwayat login lama, sentuhan iklan & lead platform demo, hasil pemantauan
                    # integritas & kunci idempotensi milik data lama).
-                   "driver_fee_entries", "driver_withdrawals", "booking_groups", "group_payments",
+                   "driver_fee_entries", "driver_withdrawals", "booking_groups", "group_payments", "group_ops",
                    "booking_locks", "login_failures", "ad_touches", "ads_sync_runs", "audience_syncs",
                    "platform_leads", "ga4_identities", "integrity_runs"]
     # Aset PRIVAT (bukti transfer & bukti pencairan) milik transaksi yang dihapus di atas: dokumen &

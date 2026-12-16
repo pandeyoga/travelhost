@@ -11,6 +11,7 @@
   POST /{id}/invoices                                       invoice grup (H-07; PDF/kirim WA lewat /api/invoices/{id}/…)
   POST /{id}/cancel-units/preview · /cancel-units           batal sebagian: denda → realokasi → refund (H-10)
   POST /{id}/reschedule/preview · /reschedule               jadwal ulang subset unit (H-14)
+  POST /{id}/extend-hold                                    perpanjang batas hold SEMUA unit hold serentak (satu WA)
   POST /{id}/cancel                                         batal seluruh unit (hanya bila belum ada uang)
   GET  /{id}/public-link · POST /{id}/public-link/rotate    tautan halaman status publik grup (H-11)
   POST /{id}/proofs/{pid}/verify · /reject                  verifikasi bukti transfer grup (H-11)
@@ -22,9 +23,9 @@ from fastapi.responses import Response
 
 from db import get_db
 from dependencies import require_role
-from schemas import (GroupAvailabilityRequest, GroupBookingCreate, GroupCancel, GroupCancelUnits, GroupInvoiceCreate,
-                     GroupPaymentCreate, GroupPaymentPreview, GroupProofReject, GroupProofVerify, GroupReschedule,
-                     GroupUnappliedApply, GroupUnappliedRefund, GroupWithholding)
+from schemas import (GroupAvailabilityRequest, GroupBookingCreate, GroupCancel, GroupCancelUnits, GroupExtendHold,
+                     GroupInvoiceCreate, GroupPaymentCreate, GroupPaymentPreview, GroupProofReject, GroupProofVerify,
+                     GroupReschedule, GroupUnappliedApply, GroupUnappliedRefund, GroupWithholding)
 from services import booking_groups as grp
 from services import group_docs as gdocs
 from services import group_ops as gops
@@ -63,7 +64,7 @@ async def get_booking_group(group_id: str, user=Depends(MANAGER)):
 
 @router.post("/booking-groups/{group_id}/payments/preview")
 async def preview_group_payment(group_id: str, body: GroupPaymentPreview, user=Depends(MANAGER)):
-    return await grp.preview_payment(get_db(), group_id, body.amount)
+    return await grp.preview_payment(get_db(), group_id, body.amount, body.paid_at)
 
 
 @router.post("/booking-groups/{group_id}/payments")
@@ -130,6 +131,11 @@ async def preview_reschedule_group(group_id: str, body: GroupReschedule, user=De
 @router.post("/booking-groups/{group_id}/reschedule")
 async def reschedule_group(group_id: str, body: GroupReschedule, user=Depends(MANAGER)):
     return await gops.reschedule_units(get_db(), group_id, body, user)
+
+
+@router.post("/booking-groups/{group_id}/extend-hold")
+async def extend_group_hold(group_id: str, body: GroupExtendHold, user=Depends(MANAGER)):
+    return await grp.extend_hold(get_db(), group_id, body, user)
 
 
 @router.post("/booking-groups/{group_id}/cancel")

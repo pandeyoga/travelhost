@@ -54,7 +54,7 @@ jobs:
           DB_NAME: ci_static
         run: |
           set -e
-          for g in verify_numeric_bounds verify_reservation_locks verify_rbac_guards verify_guardrail_registry \
+          for g in verify_numeric_bounds verify_reservation_locks verify_group_writers verify_rbac_guards verify_guardrail_registry \
                    verify_auth_coverage verify_effort_quality verify_conversion_hooks verify_ads_write_safety \
                    verify_audience_consent verify_secret_exposure verify_landing_contract verify_media_safety \
                    verify_media_unified verify_price_master verify_theme_contrast \

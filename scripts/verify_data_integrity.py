@@ -19,6 +19,11 @@ Invarian domain (lihat docs/03_DATA_MODEL.md §3 & memory/INVARIANTS.md):
   INV-26 armada on_trip ⇔ ada trip aktif; trip DIMULAI ⇒ armada on_trip (trip standby TIDAK
          menuntut on_trip — armada baru ditandai saat berangkat)
   INV-27 tak ada invoice terbuka untuk booking batal (selain invoice denda)
+  INV-G1..G16 booking MULTI-UNIT (grup GRP-xxxx, audit H-20): anak = unit_count, (group_id, group_index)
+         unik, Σ baris + titipan = nominal, realokasi Σ=0, hold seragam, gerbang DP serentak, invoice
+         grup eksklusif, kas grup, sopir tak dobel, waktu ber-zona, Σ porsi paket = harga paket, operasi
+         macet — SSOT `backend/services/group_integrity.compute` (sama dgn pemantau terjadwal produksi),
+         + kepatuhan validator `$jsonSchema` koleksi grup.
 Usage:
   cd /app && python scripts/verify_data_integrity.py                       # DB dari env (gate seed)
   python scripts/verify_data_integrity.py --mongo-url URL --db NAMA --production [--json out.json]
@@ -398,6 +403,16 @@ async def layer_invariants(db):
     _report("INV-26 vehicle.status sinkron dgn trip aktif", stv, len(vehicles_all))
 
 
+async def layer_groups(db):
+    """INV-G (multi-unit). Grup kosong = lolos (DB tanpa grup tetap sah, termasuk mode seed)."""
+    print(f"\n{C}{B}L5 — Invarian booking multi-unit (INV-G, grup-spek §6){X}")
+    from services.group_integrity import LABELS, compute as group_checks
+    res = await group_checks(db, sample=None)  # semua temuan (bukan sampel) → jumlah di JSON akurat
+    for key, label in LABELS.items():
+        name = f"INV-{key} {label}" if key != "schema" else f"INV-G-SCHEMA {label}"
+        _report(name, res["samples"][key], res["groups_checked"])
+
+
 def _report(name, violations, total):
     FINDINGS.append({"check": name, "violations": len(violations), "samples": [str(v) for v in violations[:10]],
                      "checked": total})
@@ -417,6 +432,7 @@ async def run(json_out=None):
     try:
         await layer1(db)
         await layer_invariants(db)
+        await layer_groups(db)
     finally:
         client.close()
     print(f"\n{B}{'='*60}{X}\n  {G}PASS {results['pass']}{X} | {Y}WARN {results['warn']}{X} | {R}FAIL {results['fail']}{X}\n{B}{'='*60}{X}")

@@ -52,6 +52,8 @@ STUCK_MINUTES = 10
 EVENT_GRACE_MINUTES = 2
 OP_LEASE_SECONDS = 30
 OP_WAIT_SECONDS = 8.0
+DUP_RECENT_MINUTES = 30  # NH-03/NH-16: penerimaan bernominal sama yang dicatat ≤ 30 mnt lalu = calon ganda
+MAX_HOLD_EXTEND_HOURS = 168  # perpanjangan hold grup: maksimal 7 hari dari sekarang per perpanjangan
 FINANCE_GROUP, FINANCE_LEGACY = "group", "per_unit_legacy"
 _TZ_SUFFIX = re.compile(r"(Z|[+-]\d{2}:?\d{2})$")
 logger = logging.getLogger("travel_fleet.booking_groups")
@@ -572,13 +574,30 @@ def plan_allocation(amount: int, children: list, start_line: int = 1) -> tuple:
     return lines, left
 
 
-async def preview_payment(db, gid: str, amount) -> dict:
+async def preview_payment(db, gid: str, amount, paid_at=None) -> dict:
     g = await group_or_404(db, gid)
     kids = await _children(db, gid)
     lines, left = plan_allocation(money(amount), kids)
     s = derive_group(g, kids)
     return {"lines": lines, "unplaced": left, "unapplied_if_accepted": left,
-            "outstanding": s["outstanding"], "dp_outstanding": s["dp_outstanding"]}
+            "outstanding": s["outstanding"], "dp_outstanding": s["dp_outstanding"],
+            "possible_duplicates": await possible_duplicates(db, gid, money(amount), _bank_time(paid_at))}
+
+
+async def possible_duplicates(db, gid: str, amount: int, paid_at: str) -> list:
+    """Detektor duplikat LUNAK (NH-03/NH-16): penerimaan grup ini dengan nominal SAMA dan tanggal transfer
+    (WIB) sama ATAU dicatat ≤ DUP_RECENT_MINUTES lalu — mis. dua staf mencatat transfer yang sama dengan kunci
+    idempoten berbeda, atau bukti transfer diverifikasi padahal sudah dicatat manual. Hanya PERINGATAN:
+    dua transfer bernominal sama di hari yang sama bisa sah (cicilan tetap), jadi tidak pernah memblokir."""
+    if amount <= 0:
+        return []
+    recent = (datetime.now(timezone.utc) - timedelta(minutes=DUP_RECENT_MINUTES)).isoformat()
+    q = {"group_id": gid, "kind": "receipt", "amount": amount,
+         "$or": [{"business_date": wib_date(paid_at)}, {"recorded_at": {"$gte": recent}}]}
+    rows = await db.group_payments.find(q, {"_id": 0, "id": 1, "amount": 1, "method": 1, "paid_at": 1,
+                                             "business_date": 1, "recorded_at": 1, "bank_ref": 1, "proof_id": 1,
+                                             "receipt_no": 1, "state": 1}).sort("created_at", -1).to_list(10)
+    return safe_doc(rows)
 
 
 def _withholding(body, amount: int):
@@ -632,6 +651,7 @@ async def record_group_payment(db, gid: str, body, user, *, proof_id: str = None
                 return safe_doc(prior)
         kids = await _children(db, gid)
         lines, left = plan_allocation(amount, kids)
+        dups = await possible_duplicates(db, gid, amount, paid_at)
         if left > 0 and not getattr(body, "accept_unapplied", False):
             s = derive_group(g, kids)
             raise GroupError(
@@ -644,7 +664,11 @@ async def record_group_payment(db, gid: str, body, user, *, proof_id: str = None
               "bank_ref": (getattr(body, "bank_ref", "") or "")[:64], "proof_id": proof_id,
               "idempotency_key": idem, "recorded_by": (user or {}).get("id"),
               "paid_at": paid_at, "business_date": wib_date(paid_at), "recorded_at": now_iso(),
-              "receipt_no": None, "event_at": None, "created_at": now_iso()}
+              "receipt_no": None, "event_at": None, "created_at": now_iso(),
+              "possible_duplicate": ({"of": [d["id"] for d in dups], "at": now_iso(),
+                                      "reason": f"nominal {rp(amount)} sama dengan penerimaan tanggal transfer "
+                                                f"sama / dicatat ≤ {DUP_RECENT_MINUTES} menit lalu"}
+                                     if dups else None)}
         try:
             await db.group_payments.insert_one(dict(gp))
         except DuplicateKeyError:
@@ -689,6 +713,14 @@ async def _apply(db, g: dict, gp: dict, user, *, notify: bool = True) -> dict:
             "title": f"Titipan grup {g.get('code')}: {rp(fresh['unapplied_amount'])}",
             "body": "Uang diterima melebihi tagihan unit aktif (lebih bayar / transfer terlambat). Alokasikan "
                     "ke unit atau kembalikan (refund) dari halaman grup.",
+            "ref_type": "booking_group", "ref_id": g["id"], "scheduled_at": now_iso(), "target_role": "manager"})
+    if (fresh.get("possible_duplicate") or {}).get("of"):
+        from services.notifications import create_task
+        await create_task(db, f"group-dup:{gp['id']}", {
+            "type": "group_payment_duplicate",
+            "title": f"Kemungkinan pembayaran ganda grup {g.get('code')}: {rp(fresh['amount'])}",
+            "body": ("Nominal & tanggal transfer sama dengan penerimaan lain di grup ini. Cocokkan dengan mutasi "
+                     "bank; bila memang ganda, kembalikan kelebihannya (titipan/batal unit). Tidak diblokir."),
             "ref_type": "booking_group", "ref_id": g["id"], "scheduled_at": now_iso(), "target_role": "manager"})
     if notify:
         await deliver_payment_event(db, g, fresh)
@@ -923,6 +955,89 @@ async def cancel_group(db, gid: str, reason: str, user) -> dict:
     return await group_detail(db, gid)
 
 
+# ---------------------------------------------------------------- perpanjang batas hold grup
+
+async def extend_hold(db, gid: str, body, user) -> dict:
+    """Perpanjang batas hold SEMUA unit `hold` grup SERENTAK (INV-G6: satu batas untuk semua anak) di bawah
+    `active_op` (penyapu hold memegang kunci yang sama → tak bisa membatalkan di tengah perpanjangan).
+    Tulis: anak (CAS status hold) lalu grup (CAS nilai lama) + riwayat `hold_extensions`; kunci idempoten →
+    klik ganda = satu perpanjangan; satu WA `booking.hold_extended` per perpanjangan."""
+    key = (getattr(body, "idempotency_key", None) or "").strip() or None
+    reason = (getattr(body, "reason", "") or "").strip()[:200]
+    async with group_op(db, gid, "extend_hold"):
+        g = await group_or_404(db, gid)
+        require_finance_group(g)
+        if key and any(x.get("key") == key for x in g.get("hold_extensions") or []):
+            return await group_detail(db, gid)
+        kids = await _children(db, gid)
+        holds = [k for k in kids if k.get("status") == "hold"]
+        if not holds:
+            raise GroupError("Tidak ada unit hold — batas DP hanya bisa diperpanjang selama grup menunggu DP")
+        now = datetime.now(timezone.utc)
+        old_iso = g.get("hold_expires_at")
+        old = parse_iso(old_iso)
+        if getattr(body, "hold_expires_at", None):
+            new = parse_iso(aware_iso(body.hold_expires_at, "Batas hold baru"))
+        else:
+            hours = int(getattr(body, "hours", None) or 24)
+            if not 1 <= hours <= MAX_HOLD_EXTEND_HOURS:
+                raise GroupError(f"Perpanjangan 1–{MAX_HOLD_EXTEND_HOURS} jam")
+            new = max(old or now, now) + timedelta(hours=hours)
+        if new <= now:
+            raise GroupError("Batas hold baru harus di masa depan")
+        if old and new <= old:
+            raise GroupError("Batas hold baru harus setelah batas sekarang — gunakan Batalkan unit untuk mempercepat")
+        if new > now + timedelta(hours=MAX_HOLD_EXTEND_HOURS):
+            raise GroupError(f"Batas hold maksimal {MAX_HOLD_EXTEND_HOURS} jam dari sekarang")
+        starts = [parse_iso(k.get("start_datetime")) for k in holds if parse_iso(k.get("start_datetime"))]
+        if starts and new >= min(starts):
+            first = min(holds, key=lambda k: str(k.get("start_datetime") or ""))
+            raise GroupError(f"Batas hold tidak boleh melewati jadwal berangkat unit pertama ({first.get('code')})")
+        new_iso, ts = new.isoformat(), now_iso()
+        for k in holds:  # anak dulu: crash di sela → klik ulang (kunci sama) menghitung nilai yang sama
+            await db.bookings.update_one({"id": k["id"], "group_id": gid, "status": "hold"},
+                                         {"$set": {"hold_expires_at": new_iso, "hold_extended_at": ts}})
+        res = await db.booking_groups.update_one(
+            {"id": gid, "hold_expires_at": old_iso},
+            {"$set": {"hold_expires_at": new_iso, "updated_at": ts},
+             "$push": {"hold_extensions": {"key": key or new_id("hex"), "from": old_iso, "to": new_iso, "at": ts,
+                                           "by": (user or {}).get("id"), "by_name": (user or {}).get("name"),
+                                           "reason": reason}}})
+        if not res.modified_count:
+            raise GroupError("Batas hold grup baru saja berubah — muat ulang", status_code=409)
+        # Alarm "DP kurang & batas lewat" (expire_hold) sudah ditindaklanjuti → tutup & bebaskan kunci dedupe-nya
+        # agar batas BARU yang lewat lagi tetap memicu alarm (dulu kunci permanen per grup).
+        await db.notification_tasks.update_many(
+            {"dedupe_key": f"hold-partial-dp-group:{gid}"},
+            {"$set": {"status": "dismissed", "dedupe_key": f"hold-partial-dp-group:{gid}:diperpanjang:{ts}"}})
+        await record(db, actor=user, action="update", entity_type="booking_group", entity_id=gid,
+                     summary=(f"Perpanjang hold grup {g.get('code')} ({len(holds)} unit): "
+                              f"{old_iso or '-'} → {new_iso}" + (f" — {reason}" if reason else "")))
+        await _event_hold_extended(db, {**g, "hold_expires_at": new_iso}, kids)
+    return await group_detail(db, gid)
+
+
+async def _event_hold_extended(db, g: dict, kids: list) -> None:
+    from services.group_public import status_link
+    s = derive_group(g, kids)
+    url = await status_link(db, g)
+    await emit(db, "booking.hold_extended", {
+        "booking_id": kids[0]["id"], "group_id": g["id"], "code": g.get("code"),
+        "customer_name": g.get("customer_name"), "phone": await _customer_phone(db, g),
+        "vehicle_name": f"{s['active_units']} unit ({g.get('code')})", "hold_expires_at": g["hold_expires_at"],
+        "dp_amount": float(s["dp_outstanding"]), "start_datetime": s.get("start_datetime") or "",
+        "status_hint": (f"Unggah bukti transfer di halaman status grup: {url}" if url
+                        else "Kirim bukti transfer DP dengan membalas pesan ini."),
+    }, source="booking_groups", ref_type="booking_group", ref_id=g["id"],
+        dedupe_key=f"booking.hold_extended:group:{g['id']}:{g['hold_expires_at']}")
+
+
+async def link_quotation(db, gid: str, quotation_id: str) -> None:
+    """L-66: tautan grup ← penawaran asal. Satu-satunya penulis `booking_groups.quotation_id` (INV-GROUP-01:
+    koleksi grup hanya ditulis modul grup — dulu routers/quotations.py menulis langsung)."""
+    await db.booking_groups.update_one({"id": gid}, {"$set": {"quotation_id": quotation_id}})
+
+
 # ---------------------------------------------------------------- hold grup lewat batas (penyapu)
 
 async def expire_hold(db, gid: str) -> int:
@@ -1015,8 +1130,8 @@ async def availability_matrix(db, start: str, end: str) -> dict:
 # ---------------------------------------------------------------- WA per grup (H-12)
 
 DAMPED_EVENTS = ("payment.recorded", "booking.confirmed", "booking.cancelled", "booking.rescheduled",
-                 "booking.hold_expired", "booking.hold_created", "trip.assigned", "booking.departure_due",
-                 "trip.completed")
+                 "booking.hold_expired", "booking.hold_created", "booking.hold_extended", "trip.assigned",
+                 "booking.departure_due", "trip.completed")
 
 
 async def damp_target(db, event: dict):
@@ -1224,5 +1339,8 @@ async def ensure_indexes(db) -> None:
                                    partialFilterExpression={"group_id": {"$type": "string"}})
     await db.payment_proofs.create_index([("group_id", 1), ("status", 1)],
                                          partialFilterExpression={"group_id": {"$type": "string"}})
+    # H-20: validator koleksi `$jsonSchema` (bawaan moderate/warn — services.group_integrity).
+    from services.group_integrity import ensure_validators
+    await ensure_validators(db)
     # H-15: rombongan lama E20 → grup per_unit_legacy (idempoten; dipanggil saat startup).
     await migrate_legacy(db)

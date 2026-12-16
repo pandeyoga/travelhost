@@ -17,7 +17,7 @@
 2. Self-test (`selftest_*.py`) membuktikan penjaga MERAH saat bug disuntikkan; wajib ter-wire juga.
 3. Menghapus/melemahkan penjaga = keputusan eksplisit Owner, dicatat di commit — bukan diam-diam.
 
-## Registri penjaga (27 penjaga)
+## Registri penjaga (28 penjaga)
 | INV-ID | Invariant | Penjaga | Self-test |
 |---|---|---|---|
 | **INV-ADS-01** | Penulisan iklan wajib lewat pengaman (validate_only + PAUSED + konfirmasi) | `scripts/guardrails/verify_ads_write_safety.py` | — |
@@ -42,6 +42,7 @@
 | **INV-RBAC-06** | RBAC runtime: pintu modul + cakupan data per peran | `scripts/guardrails/verify_rbac_runtime.py` | — |
 | **INV-REF-01** | Referensi (FK) & pilihan (enum) dari luar wajib divalidasi server | `scripts/guardrails/verify_reference_integrity.py` | — |
 | **INV-RACE-01** | Reservasi armada/sopir wajib di-serial (vehicle_lock/driver_lock) | `scripts/guardrails/verify_reservation_locks.py` | — |
+| **INV-GROUP-01** | Penulis tunggal data multi-unit: koleksi grup hanya ditulis modul grup; penanda baris grup hanya `payments_core.post_group_line` | `scripts/guardrails/verify_group_writers.py` | self-test sintetis di dalam berkas |
 | **INV-SEC-02** | Rahasia integrasi & PII tidak bocor (respons, log, hardcode) | `scripts/guardrails/verify_secret_exposure.py` | — |
 | **INV-SET-01** | Tarif pricing/settings tervalidasi (tolak negatif/absurd/non-numerik) | `scripts/guardrails/verify_settings_bounds.py` | — |
 | **INV-REF-02** | Destinasi booking = relasi ke master destinations (bukan teks bebas) | `scripts/guardrails/verify_ssot_relations.py` | — |
@@ -75,6 +76,7 @@ TIDAK memperbaiki otomatis — audit L-80).
 | INV-25 | relasi (FK) sesuai **registri relasi tunggal** `backend/services/relations.py` | kebijakan `restrict` / `restrict_active` + snapshot; sama dgn penjaga hapus (tes `test_fix_infra.py`) dan `scripts/verify_schema.py` S2 |
 | INV-26 | armada `on_trip` ⇒ ada trip aktif; trip DIMULAI (to_pickup/on_trip) ⇒ armada `on_trip` (kecuali perawatan/nonaktif/terjual) | trip `standby` TIDAK menuntut `on_trip` (dulu positif palsu) |
 | INV-27 ★ | tak ada invoice terbuka (draft/sent/partial, bukan denda, tidak diarsip) untuk booking batal | |
+| INV-G1..G16 ★ | booking MULTI-UNIT (grup GRP-xxxx): anak = `unit_count`, `(group_id, group_index)` unik, Σ baris + titipan = nominal, realokasi Σ=0, hold seragam, gerbang DP serentak, invoice grup eksklusif, kas grup, paket, operasi macet + kepatuhan validator `$jsonSchema` | SSOT `backend/services/group_integrity.py` (spek `docs/audit/perbaikan/grup-spek.md` §6); validator koleksi bawaan `moderate`/`warn` (naikkan: `GROUP_VALIDATION_ACTION=error`, lihat `docs/audit/perbaikan/grup2.md`) |
 
 ## Migrasi data & proses
 - Migrasi data **berversi** di `backend/services/migrations.py`, dijalankan otomatis saat startup (fase

@@ -472,5 +472,6 @@ async def _convert_to_group(db, quo, vids, body, cust, origin, destination, star
     g = await create_group(db, GroupBookingCreate(
         customer_id=cust["id"], note=f"Dari penawaran {quo.get('number')}", require_dp=False, units=units,
         idempotency_key=f"quo:{quo['id']}"), user)
-    await db.booking_groups.update_one({"id": g["id"]}, {"$set": {"quotation_id": quo["id"]}})
+    from services.booking_groups import link_quotation
+    await link_quotation(db, g["id"], quo["id"])  # INV-GROUP-01: penulis koleksi grup = modul grup
     return g

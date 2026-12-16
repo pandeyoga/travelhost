@@ -241,6 +241,16 @@ class GroupPublicLookup(APIModel):
 
 class GroupPaymentPreview(APIModel):
     amount: float = Field(gt=0, le=10_000_000_000)
+    paid_at: Optional[str] = Field(default=None, max_length=40)  # tanggal transfer → detektor duplikat lunak
+
+
+class GroupExtendHold(APIModel):
+    """Perpanjang batas hold SEMUA unit hold grup serentak: `hours` dari batas sekarang (atau dari sekarang bila
+    sudah lewat) ATAU `hold_expires_at` absolut ber-zona. Maks. 168 jam dari sekarang & sebelum unit pertama berangkat."""
+    hours: Optional[int] = Field(default=None, ge=1, le=168)
+    hold_expires_at: Optional[str] = Field(default=None, max_length=40)
+    reason: Optional[str] = Field(default="", max_length=200)
+    idempotency_key: Optional[str] = Field(default=None, max_length=64)
 
 
 class GroupCancel(APIModel):

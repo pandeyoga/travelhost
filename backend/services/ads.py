@@ -58,6 +58,11 @@ def parse_lead_payload(provider, payload):
                                default=p.get("campaign_name") or "")).strip()[:160],
         "message": str(_first(src, "message", "notes", "pesan", default="")).strip()[:300],
         "destination": str(_first(src, "destination", "destinasi", default="")).strip()[:120],
+        # S-14: persetujuan promosi hanya bila form iklan memuat centang persetujuan EKSPLISIT
+        # (field kustom marketing_consent/consent/persetujuan bernilai ya/true/1).
+        "marketing_consent": str(_first(src, "marketing_consent", "consent", "persetujuan",
+                                        "setuju_promosi", default="")).strip().lower()
+        in ("1", "true", "yes", "ya", "y", "setuju", "on"),
     }
 
 
@@ -104,7 +109,11 @@ async def create_ad_lead(db, provider, payload, *, ad_ids=None):
         "destination": await destination_normalize(db, parsed["destination"]),
         "message": parsed["message"], "value": 0.0, "quotation_amount": 0,
         "converted_customer_id": None, "linked_customer_id": None,
-        "marketing_consent": True, "consent_at": now,  # lead ads = consent eksplisit di form platform
+        # S-14 (UU PDP, perlu dikonfirmasi ke konsultan): dulu SELALU True ("form platform = consent").
+        # Mengisi form iklan ≠ setuju menerima promosi; kini hanya dari centang persetujuan eksplisit.
+        "marketing_consent": parsed["marketing_consent"],
+        "consent_at": now if parsed["marketing_consent"] else None,
+        "consent_source": f"lead_ads:{provider}" if parsed["marketing_consent"] else None,
         "created_at": now, "last_activity_at": now,
         # --- atribusi LEVEL IKLAN (F5): dasar perhitungan ROAS per kampanye/adset/iklan ---
         "ad_platform": ads.get("platform") or provider,

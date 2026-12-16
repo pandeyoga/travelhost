@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { ImagePlus, Loader2, X } from "lucide-react";
 import apiClient from "@/services/apiClient";
@@ -19,17 +19,40 @@ export function Field({ label, children, hint }) {
   );
 }
 
-export function ImagePicker({ label, fileId, onChange, testId }) {
+// S-04: hanya logo yang publik; TTD/cap/kop/watermark tersaji lewat URL bertanda tangan (berlaku
+// beberapa jam) yang dibuat server saat daftar aset dibaca — satu permintaan dibagi semua picker.
+let assetsPromise = null;
+const loadDocAssets = () => {
+  if (!assetsPromise) {
+    assetsPromise = apiClient.get("/doc-assets").then((r) => (Array.isArray(r.data) ? r.data : []))
+      .catch(() => { assetsPromise = null; return []; });
+  }
+  return assetsPromise;
+};
+
+export function ImagePicker({ label, fileId, onChange, testId, role = "other" }) {
   const ref = useRef(null);
   const [busy, setBusy] = useState(false);
-  const [url, setUrl] = useState("");
+  const [img, setImg] = useState({ id: null, src: "" });
+  const url = img.id && img.id === fileId ? img.src : "";
+  const setUrl = (src, id = fileId) => setImg({ id: src ? id : null, src });
+  useEffect(() => {
+    if (!fileId || img.id === fileId) return undefined;
+    let alive = true;
+    loadDocAssets().then((rows) => {
+      const hit = rows.find((a) => a.id === fileId);
+      if (alive && hit?.url) setImg({ id: fileId, src: `${process.env.REACT_APP_BACKEND_URL}${hit.url}` });
+    });
+    return () => { alive = false; };
+  }, [fileId, img.id]);
   const upload = async (file) => {
     if (!file) return;
     setBusy(true);
     try {
-      const fd = new FormData(); fd.append("file", file);
+      const fd = new FormData(); fd.append("file", file); fd.append("role", role);
       const r = await apiClient.post("/doc-assets", fd, { headers: { "Content-Type": "multipart/form-data" } });
-      onChange(r.data.id); setUrl(`${process.env.REACT_APP_BACKEND_URL}${r.data.url}`); toast.success("Gambar diunggah");
+      assetsPromise = null;
+      onChange(r.data.id); setUrl(`${process.env.REACT_APP_BACKEND_URL}${r.data.url}`, r.data.id); toast.success("Gambar diunggah");
     } catch (e) { toast.error(docErr(e, "Gagal mengunggah gambar")); }
     finally { setBusy(false); }
   };
@@ -81,10 +104,10 @@ export default function BrandForm({ brand, onChange }) {
       <section className="section-card"><div className="section-head"><h2>Kop, footer & watermark</h2></div>
         <div className="section-body grid grid-cols-1 gap-3 sm:grid-cols-2">
           {mode("header_mode", "Mode kop surat")}{mode("footer_mode", "Mode footer")}
-          <ImagePicker label="Logo" fileId={b.logo_file_id} onChange={(v) => set("logo_file_id", v)} testId="brand-logo" />
-          <ImagePicker label="Gambar kop (mode gambar)" fileId={b.header_image_file_id} onChange={(v) => set("header_image_file_id", v)} testId="brand-header-image" />
-          <ImagePicker label="Gambar footer (mode gambar)" fileId={b.footer_image_file_id} onChange={(v) => set("footer_image_file_id", v)} testId="brand-footer-image" />
-          <ImagePicker label="Gambar watermark" fileId={b.watermark_file_id} onChange={(v) => set("watermark_file_id", v)} testId="brand-watermark-image" />
+          <ImagePicker label="Logo" role="logo" fileId={b.logo_file_id} onChange={(v) => set("logo_file_id", v)} testId="brand-logo" />
+          <ImagePicker label="Gambar kop (mode gambar)" role="letterhead" fileId={b.header_image_file_id} onChange={(v) => set("header_image_file_id", v)} testId="brand-header-image" />
+          <ImagePicker label="Gambar footer (mode gambar)" role="letterhead" fileId={b.footer_image_file_id} onChange={(v) => set("footer_image_file_id", v)} testId="brand-footer-image" />
+          <ImagePicker label="Gambar watermark" role="watermark" fileId={b.watermark_file_id} onChange={(v) => set("watermark_file_id", v)} testId="brand-watermark-image" />
           {text("footer_text", "Teks footer", "Kosong = dirakit dari identitas")}{text("watermark_text", "Teks watermark", 'mis. "LUNAS" atau "SALINAN"')}
           {num("watermark_opacity", "Kepekatan watermark (%)", 0, 60)}
           <div className="flex items-center justify-between rounded-[10px] border border-[#F2F2F5] px-3 py-2"><span className="text-[12.5px]">Nomor halaman</span><Switch checked={b.show_page_numbers !== false} onCheckedChange={(v) => set("show_page_numbers", v)} data-testid="brand-show_page_numbers" /></div>

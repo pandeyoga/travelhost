@@ -11,6 +11,7 @@ from fastapi import Depends, Header, HTTPException
 from core_utils import safe_doc
 from db import get_db
 from permissions_config import can_access
+from services import session_tokens as st
 
 
 def _is_expired(expires_at) -> bool:
@@ -30,11 +31,11 @@ async def get_current_user(authorization: str = Header(default=None)):
         raise HTTPException(status_code=401, detail="Tidak terautentikasi")
     token = authorization.split(" ", 1)[1].strip()
     db = get_db()
-    session = await db.sessions.find_one({"token": token})
+    session = await st.find_session(db, token)  # S-07: dicari lewat hash token
     if not session:
         raise HTTPException(status_code=401, detail="Sesi tidak valid")
     if _is_expired(session.get("expires_at")):
-        await db.sessions.delete_one({"token": token})
+        await st.delete_session(db, token)
         raise HTTPException(status_code=401, detail="Sesi kedaluwarsa, silakan masuk lagi")
     user = await db.users.find_one({"id": session.get("user_id")})
     if not user or user.get("status") != "active":

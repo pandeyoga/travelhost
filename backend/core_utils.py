@@ -21,7 +21,9 @@ except Exception:  # pragma: no cover
 
 # Dipakai HANYA untuk verifikasi hash LEGACY (pra-E0) saat migrasi transparan.
 _SALT = "travel-fleet::"
-_SENSITIVE = {"password_hash", "_id"}
+# S-16: `chat_token` = kredensial pengunjung web-chat (POST /api/public/chat menulis atas namanya) —
+# dulu ikut terkirim ke admin lewat GET /conversations & /customers. `token_hash` = hash sesi (S-07).
+_SENSITIVE = {"password_hash", "_id", "chat_token", "token_hash"}
 _BCRYPT_PREFIXES = ("$2a$", "$2b$", "$2y$")
 
 

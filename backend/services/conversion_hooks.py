@@ -98,6 +98,13 @@ async def _context_for_booking(db, booking_id):
     return booking, customer, lead
 
 
+def _consent_of(lead, customer) -> bool:
+    """Persetujuan TERCATAT saja (lead lebih dulu, lalu pelanggan) — tidak pernah diasumsikan."""
+    if lead and "marketing_consent" in lead:
+        return bool(lead.get("marketing_consent"))
+    return bool((customer or {}).get("marketing_consent"))
+
+
 async def build_conversion(db, event_type: str, payload: dict):
     """Tentukan (kind, ref_id, kwargs) untuk satu event bisnis. None bila tak relevan."""
     kind = BUSINESS_EVENTS.get(event_type)
@@ -127,7 +134,8 @@ async def build_conversion(db, event_type: str, payload: dict):
             "value": value,
             "identifiers": identifiers_from_lead(lead, customer),
             "channel": (lead or {}).get("channel") or "",
-            "consent_granted": bool((lead or {}).get("marketing_consent", True)),
+            # S-14: tanpa lead → pakai persetujuan pelanggan; tak tercatat = TIDAK setuju (dulu True).
+            "consent_granted": _consent_of(lead, customer),
             "meta_extra": {"booking_code": booking.get("code") or payload.get("code") or "",
                            "lead_id": (lead or {}).get("id") or ""},
         }
@@ -141,7 +149,7 @@ async def build_conversion(db, event_type: str, payload: dict):
         "value": money(payment.get("amount") or payload.get("amount") or 0),
         "identifiers": identifiers_from_lead(lead, customer),
         "channel": (lead or {}).get("channel") or "",
-        "consent_granted": bool((lead or {}).get("marketing_consent", True)),
+        "consent_granted": _consent_of(lead, customer),
         "meta_extra": {"booking_code": booking.get("code") or "",
                        "payment_type": payment.get("type") or payload.get("type") or "",
                        "lead_id": (lead or {}).get("id") or ""},

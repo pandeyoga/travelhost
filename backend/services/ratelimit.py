@@ -62,12 +62,55 @@ def clear_failures(key: str) -> None:
         _FAILS.pop(key, None)
 
 
+_PRIVATE_NETS = ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
+                 "100.64.0.0/10", "::1/128", "fc00::/7", "fe80::/10")
+
+
+def _trusted_nets():
+    """S-07: proxy tepercaya dari env `TRUSTED_PROXY` (daftar IP/CIDR dipisah koma; `private` = rentang
+    privat/loopback, mis. jaringan Docker tempat Caddy berada). Kosong = TIDAK ada proxy tepercaya."""
+    import ipaddress
+    import os
+    raw = (os.environ.get("TRUSTED_PROXY") or "").strip()
+    nets = []
+    for part in [p.strip() for p in raw.split(",") if p.strip()]:
+        for item in (_PRIVATE_NETS if part.lower() == "private" else (part,)):
+            try:
+                nets.append(ipaddress.ip_network(item, strict=False))
+            except ValueError:
+                continue
+    return nets
+
+
+def _in(nets, host: str) -> bool:
+    import ipaddress
+    try:
+        addr = ipaddress.ip_address(str(host or "").strip())
+    except ValueError:
+        return False
+    return any(addr.version == n.version and addr in n for n in nets)
+
+
 def client_ip(request) -> str:
-    """IP klien di belakang ingress (ambil hop pertama X-Forwarded-For)."""
-    xff = request.headers.get("x-forwarded-for")
+    """IP klien (S-07, audit 2026-12-16).
+
+    Dulu hop pertama `X-Forwarded-For` diambil dari SIAPA PUN → penyerang memalsukan IP (lolos batas
+    laju, mengotori jejak audit, atau mengunci akun orang lain lewat IP bersama). Sekarang header itu
+    hanya dipercaya bila peer langsung adalah proxy tepercaya (`TRUSTED_PROXY`), dan dibaca dari
+    KANAN: alamat pertama yang bukan proxy tepercaya = klien. Tanpa `TRUSTED_PROXY` dipakai alamat
+    peer (`request.client.host`; di Docker, uvicorn `--proxy-headers` sudah mengisinya dari Caddy,
+    yang membuang XFF kiriman klien tak tepercaya)."""
+    peer = request.client.host if getattr(request, "client", None) else ""
+    nets = _trusted_nets()
+    xff = request.headers.get("x-forwarded-for") if nets and _in(nets, peer) else None
     if xff:
-        return xff.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
+        hops = [h.strip() for h in xff.split(",") if h.strip()]
+        for hop in reversed(hops):
+            if not _in(nets, hop):
+                return hop
+        if hops:
+            return hops[0]
+    return peer or "unknown"
 
 
 # === RC-10: pelacakan KEGAGALAN login PERSISTEN (Mongo + TTL) ===

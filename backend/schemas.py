@@ -295,6 +295,7 @@ class CustomerCreate(APIModel):
     city: Optional[str] = Field(default="", max_length=80)
     address: Optional[str] = Field(default="", max_length=300)
     notes: Optional[str] = Field(default="", max_length=2000)
+    marketing_consent: Optional[bool] = False  # S-14: persetujuan promosi TERCATAT (tidak diasumsikan)
 
 
 class CustomerUpdate(APIModel):
@@ -305,6 +306,7 @@ class CustomerUpdate(APIModel):
     city: Optional[str] = Field(default=None, max_length=80)
     address: Optional[str] = Field(default=None, max_length=300)
     notes: Optional[str] = Field(default=None, max_length=2000)
+    marketing_consent: Optional[bool] = None  # S-14
 
 
 class PaymentCreate(APIModel):
@@ -471,9 +473,11 @@ class LeadCreate(APIModel):
     value: Optional[float] = Field(default=0, ge=0)
     stage: Optional[str] = "new"
     assigned_to: Optional[str] = None
+    marketing_consent: Optional[bool] = False  # S-14: persetujuan promosi TERCATAT (tidak diasumsikan)
 
 
 class LeadUpdate(APIModel):
+    marketing_consent: Optional[bool] = None  # S-14
     customer_name: Optional[str] = None
     phone: Optional[str] = Field(default=None, max_length=24)
     email: Optional[str] = Field(default=None, max_length=160)

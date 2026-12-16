@@ -14,12 +14,15 @@ logger = logging.getLogger("travel_fleet.campaigns")
 
 
 async def _members_for(db, campaign):
+    # S-14: kampanye = promosi → hanya kontak dengan persetujuan promosi tercatat (dulu hanya
+    # melewati opt-out; kontak tanpa persetujuan ikut dikirimi).
     if campaign.get("segment_id"):
         seg = await db.segments.find_one({"id": campaign["segment_id"]}, {"_id": 0})
         if seg:
-            return await seg_svc.resolve_segment(db, seg)
+            return await seg_svc.resolve_segment(db, seg, consent_only=True)
     snap = campaign.get("segment_snapshot") or {}
-    return await seg_svc.resolve(db, snap.get("audience", "customer"), snap.get("criteria") or {})
+    return await seg_svc.resolve(db, snap.get("audience", "customer"), snap.get("criteria") or {},
+                                 consent_only=True)
 
 
 async def send_campaign(db, campaign):

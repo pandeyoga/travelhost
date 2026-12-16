@@ -98,7 +98,36 @@ async def run():
                    # Pemesanan online publik (rute antar-jemput + bukti transfer pelanggan)
                    "transfer_routes", "payment_proofs", "pickup_points",
                    # INV-REF-02 batch 5: master kota (relasi customers.city & partners.city)
-                   "cities"]
+                   "cities",
+                   # L-77 / E-65 (audit 2026-12-16): data AKTIVITAS yang dulu tertinggal setelah seed ulang →
+                   # yatim (fee sopir & pencairan menunjuk sopir/trip yang sudah lenyap, grup booking tanpa
+                   # anak, kunci/riwayat login lama, sentuhan iklan & lead platform demo, hasil pemantauan
+                   # integritas & kunci idempotensi milik data lama).
+                   "driver_fee_entries", "driver_withdrawals", "booking_groups", "group_payments",
+                   "booking_locks", "login_failures", "ad_touches", "ads_sync_runs", "audience_syncs",
+                   "platform_leads", "ga4_identities", "integrity_runs"]
+    # Aset PRIVAT (bukti transfer & bukti pencairan) milik transaksi yang dihapus di atas: dokumen &
+    # berkasnya ikut dibuang — dulu tertinggal yatim (E-65). Aset pustaka/konten TIDAK disentuh.
+    try:
+        from services import media_lib as _ml, media_store as _ms
+        async for a in db[_ml.MEDIA].find({"source": {"$in": list(_ml.PRIVATE_SOURCES)}},
+                                          {"_id": 0, "storage_path": 1, "thumb_path": 1, "storage_backend": 1}):
+            for pth in (a.get("storage_path"), a.get("thumb_path")):
+                if pth:
+                    _ms.remove(pth, backend=a.get("storage_backend") or "")
+        await db[_ml.MEDIA].delete_many({"source": {"$in": list(_ml.PRIVATE_SOURCES)}})
+    except Exception as exc:  # noqa: BLE001 — penyimpanan tak terjangkau: dokumen tetap dibersihkan
+        print(f"{Y}[seed] aset privat lama tak bisa dibersihkan sepenuhnya: {exc}{X}")
+        await db.media_assets.delete_many({"source": {"$in": ["payment_proof", "withdrawal"]}})
+    # Foto POD milik trip lama (berkas di uploads/pod, dirujuk trips.pod.photo_url).
+    try:
+        _pod_dir = Path(os.environ.get("UPLOAD_DIR", str(ROOT / "backend" / "uploads"))) / "pod"
+        async for t in db.trips.find({"pod.photo_url": {"$regex": "^/api/uploads/pod/"}}, {"_id": 0, "pod": 1}):
+            _f = _pod_dir / Path(str(t["pod"]["photo_url"])).name
+            if _f.is_file():
+                _f.unlink()
+    except Exception as exc:  # noqa: BLE001
+        print(f"{Y}[seed] foto POD lama tak bisa dibersihkan: {exc}{X}")
     for c in COLLECTIONS:
         await db[c].delete_many({})
 

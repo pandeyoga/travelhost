@@ -32,6 +32,7 @@ from dotenv import load_dotenv  # noqa: E402
 load_dotenv(BACKEND / ".env")
 
 from motor.motor_asyncio import AsyncIOMotorClient  # noqa: E402
+from pymongo.errors import DuplicateKeyError  # noqa: E402
 
 from core_utils import new_id, now_iso  # noqa: E402
 from services import media_lib as ml  # noqa: E402
@@ -219,12 +220,12 @@ class Importer:
         self.stats = {"media_new": 0, "media_reused": 0}
 
     async def folder(self, name: str, parent: str = "") -> str:
-        doc = await self.db[ml.FOLDERS].find_one({"parent_id": parent, "name": name}, {"_id": 0, "id": 1})
-        if doc:
-            return doc["id"]
         if self.dry:
-            return "dry"
-        return (await ml.create_folder(self.db, name, parent, ACTOR))["id"]
+            doc = await self.db[ml.FOLDERS].find_one({"parent_id": parent, "name": name}, {"_id": 0, "id": 1})
+            return doc["id"] if doc else "dry"
+        # L-82: cari-atau-buat ATOMIK (indeks unik parent_id+name) — dua impor paralel tak lagi
+        # menghasilkan folder kembar.
+        return await ml.ensure_folder(self.db, name, parent, ACTOR)
 
     async def media(self, rel: str, folder_id: str, alt: str) -> str:
         """Unggah berkas relatif ke content dir (sekali saja) → URL publik."""
@@ -247,9 +248,22 @@ class Importer:
             else:
                 meta = ms.upload_bytes(path.read_bytes(), ms.guess_content_type(path.name),
                                        filename=path.name, folder="library")
-                doc = await ml.register_asset(self.db, meta, ACTOR, folder_id=folder_id, alt=alt,
-                                              source="import", extra={"import_key": key})
-                url = ml.media_url(doc["id"], 1)
+                try:
+                    doc = await ml.register_asset(self.db, meta, ACTOR, folder_id=folder_id, alt=alt,
+                                                  source="import", extra={"import_key": key})
+                    url = ml.media_url(doc["id"], 1)
+                except DuplicateKeyError:
+                    # L-82: impor paralel lain menang di indeks unik `import_key` → buang berkas kita,
+                    # pakai aset pemenang (dulu: 13–15 foto kembar per impor ganda).
+                    ms.remove(meta.get("storage_path") or "", backend=meta.get("storage_backend") or "")
+                    ms.remove(meta.get("thumb_path") or "", backend=meta.get("storage_backend") or "")
+                    won = await self.db[ml.MEDIA].find_one({"import_key": key, "deleted": False},
+                                                           {"_id": 0, "id": 1, "version": 1})
+                    if not won:
+                        raise
+                    self.stats["media_reused"] += 1
+                    self.urls[rel] = ml.media_url(won["id"], won.get("version") or 1)
+                    return self.urls[rel]
             self.stats["media_new"] += 1
         self.urls[rel] = url
         return url
@@ -371,6 +385,10 @@ async def main():
 
     imp = Importer(db, content_dir, args.dry_run, args.force_media)
     if not args.dry_run:
+        # Migrasi berversi yang belum jalan (mis. penggabungan folder kembar sebelum indeks unik) —
+        # sama dengan yang dijalankan backend saat boot; idempoten & tercatat di `schema_migrations`.
+        from services.migrations import run_pending
+        await run_pending(db, "pre")
         await ml.ensure_indexes(db)
     root = await imp.folder("Konten Situs")
     await import_destinations(imp, root)

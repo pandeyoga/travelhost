@@ -389,13 +389,8 @@ async def status_payload(db, booking: dict, flow: dict = None) -> dict:
 
 async def _proof_folder_id(db) -> str:
     from services import media_lib as ml
-    doc = await db[ml.FOLDERS].find_one({"name": PROOF_FOLDER_NAME, "parent_id": ml.ROOT},
-                                        {"_id": 0, "id": 1})
-    if doc:
-        return doc["id"]
-    created = await ml.create_folder(db, PROOF_FOLDER_NAME, ml.ROOT,
-                                    {"email": "sistem"})
-    return created["id"]
+    # L-82: cari-atau-buat ATOMIK (dulu dua unggahan bukti pertama bersamaan → folder kembar / 500).
+    return await ml.ensure_folder(db, PROOF_FOLDER_NAME, ml.ROOT, {"email": "sistem"})
 
 
 async def attach_proof(db, booking: dict, *, data: bytes, content_type: str, filename: str,

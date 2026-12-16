@@ -17,7 +17,12 @@ SEED_RC=$?
 if [ $SEED_RC -ne 0 ]; then echo -e "${RED}${BOLD}SEED GAGAL (rc=$SEED_RC).${RESET}"; exit $SEED_RC; fi
 
 echo -e "\n${CYAN}[1b/4] Normalisasi uang -> integer rupiah (RC-11)...${RESET}"
-python scripts/migrate_money_to_int.py || true
+# L-75 (audit 2026-12-16): kegagalan normalisasi dulu disenyapkan (`|| true`) sehingga pemeriksa
+# memeriksa data yang "dipoles" sebagian. Kini kegagalan menghentikan gate. Pemeriksa yang sama bisa
+# dijalankan BACA-SAJA ke DB nyata: python scripts/verify_data_integrity.py --production --db <nama>
+python scripts/migrate_money_to_int.py
+MONEY_RC=$?
+if [ $MONEY_RC -ne 0 ]; then echo -e "${RED}${BOLD}NORMALISASI UANG GAGAL (rc=$MONEY_RC).${RESET}"; exit $MONEY_RC; fi
 
 echo -e "\n${CYAN}[2/4] [GATE] Contract verifier...${RESET}"
 python scripts/verify_contract.py --all; CONTRACT_RC=$?

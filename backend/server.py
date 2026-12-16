@@ -67,6 +67,7 @@ from routers import (  # noqa: E402
     site_pages,
     shares,
     trips,
+    integrity,
     users,
     vehicles,
     whatsapp,
@@ -177,6 +178,7 @@ app.include_router(quotations.router)
 app.include_router(content.router)
 app.include_router(reviews.router)  # CMS-07: funnel ulasan pelanggan → testimoni (moderasi)
 app.include_router(audit_logs.router)
+app.include_router(integrity.router)  # L-80: ringkasan pemantauan integritas uang (owner)
 app.include_router(onboarding.router)
 app.include_router(automation.router)
 app.include_router(whatsapp.router)
@@ -221,6 +223,10 @@ async def _ix(aw, label: str):
 @app.on_event("startup")
 async def _startup():
     db = get_db()
+    # L-79: migrasi data BERVERSI (services/migrations.py, tercatat di `schema_migrations`). Fase "pre"
+    # SEBELUM indeks (lepas indeks lama yang bentrok, gabungkan data kembar sebelum indeks unik dibuat).
+    from services.migrations import run_pending as _migrate
+    await _migrate(db, "pre")
     try:
         await _ix(db.users.create_index("email", unique=True), "users.create_index 'email'")
         await _ix(db.sessions.create_index("token", unique=True), "sessions.create_index 'token'")
@@ -344,12 +350,7 @@ async def _startup():
                                                                     "category": "sewa_mitra"}),
                   "expenses.subcharter_id UNIK")
         # Pelunasan PARSIAL per sub-charter sah → keunikan hanya utk pelunasan-akhir tombol Lunasi (`settle_of`).
-        try:
-            _psi = await db.partner_settlements.index_information()
-            if _psi.get("subcharter_id_1", {}).get("unique"):
-                await db.partner_settlements.drop_index("subcharter_id_1")
-        except Exception as _exc:  # noqa: BLE001
-            logger.error("index partner_settlements.subcharter_id lama tak bisa dilepas: %s", _exc)
+        # Indeks unik lama dilepas oleh migrasi `2026-12-16-partner-settlements-drop-unique-subcharter`.
         await _ix(db.partner_settlements.create_index("subcharter_id"), "partner_settlements.subcharter_id")
         await _ix(db.partner_settlements.create_index("settle_of", unique=True,
                                                       partialFilterExpression={"settle_of": {"$type": "string"}}),
@@ -358,28 +359,13 @@ async def _startup():
         await _ix(db.payment_proofs.create_index("booking_id", unique=True, name="booking_id_pending_unique",
                                                  partialFilterExpression={"status": "pending"}),
                   "payment_proofs.booking_id UNIK (pending)")
+        from services import integrity_monitor as _integ
+        await _ix(_integ.ensure_indexes(db), "integrity_runs.created_at")  # L-80
     except Exception as exc:  # index opsional; jangan gagalkan boot
         logger.warning("index init skip: %s", exc)
-    try:  # B-02: event lama dgn dedupe_key null memblokir event tanpa kunci berikutnya (indeks sparse)
-        res = await db.events.update_many({"dedupe_key": None}, {"$unset": {"dedupe_key": ""}})
-        if res.modified_count:
-            logger.info("events: %s dedupe_key null dibersihkan", res.modified_count)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("bersihkan dedupe_key null skip: %s", exc)
-    try:  # rule otomasi sistem baru / teks bawaan lama → selaras dgn services.automation.default_rules
-        from services.automation import sync_system_rules
-        res = await sync_system_rules(db)
-        if res["added"] or res["updated"]:
-            logger.info("automation system rules sync: %s", res)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("automation rules sync skip: %s", exc)
-    try:  # fee sopir lama → biaya akrual per trip (idempotent; lihat services/driver_fee_ledger)
-        from services.driver_fee_ledger import backfill as _fee_backfill
-        made = await _fee_backfill(db)
-        if made:
-            logger.info("driver fee accrual backfill: %s expense", made)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("driver fee backfill skip: %s", exc)
+    # L-79: fase "post" — migrasi sesudah indeks + sinkronisasi tiap boot yang kini TERCATAT
+    # (rule otomasi sistem, backfill akrual fee sopir; lihat services/migrations.py).
+    await _migrate(db, "post")
     try:  # fee sopir SEKALI per trip (finalize paralel tak bisa mengkredit dua kali)
         await db.driver_fee_entries.create_index(
             "trip_id", unique=True, partialFilterExpression={"trip_id": {"$type": "string"}})
@@ -465,6 +451,13 @@ async def _scheduler_loop():
                 logger.info("scheduler: %d konten di tempat sampah dibuang permanen", purged)
         except Exception as exc:  # noqa: BLE001
             logger.warning("scheduler trash purge error: %s", exc)
+        # L-80 — pemantauan integritas uang (paid vs Σ bayar, lebih bayar, invoice terbuka booking batal,
+        # nomor kembar). Ringan: hanya jalan bila interval (default 60 mnt) lewat; TIDAK memperbaiki.
+        try:
+            from services.integrity_monitor import run_if_due as integrity_due
+            await integrity_due(db)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("scheduler integrity error: %s", exc)
         # FASE F3 — pekerja outbox konversi: kirim yang pending + retry yang jatuh tempo.
         # Tanpa ini konversi yang gagal sekali akan hilang selamanya (rugi diam-diam).
         try:

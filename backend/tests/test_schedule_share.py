@@ -198,9 +198,10 @@ def test_filters_vehicle_status_and_month(owner):
     assert m.status_code == 200, m.text
     data = _public(m.json()["token"]).json()
     lo, hi = period_bounds({"type": "month", "month": month})
-    for it in data["items"]:
+    for it in data["items"]:  # booking yang MEMAKAI unit di bulan itu (beririsan, 2026-12-16)
         start = datetime.fromisoformat(it["start_datetime"].replace("Z", "+00:00"))
-        assert lo <= start < hi
+        end = datetime.fromisoformat((it.get("end_datetime") or it["start_datetime"]).replace("Z", "+00:00"))
+        assert start < hi and end > lo
 
     assert _create(owner, scope="all", vehicle_ids=["veh_tidak_ada"]).status_code == 400
     assert _create(owner, scope="range", start="2026-11-10", end="2026-11-01").status_code == 400

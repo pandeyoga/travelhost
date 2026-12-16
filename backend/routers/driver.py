@@ -25,6 +25,7 @@ from db import get_db
 from dependencies import require_section
 from schemas import CheckinRequest
 from services.audit import record
+from services.geo import business_date
 from services.trips import (_ACTIVE_TRIP_STATUSES, TERMINAL_TRIP_STATUSES, apply_trip_status, assert_trip_open,
                             assert_trip_state, compute_distance, mark_trip_arrived, save_pod)
 
@@ -210,13 +211,13 @@ async def my_summary(driver_id: str = Query(default=None), user=Depends(WORKSPAC
     if not drv:
         return {"is_driver": False, "today": 0, "active": 0, "completed": 0, "need_pod": 0, "total": 0}
     trips = await db.trips.find({"driver_id": drv["id"]}, {"_id": 0}).to_list(500)
-    today = datetime.now(timezone.utc).date().isoformat()
+    today = business_date().isoformat()  # hari WIB (E-45)
     active_st = set(_ACTIVE_TRIP_STATUSES)
     completed = sum(1 for t in trips if t.get("status") == "completed")
     return {
         "is_driver": True, "driver_name": drv.get("name"), "total": len(trips),
-        "today": sum(1 for t in trips if str(t.get("start_at") or "")[:10] == today
-                     or str(t.get("assigned_at") or "")[:10] == today),
+        "today": sum(1 for t in trips if str(business_date(t.get("start_at")) or "") == today
+                     or str(business_date(t.get("assigned_at")) or "") == today),
         "active": sum(1 for t in trips if t.get("status") in active_st),
         "completed": completed,
         "need_pod": sum(1 for t in trips if t.get("status") == "completed" and not t.get("pod")),

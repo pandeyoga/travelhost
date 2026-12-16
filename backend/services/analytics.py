@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 
 from services.finance import accounts_receivable
 from services.attribution import channel_label as _channel_label
-from services.geo import wib_month_expr
+from services.geo import business_date, wib_month_expr
 
 # Progres tahap lead (untuk funnel cohort monotonic).
 STAGE_RANK = {"new": 0, "contacted": 1, "quoted": 2, "negotiation": 3, "won": 4, "lost": 0}
@@ -20,7 +20,7 @@ DEFAULT_CHANNELS = ["website", "whatsapp", "manual", "meta_ads", "google_ads", "
 
 # ----------------------------------------------------------------------------- range
 def _today():
-    return datetime.now(timezone.utc).date()
+    return business_date()  # hari WIB (E-45)
 
 
 def parse_range(days=None, start=None, end=None):

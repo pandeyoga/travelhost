@@ -29,6 +29,7 @@ from services.trips import (apply_trip_status, assert_trip_state, mark_trip_arri
                             release_vehicle, save_pod)
 from services.audit import record
 from services.events import emit
+from services.geo import BUSINESS_TZ, business_date
 from services.geocode import geocode
 from services.maps import route_eta
 
@@ -49,8 +50,9 @@ def _day_range(date_str=None):
         except Exception:
             raise HTTPException(status_code=400, detail="Format tanggal tidak valid (YYYY-MM-DD)")
     else:
-        d = datetime.now(timezone.utc).date()
-    start = datetime(d.year, d.month, d.day, tzinfo=timezone.utc)
+        d = business_date()
+    # Hari operasional = 00.00–24.00 WIB (E-45: dulu hari UTC → jemputan 05.00 WIB tampil di papan kemarin).
+    start = datetime(d.year, d.month, d.day, tzinfo=BUSINESS_TZ).astimezone(timezone.utc)
     return d.isoformat(), start.isoformat(), (start + timedelta(days=1)).isoformat()
 
 

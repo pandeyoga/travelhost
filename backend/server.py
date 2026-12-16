@@ -329,6 +329,18 @@ async def _startup():
                   "payments.receipt_no UNIK")
         await _ix(db.quotations.create_index("number", unique=True, partialFilterExpression={"number": {"$type": "string"}}),
                   "quotations.number UNIK")
+        # E-22: satu penawaran → paling banyak satu booking.
+        await _ix(db.bookings.create_index("quotation_id", unique=True,
+                                           partialFilterExpression={"quotation_id": {"$type": "string"}}),
+                  "bookings.quotation_id UNIK")
+        # E-10: satu sub-charter → satu COGS sewa_mitra & satu pelunasan mitra.
+        await _ix(db.expenses.create_index("subcharter_id", unique=True,
+                                           partialFilterExpression={"subcharter_id": {"$type": "string"},
+                                                                    "category": "sewa_mitra"}),
+                  "expenses.subcharter_id UNIK")
+        await _ix(db.partner_settlements.create_index("subcharter_id", unique=True,
+                                                      partialFilterExpression={"subcharter_id": {"$type": "string"}}),
+                  "partner_settlements.subcharter_id UNIK")
     except Exception as exc:  # index opsional; jangan gagalkan boot
         logger.warning("index init skip: %s", exc)
     try:  # B-02: event lama dgn dedupe_key null memblokir event tanpa kunci berikutnya (indeks sparse)

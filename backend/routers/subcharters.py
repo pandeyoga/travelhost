@@ -184,9 +184,18 @@ async def confirm_subcharter(subcharter_id: str, user=Depends(PARTNERS)):
         raise HTTPException(status_code=404, detail="Sub-charter tidak ditemukan")
     if sc.get("status") != "requested":
         raise HTTPException(status_code=400, detail="Order sudah dikonfirmasi/selesai/dibatalkan")
-    expense_id, _trip_id = await sc_svc.book_cogs_expense(db, sc, user)
-    await db.subcharters.update_one({"id": subcharter_id}, {"$set": {
-        "status": "confirmed", "expense_id": expense_id, "confirmed_at": now_iso()}})
+    # E-10: KLAIM status dulu (CAS) — dulu cek-lalu-tulis: dua klik paralel = COGS ganda.
+    claimed = await db.subcharters.update_one({"id": subcharter_id, "status": "requested"},
+                                              {"$set": {"status": "confirmed", "confirmed_at": now_iso()}})
+    if not claimed.modified_count:
+        raise HTTPException(status_code=409, detail="Order sedang/sudah dikonfirmasi — muat ulang")
+    try:
+        expense_id, _trip_id = await sc_svc.book_cogs_expense(db, sc, user)
+    except Exception:
+        await db.subcharters.update_one({"id": subcharter_id, "status": "confirmed"},
+                                        {"$set": {"status": "requested"}, "$unset": {"confirmed_at": ""}})
+        raise
+    await db.subcharters.update_one({"id": subcharter_id}, {"$set": {"expense_id": expense_id}})
     sc = await db.subcharters.find_one({"id": subcharter_id}, {"_id": 0})
     payload = await sc_svc.build_partner_payload(db, sc)
     await emit(db, "subcharter.confirmed", payload, source="subcharter", ref_type="subcharter",
@@ -205,15 +214,23 @@ async def settle_subcharter(subcharter_id: str, user=Depends(PARTNERS)):
         raise HTTPException(status_code=404, detail="Sub-charter tidak ditemukan")
     if sc.get("status") != "confirmed":
         raise HTTPException(status_code=400, detail="Hanya order 'confirmed' yang bisa dilunasi")
+    # E-10: KLAIM status dulu (CAS) — dua klik paralel dulu mencatat pelunasan mitra ganda.
+    claimed = await db.subcharters.update_one({"id": subcharter_id, "status": "confirmed"},
+                                              {"$set": {"status": "settled", "settled_at": now_iso()}})
+    if not claimed.modified_count:
+        raise HTTPException(status_code=409, detail="Order sedang/sudah dilunasi — muat ulang")
     settlement = {
         "id": new_id("pst"), "partner_id": sc.get("partner_id"), "partner_name": sc.get("partner_name"),
         "subcharter_id": subcharter_id, "amount": float(sc.get("cost", 0) or 0),
         "method": "transfer", "note": f"Pelunasan {sc.get('code')}", "paid_at": now_iso(),
         "recorded_by": user.get("id"), "created_at": now_iso(),
     }
-    await db.partner_settlements.insert_one(settlement)
-    await db.subcharters.update_one({"id": subcharter_id}, {"$set": {
-        "status": "settled", "settled_at": now_iso()}})
+    try:
+        await db.partner_settlements.insert_one(settlement)
+    except Exception:
+        await db.subcharters.update_one({"id": subcharter_id, "status": "settled"},
+                                        {"$set": {"status": "confirmed"}, "$unset": {"settled_at": ""}})
+        raise
     sc = await db.subcharters.find_one({"id": subcharter_id}, {"_id": 0})
     payload = await sc_svc.build_partner_payload(db, sc)
     await emit(db, "subcharter.settled", payload, source="subcharter", ref_type="subcharter",

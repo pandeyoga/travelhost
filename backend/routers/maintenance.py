@@ -251,7 +251,17 @@ async def complete_maintenance(maintenance_id: str, body: MaintenanceComplete, u
     rec = await db.maintenance_records.find_one({"id": maintenance_id}, {"_id": 0})
     if not rec:
         raise HTTPException(status_code=404, detail="Catatan perawatan tidak ditemukan")
-    completed_at = body.completed_at or now_iso()
+    if rec.get("status") not in MAINT_BLOCKING_STATUSES:
+        # E-14: dulu perawatan BATAL bisa "diselesaikan" dan yang sudah selesai diselesaikan ulang
+        # (biaya/tanggal tertimpa → biaya pindah bulan di laba-rugi).
+        raise HTTPException(status_code=400, detail="Hanya perawatan terjadwal/berjalan yang bisa diselesaikan")
+    completed_at = now_iso()
+    if body.completed_at:
+        # B-06: "31/12/2026" dulu tersimpan apa adanya → biaya hilang dari laba-rugi & arus kas.
+        ws, _we = window_bounds(body.completed_at, body.completed_at)
+        if not ws:
+            raise HTTPException(status_code=400, detail="Tanggal selesai tidak valid (format YYYY-MM-DD)")
+        completed_at = body.completed_at if len(str(body.completed_at).strip()) > 10 else ws.isoformat()
     if body.odometer is not None and rec.get("type") == "servis":
         veh = await db.vehicles.find_one({"id": rec["vehicle_id"]}, {"_id": 0, "odometer": 1}) or {}
         if float(body.odometer) < float(veh.get("odometer") or 0):
@@ -263,7 +273,10 @@ async def complete_maintenance(maintenance_id: str, body: MaintenanceComplete, u
         updates["cost"] = money(body.cost)
     if body.note:
         updates["note"] = body.note
-    await db.maintenance_records.update_one({"id": maintenance_id}, {"$set": updates})
+    res = await db.maintenance_records.update_one(
+        {"id": maintenance_id, "status": rec.get("status")}, {"$set": updates})  # CAS (E-14)
+    if not res.modified_count:
+        raise HTTPException(status_code=409, detail="Perawatan sudah berubah status — muat ulang")
     # Update armada: kembalikan available (bila tak ada perawatan aktif lain) + catat servis terakhir.
     await _restore_vehicle_if_free(db, rec["vehicle_id"], exclude_id=maintenance_id)
     veh_updates = {}
@@ -275,6 +288,7 @@ async def complete_maintenance(maintenance_id: str, body: MaintenanceComplete, u
         await db.vehicles.update_one({"id": rec["vehicle_id"]}, {"$set": veh_updates})
     doc = await db.maintenance_records.find_one({"id": maintenance_id}, {"_id": 0})
     await record(db, actor=user, action="complete", entity_type="maintenance", entity_id=maintenance_id,
+                 before={k: rec.get(k) for k in ("status", "cost", "completed_at")}, after=updates,
                  summary=f"Selesaikan perawatan {doc.get('title')} ({doc.get('vehicle_name')})")
     return safe_doc(doc)
 

@@ -17,7 +17,8 @@ from core_utils import new_id, now_iso, safe_doc
 from db import get_db
 from dependencies import require_section
 from schemas import QuotationConvert, QuotationDraftCreate, QuotationDraftUpdate
-from services.availability import find_conflicts, find_maintenance_conflicts, find_driver_conflicts, vehicle_lock
+from services.availability import (find_conflicts, find_driver_conflicts, find_maintenance_conflicts, named_lock,
+                                   vehicle_lock)
 from services.audit import record
 from services.counters import next_booking_code
 from services.crm import STAGE_LABEL, log_activity
@@ -257,6 +258,13 @@ async def reject_quotation(quotation_id: str, user=Depends(QUOT)):
 @router.post("/quotations/{quotation_id}/convert")
 async def convert_quotation(quotation_id: str, body: QuotationConvert, user=Depends(QUOT)):
     db = get_db()
+    # E-22 (audit 2026-12-16): cek-lalu-tulis tanpa kunci → dua konversi paralel (armada berbeda) = 2
+    # booking untuk 1 penawaran. Kini serial per penawaran (+ indeks unik parsial bookings.quotation_id).
+    async with named_lock(db, f"quotation:{quotation_id}", "Penawaran ini sedang dikonversi, coba lagi sebentar"):
+        return await _convert_quotation(db, quotation_id, body, user)
+
+
+async def _convert_quotation(db, quotation_id: str, body: QuotationConvert, user):
     quo = await db.quotations.find_one({"id": quotation_id}, {"_id": 0})
     if not quo:
         raise HTTPException(status_code=404, detail="Penawaran tidak ditemukan")

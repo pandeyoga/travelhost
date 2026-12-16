@@ -251,8 +251,14 @@ async def _send_invoice_wa(db, inv, user):
     caption = await _invoice_caption(db, inv)
     res = await _send_pdf_wa(db, phone, pdf, caption, f"{inv.get('number', 'invoice').replace('/', '-')}.pdf",
                              inv.get("customer_id"), inv.get("customer_name"), "invoice", user)
+    # L-32: `sent_at` = saat BENAR-BENAR terkirim (dulu hanya diisi saat draft→sent); `issued_at` = terbit.
+    ts = now_iso()
+    sent_patch = {"last_sent_at": ts, "sent_via": "whatsapp"}
+    if not inv.get("sent_at"):
+        sent_patch["sent_at"] = ts
+    await db.invoices.update_one({"id": inv["id"]}, {"$set": sent_patch})
     if inv.get("status") == "draft":
-        await db.invoices.update_one({"id": inv["id"]}, {"$set": {"status": "sent", "sent_at": now_iso()}})
+        await db.invoices.update_one({"id": inv["id"], "status": "draft"}, {"$set": {"status": "sent"}})
     await record(db, actor=user, action="send", entity_type="invoice", entity_id=inv["id"],
                  summary=f"Kirim invoice {inv.get('number')} via WhatsApp ke {phone}")
     return {"ok": True, "number": inv.get("number"), **res}
@@ -312,6 +318,13 @@ async def update_invoice(invoice_id: str, body: InvoiceStatusUpdate, user=Depend
                 await _assert_no_overlap(db, inv)
                 return await _apply_update(db, inv, {"status": body.status}, body, user)
         updates["status"] = body.status
+        # L-32: "Tandai terkirim" manual = dikirim di luar sistem (email/cetak) → `sent_at` tercatat;
+        # kembali ke draft = belum pernah terkirim.
+        if body.status == "sent":
+            updates.update({"sent_at": inv.get("sent_at") or now_iso(), "sent_via": "manual",
+                            "sent_by": user.get("id")})
+        elif body.status == "draft" and current == "sent":
+            updates.update({"sent_at": None, "sent_via": None})
     if body.amount is not None and money(body.amount) != money(inv.get("amount")):
         if current in ("paid", "void") or updates.get("status") == "void":
             raise HTTPException(status_code=400, detail="Nominal invoice lunas/batal tidak bisa diubah")
@@ -390,7 +403,7 @@ async def list_receipts(booking_id: str = Query(default=None), only_issued: bool
     """Daftar pembayaran + status kwitansinya (receipt_no terisi = sudah terbit)."""
     db = get_db()
     # refund/pembalik/realokasi grup & potongan PPh 23 (non-kas) bukan penerimaan → tak berkwitansi
-    q = {"amount": {"$gt": 0}, "cash_effect": {"$nin": [False, "none", "out"]}}
+    q = {"amount": {"$gt": 0}, "cash_effect": {"$nin": [False, "none", "out"]}, "apply_state": {"$ne": "pending"}}
     if booking_id:
         q["booking_id"] = booking_id
     if only_issued:
@@ -416,6 +429,8 @@ async def _issue_receipt(db, pay: dict, user) -> dict:
         raise HTTPException(status_code=400, detail="Potongan PPh 23 bukan penerimaan uang — dokumennya bukti potong, bukan kwitansi")
     if pay.get("reversed_by"):
         raise HTTPException(status_code=400, detail="Pembayaran ini sudah dibalik (salah catat) — kwitansi tidak diterbitkan")
+    if pay.get("apply_state") == "pending":  # L-72: belum berlaku (sedang/terputus dicatat)
+        raise HTTPException(status_code=409, detail="Pembayaran ini belum selesai dicatat — muat ulang sebentar lagi")
     booking = await db.bookings.find_one({"id": pay.get("booking_id")}, {"_id": 0}) or {}
     number = await nb.generate(db, "receipt", {"booking_code": booking.get("code"), "customer_name": booking.get("customer_name")})
     from services.finance_controls import get_controls, stamp_duty_required

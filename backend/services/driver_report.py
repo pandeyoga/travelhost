@@ -10,6 +10,8 @@ Periode = bulan efektif trip (end_at → start_at → created_at, ambil YYYY-MM)
 Tidak menulis DB. Export PDF (reportlab) + Excel (openpyxl).
 """
 from xml.sax.saxutils import escape
+
+from core_utils import money
 from io import BytesIO
 
 from reportlab.lib import colors
@@ -69,8 +71,8 @@ async def build(db, period=None) -> dict:
             "completed": completed,
             "completion_rate": round(completed / trips * 100, 1) if trips else 0.0,
             "km": round(km, 1),
-            "revenue": round(rev, 2),
-            "revenue_per_trip": round(rev / trips, 2) if trips else 0.0,
+            "revenue": money(rev),
+            "revenue_per_trip": money(rev / trips) if trips else 0.0,
             "avg_km_per_trip": round(km / trips, 1) if trips else 0.0,
         })
         tot_trips += trips
@@ -83,8 +85,8 @@ async def build(db, period=None) -> dict:
         "completed": tot_completed,
         "completion_rate": round(tot_completed / tot_trips * 100, 1) if tot_trips else 0.0,
         "km": round(tot_km, 1),
-        "revenue": round(tot_rev, 2),
-        "revenue_per_trip": round(tot_rev / tot_trips, 2) if tot_trips else 0.0,
+        "revenue": money(tot_rev),
+        "revenue_per_trip": money(tot_rev / tot_trips) if tot_trips else 0.0,
         "avg_km_per_trip": round(tot_km / tot_trips, 1) if tot_trips else 0.0,
         "active_drivers": len(drivers),
     }

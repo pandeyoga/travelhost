@@ -22,7 +22,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from core_utils import new_id, now_iso, safe_doc
+from core_utils import money, new_id, now_iso, safe_doc
 from db import get_db
 from dependencies import require_section
 from schemas import CheckinRequest
@@ -108,7 +108,7 @@ async def checkin(body: CheckinRequest, user=Depends(WORKSPACE)):
                 "id": new_id("trp"), "booking_id": booking["id"],
                 "vehicle_id": booking.get("vehicle_id"), "driver_id": booking.get("driver_id"),
                 "status": "standby", "start_at": now_iso(), "end_at": None,  # → to_pickup di bawah
-                "revenue": float(booking.get("total_amount", 0) or 0), "profit": None,
+                "revenue": money(booking.get("total_amount")), "profit": None,  # L-70: rupiah bulat
                 "distance_km": 0.0, "dest_name": booking.get("destination"),
                 "dest_lat": None, "dest_lng": None, "created_at": now_iso(),
             }

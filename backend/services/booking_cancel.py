@@ -105,7 +105,9 @@ async def post_cancellation(db, booking: dict, *, reason: str, cfee: float, refu
         )
         if not existing_inv:
             retained = money(paid) - money(refund)  # uang yang tetap di perusahaan
-            fee_status = "paid" if retained >= money(cfee) else ("partial" if retained > 0 else "sent")
+            # L-32: terbit ≠ terkirim — invoice denda yang belum dibayar lahir `draft` (+`issued_at`); `sent`
+            # hanya setelah benar-benar dikirim (WA/tandai terkirim). Dulu lahir `sent`.
+            fee_status = "paid" if retained >= money(cfee) else ("partial" if retained > 0 else "draft")
             inv_doc = {
                 "id": new_id("inv"),
                 # Ikuti aturan penomoran "invoice" (dulu pola lama tetap INV-YYYY-NNNN).

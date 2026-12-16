@@ -44,6 +44,8 @@ async def issue_receipt(db, gid: str, gpid: str, user) -> dict:
     gp = await grp._receipt_or_404(db, gid, gpid)
     if gp.get("receipt_no"):
         return gp
+    if gp.get("reversed_by_id"):  # L-18: penerimaan salah catat yang sudah dibalik
+        raise GroupError("Penerimaan ini sudah dibalik (salah catat) — kwitansi tidak diterbitkan")
     if gp.get("state") != "applied":
         raise GroupError("Penerimaan belum selesai diterapkan — muat ulang", status_code=409)
     owner, now = uuid.uuid4().hex, datetime.now(timezone.utc)
@@ -227,19 +229,25 @@ async def issue_group_invoice(db, gid: str, body, user) -> dict:
     return safe_doc(doc)
 
 
-async def sync_group_invoices(db, gid: str) -> int:
+async def sync_group_invoices(db, gid: str, *, keep_paid: bool = True) -> int:
     """Setelah penerimaan/realokasi/refund grup: invoice grup → partial/paid dari basis Σ terbayar unit
-    (`booking_ids`). Satu panggilan per operasi grup; tidak pernah menurunkan `paid` (E-09)."""
+    (`booking_ids`). Satu panggilan per operasi grup; tidak pernah menurunkan `paid` (E-09) — kecuali
+    pembalik penerimaan salah catat (`keep_paid=False`, L-18). Alokasi dicatat append-only (L-32)."""
     n = 0
-    async for inv in db.invoices.find({"group_id": gid, "scope": "group", "status": {"$nin": ["void", "paid"]}},
-                                      {"_id": 0}):
-        covered = docs.invoice_paid_portion(inv, await docs.paid_basis(db, inv))
+    skip = ["void", "paid"] if keep_paid else ["void"]
+    async for inv in db.invoices.find({"group_id": gid, "scope": "group", "status": {"$nin": skip}}, {"_id": 0}):
+        covered = await docs.record_allocation(db, inv, source="group_sync")
         amount = money(inv.get("amount"))
-        new = "paid" if amount > 0 and covered >= amount else ("partial" if covered > 0 else None)
+        if keep_paid:
+            new = "paid" if amount > 0 and covered >= amount else ("partial" if covered > 0 else None)
+        else:
+            new = docs.invoice_status_for(inv, covered, keep_paid=False)
+        patch = {"allocated_amount": covered} if money(inv.get("allocated_amount")) != covered else {}
         if new and new != inv.get("status"):
-            res = await db.invoices.update_one({"id": inv["id"], "status": inv.get("status")},
-                                               {"$set": {"status": new, "paid_at": now_iso() if new == "paid" else None}})
-            n += res.modified_count
+            patch.update({"status": new, "paid_at": (inv.get("paid_at") or now_iso()) if new == "paid" else None})
+        if patch:
+            res = await db.invoices.update_one({"id": inv["id"], "status": inv.get("status")}, {"$set": patch})
+            n += res.modified_count if "status" in patch else 0
     return n
 
 

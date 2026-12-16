@@ -30,8 +30,10 @@ async def list_payments(booking_id: str = Query(default=None), limit: int = Quer
 async def create_payment(body: PaymentCreate, user=Depends(FIN),
                          idempotency_key: str = Header(default=None, alias="Idempotency-Key")):
     db = get_db()
-    bk = await db.bookings.find_one({"id": body.booking_id}, {"_id": 0, "group_code": 1, "status": 1})
-    if bk and bk.get("group_code") and bk.get("status") != "cancelled":
+    bk = await db.bookings.find_one({"id": body.booking_id},
+                                    {"_id": 0, "group_code": 1, "group_finance_mode": 1, "status": 1})
+    from services.booking_groups import is_group_finance  # rombongan lama (per_unit_legacy) tetap per unit
+    if bk and is_group_finance(bk) and bk.get("status") != "cancelled":
         # Multi-unit: pembayaran anak grup dicatat di level GRUP (alokasi DP-dulu + gerbang DP grup);
         # pembayaran per unit akan memecah grup (unit dikonfirmasi satu per satu). Sisa denda pembatalan
         # per unit (booking batal) tetap lewat sini.

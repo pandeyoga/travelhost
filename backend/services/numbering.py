@@ -53,6 +53,8 @@ REGISTRY_BY_KEY = {r["key"]: r for r in REGISTRY}
 # reset (mis. tahunan → tidak pernah) membuat scope counter baru mulai dari 1 → INV-2026-0001 ganda.
 _TAKEN_IN = {"invoice": ("invoices", "number"), "invoice_dp": ("invoices", "number"),
              "invoice_settlement": ("invoices", "number"), "receipt": ("payments", "receipt_no")}
+# Koleksi tambahan pemakai nomor yang sama (H-06: kwitansi GRUP disimpan di group_payments.receipt_no).
+_TAKEN_EXTRA = {"receipt": (("group_payments", "receipt_no"),)}
 GROUP_LABELS = {"keuangan": "Keuangan & Dokumen"}
 
 
@@ -213,8 +215,14 @@ async def generate(db, key: str, context: dict = None) -> str:
     n = await next_seq(db, scope)
     number = render(rule["pattern"], tokens, n, int(rule["width"]), dt)
     coll, field = _TAKEN_IN.get(key, (None, None))
+    taken = ([(coll, field)] if coll else []) + list(_TAKEN_EXTRA.get(key, ()))
     for _ in range(5000):  # batas aman; tiap langkah menaikkan counter (atomik) → tetap bebas balapan
-        if not coll or not await db[coll].find_one({field: number}, {"_id": 1}):
+        used = False
+        for c, f in taken:
+            if await db[c].find_one({f: number}, {"_id": 1}):
+                used = True
+                break
+        if not used:
             break
         n = await next_seq(db, scope)
         number = render(rule["pattern"], tokens, n, int(rule["width"]), dt)

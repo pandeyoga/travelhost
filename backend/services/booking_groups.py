@@ -1,26 +1,33 @@
 """services/booking_groups.py — BOOKING MULTI-UNIT "satu transaksi" (grup, kode GRP-xxxx).
 
 Permintaan klien 16/12/2026: satu pelanggan memesan beberapa unit (≥5) sekaligus tanpa input satu per satu.
-Desain mengikuti audit R5 (docs/audit): grup = INDUK tipis; tiap unit tetap 1 booking anak (dispatch, trip,
-fee sopir, kalender, invoice per unit tidak berubah). Yang ditambahkan di level grup:
+Desain mengikuti audit R5 (docs/audit, spesifikasi docs/audit/perbaikan/grup-spek.md): grup = INDUK tipis;
+tiap unit tetap 1 booking anak (dispatch, trip, fee sopir, kalender tetap per unit). Di level grup:
 
-- `booking_groups` — kode GRP, pelanggan, jumlah unit (2–30), mode DP, batas hold BERSAMA, idempotensi.
-  Grup TIDAK menyimpan total/terbayar/status tampilan: semuanya DITURUNKAN dari anak (`derive_group`) —
-  satu sumber angka (INV-G5).
-- Pembuatan = saga tanpa transaksi (MongoDB standalone): grup `creating` → anak di-insert di bawah kunci
-  armada+sopir → `active`. Gagal di tengah → anak dihapus & grup `failed`; crash → penyapu (`sweep`).
-  Kunci idempoten + sidik permintaan: klik ganda/ulang jaringan = satu grup (R4-19).
-- Pembayaran grup (`group_payments`): satu transfer pelanggan → RENCANA alokasi disimpan DULU (R5-01:
-  dihitung ulang saat retry = nominal salah), lalu diterapkan per unit lewat jalur pembayaran atomik yang sama
-  (services.payments_core, kunci `gp:{id}:{baris}`). Alokasi DP-dulu, lalu unit yang berangkat paling awal
-  (R5 §7.4; proporsional terbukti gagal ±99% kasus). Kelebihan bayar ditolak (titipan = P1, R5-03).
-- Gerbang DP PER GRUP (R5-02): unit `hold` dikonfirmasi SERENTAK saat semua DP unit terpenuhi — dulu DP
-  sebagian memecah grup (sebagian unit confirmed, sisanya hangus disapu).
-- Satu WhatsApp per grup (K-21): dibuat/instruksi DP, pembayaran, konfirmasi.
+- `booking_groups` — kode GRP, pelanggan, jumlah unit (2–30), mode DP, batas hold BERSAMA, idempotensi,
+  `finance_mode` (group | per_unit_legacy = rombongan lama E20 hasil migrasi, tetap dibayar per unit),
+  `pricing_mode` (per_unit | package). Grup TIDAK menyimpan total/terbayar/status tampilan: semuanya
+  DITURUNKAN dari anak (`derive_group`) — satu sumber angka (INV-G5).
+- Operasi grup memegang `active_op` (lease + pemilik + heartbeat, H-08): dua operasi bersamaan → 409;
+  proses mati → lease habis, penyapu melanjutkan rencana tersimpan.
+- Pembuatan = saga tanpa transaksi: grup `creating` → anak di-insert di bawah kunci armada+sopir → `active`.
+- Pembayaran grup (`group_payments`): RENCANA alokasi disimpan DULU (R5-01), diterapkan per unit lewat
+  services.payments_core (kunci `gp:{id}:{baris}`). Uang yang tidak muat (lebih bayar, transfer terlambat
+  ke grup tanpa unit aktif) dicatat sebagai TITIPAN (`unapplied_amount`, H-04) — bisa dialokasikan kemudian
+  atau dikembalikan. Potongan PPh 23 disimpan sebagai data (`withholding`, H-05; perlu dikonfirmasi ke
+  konsultan).
+- Gerbang DP PER GRUP (R5-02): unit `hold` dikonfirmasi SERENTAK saat semua DP unit terpenuhi.
+- Satu WhatsApp per grup (K-21/H-12); event grup punya penanda terkirim (`created_event_at`,
+  `confirmed_event_at`, `group_payments.event_at`) — penyapu mengirim ulang yang hilang karena crash.
+Batal sebagian/jadwal ulang/harga paket: services/group_ops.py · kwitansi & invoice grup: services/group_docs.py ·
+halaman publik & bukti transfer grup: services/group_public.py.
 """
+import asyncio
 import hashlib
 import json
-from contextlib import AsyncExitStack
+import re
+import uuid
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -30,17 +37,22 @@ from pymongo.errors import DuplicateKeyError
 from core_utils import money, new_id, now_iso, safe_doc
 from services.audit import record
 from services.availability import (assert_vehicle_bookable, driver_lock, find_conflicts,
-                                   find_driver_conflicts, find_maintenance_conflicts, named_lock,
-                                   vehicle_lock)
+                                   find_driver_conflicts, find_maintenance_conflicts, vehicle_lock)
 from services.counters import next_booking_code, next_free_code
 from services.events import emit
 from services.finance import derive_payment_status
-from services.geo import parse_iso
+from services.geo import BUSINESS_TZ, parse_iso
 from services.pricing import compute_quote, get_dp_percent, get_pricing_rules, span_days
 
 GROUP_MIN_UNITS, GROUP_MAX_UNITS = 2, 30
+MAX_HOLD_UNITS_PER_CUSTOMER = 30  # R5 §5.4: armada tak bisa dikunci hold berulang oleh satu pelanggan
 RECEIVING = ("hold", "confirmed", "ongoing", "completed")  # anak yang menerima alokasi pembayaran
 STUCK_MINUTES = 10
+EVENT_GRACE_MINUTES = 2
+OP_LEASE_SECONDS = 30
+OP_WAIT_SECONDS = 8.0
+FINANCE_GROUP, FINANCE_LEGACY = "group", "per_unit_legacy"
+_TZ_SUFFIX = re.compile(r"(Z|[+-]\d{2}:?\d{2})$")
 
 
 class GroupError(HTTPException):
@@ -48,10 +60,78 @@ class GroupError(HTTPException):
         super().__init__(status_code=status_code, detail=detail)
 
 
+def rp(v) -> str:
+    return f"Rp {money(v):,}".replace(",", ".")
+
+
 def request_hash(payload: dict) -> str:
     """Sidik permintaan (sha256 JSON kanonik) — kunci idempoten sama + isi berbeda = 409."""
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
 
+
+def is_group_finance(booking: dict) -> bool:
+    """Anak grup yang uang/status/invoicenya dikelola di LEVEL GRUP (bukan rombongan lama per unit)."""
+    b = booking or {}
+    return bool(b.get("group_code")) and (b.get("group_finance_mode") or FINANCE_GROUP) == FINANCE_GROUP
+
+
+def aware_iso(value, label: str) -> str:
+    """H-16/INV-G15: waktu dari klien WAJIB ber-zona (…Z / +07:00). Waktu naif dulu dibaca sebagai UTC →
+    jadwal bergeser 7 jam bila browser mengirim jam lokal."""
+    s = str(value or "").strip()
+    dt = parse_iso(s)
+    if not dt or not _TZ_SUFFIX.search(s):
+        raise GroupError(f"{label}: format waktu wajib ISO ber-zona (mis. 2027-01-05T08:00:00+07:00)")
+    return dt.isoformat()
+
+
+def wib_date(value) -> str:
+    dt = parse_iso(value)
+    return dt.astimezone(BUSINESS_TZ).date().isoformat() if dt else ""
+
+
+# ---------------------------------------------------------------- kunci operasi grup (H-08)
+
+@asynccontextmanager
+async def group_op(db, gid: str, kind: str, *, wait: float = OP_WAIT_SECONDS):
+    """`active_op` pada dokumen grup: {id, kind, owner, lease_until}. Ambil = CAS (kosong ATAU lease habis),
+    heartbeat memperpanjang lease selama operasi berjalan (operasi 30 unit bisa > 20 dtk — mutex lama
+    diambil alih di tengah jalan), lepas = CAS pada id milik sendiri. Gagal ambil dalam `wait` → 409."""
+    op_id, owner = new_id("gop"), uuid.uuid4().hex
+    deadline = asyncio.get_running_loop().time() + max(wait, 0)
+    while True:
+        now = datetime.now(timezone.utc)
+        got = await db.booking_groups.find_one_and_update(
+            {"id": gid, "$or": [{"active_op": None}, {"active_op.lease_until": {"$lt": now.isoformat()}}]},
+            {"$set": {"active_op": {"id": op_id, "kind": kind, "owner": owner, "started_at": now.isoformat(),
+                                    "lease_until": (now + timedelta(seconds=OP_LEASE_SECONDS)).isoformat()}}},
+            projection={"_id": 1})
+        if got:
+            break
+        cur = await db.booking_groups.find_one({"id": gid}, {"_id": 0, "active_op": 1})
+        if not cur:
+            raise GroupError("Grup booking tidak ditemukan", status_code=404)
+        if asyncio.get_running_loop().time() >= deadline:
+            busy = (cur.get("active_op") or {}).get("kind") or "operasi lain"
+            raise GroupError(f"Grup sedang diproses ({busy}) — coba lagi sebentar", status_code=409)
+        await asyncio.sleep(0.05)
+
+    async def _beat():
+        while True:
+            await asyncio.sleep(OP_LEASE_SECONDS / 3)
+            lease = (datetime.now(timezone.utc) + timedelta(seconds=OP_LEASE_SECONDS)).isoformat()
+            await db.booking_groups.update_one({"id": gid, "active_op.id": op_id},
+                                               {"$set": {"active_op.lease_until": lease}})
+    beat = asyncio.create_task(_beat())
+    try:
+        yield SimpleNamespace(id=op_id, kind=kind, owner=owner)
+    finally:
+        beat.cancel()
+        await db.booking_groups.update_one({"id": gid, "active_op.id": op_id},
+                                           {"$set": {"active_op": None, "updated_at": now_iso()}})
+
+
+# ---------------------------------------------------------------- pembuatan
 
 async def _auto_base(db, vehicle: dict, s_iso: str, e_iso: str) -> int:
     rules = await get_pricing_rules(db)
@@ -66,12 +146,14 @@ def _overlap(a_s, a_e, b_s, b_e) -> bool:
     return a_s < b_e and b_s < a_e
 
 
-async def _prepare_units(db, units) -> list:
-    """Validasi SEMUA unit sebelum menulis apa pun (armada, sopir, tanggal, master rute, bentrok)."""
+async def _prepare_units(db, units, customer_id: str = None) -> list:
+    """Validasi SEMUA unit sebelum menulis apa pun (armada, sopir, tanggal ber-zona, master rute, bentrok)."""
     from services.refs import destination_or_400, origin_or_400
     prepared = []
     for idx, u in enumerate(units):
         label = f"Unit #{idx + 1}"
+        if customer_id and getattr(u, "customer_id", None) and u.customer_id != customer_id:
+            raise GroupError(f"{label}: semua unit dalam satu transaksi harus milik pelanggan yang sama")
         vehicle = await db.vehicles.find_one({"id": u.vehicle_id}, {"_id": 0})
         if not vehicle:
             raise GroupError(f"{label}: armada tidak ditemukan")
@@ -81,26 +163,21 @@ async def _prepare_units(db, units) -> list:
             driver = await db.drivers.find_one({"id": u.driver_id}, {"_id": 0})
             if not driver:
                 raise GroupError(f"{label}: driver tidak ditemukan")
-        s_dt, e_dt = parse_iso(u.start_datetime), parse_iso(u.end_datetime)
-        if not s_dt or not e_dt:
-            raise GroupError(f"{label}: format tanggal tidak valid")
+        s_iso = aware_iso(u.start_datetime, f"{label} mulai")
+        e_iso = aware_iso(u.end_datetime, f"{label} selesai")
+        s_dt, e_dt = parse_iso(s_iso), parse_iso(e_iso)
         if e_dt <= s_dt:
             raise GroupError(f"{label}: tanggal selesai harus setelah mulai")
-        s_iso, e_iso = s_dt.isoformat(), e_dt.isoformat()
         destination = await destination_or_400(db, u.destination, field_label=f"{label}: destinasi")
         origin = await origin_or_400(db, u.origin, field_label=f"{label}: titik jemput")
         add_ons = [a.model_dump() if hasattr(a, "model_dump") else dict(a) for a in (u.add_ons or [])]
-        base = money(u.base_price)
-        if base <= 0:
-            base = await _auto_base(db, vehicle, s_iso, e_iso)
-        if base <= 0:
-            raise GroupError(f"{label} ({vehicle.get('name')}): tarif otomatis tidak tersedia — isi harga manual")
-        total = money(base + sum(float(a.get("amount", 0) or 0) for a in add_ons))
+        manual = money(u.base_price)
+        tariff = manual if manual > 0 else await _auto_base(db, vehicle, s_iso, e_iso)
         prepared.append({"u": u, "vehicle": vehicle, "driver": driver, "s_iso": s_iso, "e_iso": e_iso,
-                         "s_dt": s_dt, "e_dt": e_dt, "add_ons": add_ons, "base": base, "total": total,
-                         "destination": destination, "origin": origin})
-    # Bentrok ANTAR-unit dalam grup — armada sama ATAU sopir sama dengan waktu beririsan (INV-G13;
-    # dulu hanya armada: satu sopir bisa dijanjikan ke dua unit sekaligus).
+                         "s_dt": s_dt, "e_dt": e_dt, "add_ons": add_ons, "tariff": tariff,
+                         "addons_total": money(sum(float(a.get("amount", 0) or 0) for a in add_ons)),
+                         "destination": destination, "origin": origin, "index": idx + 1})
+    # Bentrok ANTAR-unit dalam grup — armada sama ATAU sopir sama dengan waktu beririsan (INV-G13).
     for i in range(len(prepared)):
         for j in range(i + 1, len(prepared)):
             a, b = prepared[i], prepared[j]
@@ -113,28 +190,84 @@ async def _prepare_units(db, units) -> list:
     return prepared
 
 
+def _price_units(prepared: list, pricing_mode: str, package_total) -> None:
+    """Harga per unit (`base`, `total`) — mode per unit: tarif/manual; mode paket: `split_package`
+    berbobot tarif (INV-G16: Σ package_share = package_total)."""
+    from services.group_ops import split_package
+    if pricing_mode == "package":
+        pkg = money(package_total)
+        if pkg <= 0:
+            raise GroupError("Harga paket wajib diisi (lebih dari 0)")
+        weights = [p["tariff"] for p in prepared]
+        if any(w <= 0 for w in weights) and any(w > 0 for w in weights):
+            bad = next(p for p in prepared if p["tariff"] <= 0)
+            raise GroupError(f"Unit #{bad['index']} ({bad['vehicle'].get('name')}): tarif acuan tidak tersedia — "
+                             "isi harga acuan unit agar paket bisa dibagi berbobot")
+        order = sorted(range(len(prepared)), key=lambda i: (prepared[i]["s_iso"], prepared[i]["index"]))
+        shares = split_package(pkg, weights, order)
+        for p, share in zip(prepared, shares):
+            p["base"], p["package_share"], p["package_weight"] = share, share, p["tariff"]
+            p["total"] = share + p["addons_total"]
+        return
+    for p in prepared:
+        if p["tariff"] <= 0:
+            raise GroupError(f"Unit #{p['index']} ({p['vehicle'].get('name')}): tarif otomatis tidak tersedia — "
+                             "isi harga manual")
+        p["base"] = p["tariff"]
+        p["total"] = money(p["base"] + p["addons_total"])
+
+
 async def _check_availability(db, prepared) -> None:
     """Cek otoritatif (dipanggil DI DALAM kunci armada & sopir)."""
-    for idx, p in enumerate(prepared):
+    for p in prepared:
         name = p["vehicle"].get("name")
         conf = await find_conflicts(db, p["u"].vehicle_id, p["s_iso"], p["e_iso"])
         if conf:
-            raise GroupError(f"Unit #{idx + 1} ({name}): bentrok booking aktif "
+            raise GroupError(f"Unit #{p['index']} ({name}): bentrok booking aktif "
                              + ", ".join(c.get("code", c.get("id")) for c in conf))
         maint = await find_maintenance_conflicts(db, p["u"].vehicle_id, p["s_iso"], p["e_iso"])
         if maint:
-            raise GroupError(f"Unit #{idx + 1} ({name}): masa perawatan "
+            raise GroupError(f"Unit #{p['index']} ({name}): masa perawatan "
                              + ", ".join((m.get("title") or m.get("type") or "perawatan") for m in maint))
         if p["u"].driver_id:
             dconf = await find_driver_conflicts(db, p["u"].driver_id, p["s_iso"], p["e_iso"])
             if dconf:
-                raise GroupError(f"Unit #{idx + 1}: driver bentrok {dconf[0].get('code')}")
+                raise GroupError(f"Unit #{p['index']}: driver bentrok {dconf[0].get('code')}")
+
+
+def _pricing_of(body) -> tuple:
+    mode = (getattr(body, "pricing_mode", None) or "per_unit").strip().lower()
+    if mode not in ("per_unit", "package"):
+        raise GroupError("Mode harga tidak dikenal (per_unit / package)")
+    return mode, (money(getattr(body, "package_total", 0)) if mode == "package" else None)
 
 
 def _hash_body(body) -> str:
-    return request_hash({"customer_id": body.customer_id, "require_dp": bool(body.require_dp),
-                         "note": body.note or "",
-                         "units": [u.model_dump() if hasattr(u, "model_dump") else dict(u) for u in body.units]})
+    payload = {"customer_id": body.customer_id, "require_dp": bool(body.require_dp), "note": body.note or "",
+               "units": [u.model_dump() if hasattr(u, "model_dump") else dict(u) for u in body.units]}
+    mode, pkg = _pricing_of(body)
+    if mode == "package":  # kunci lama (tanpa paket) tetap menghasilkan sidik yang sama
+        payload.update({"pricing_mode": mode, "package_total": pkg})
+    return request_hash(payload)
+
+
+async def quote_group(db, body) -> dict:
+    """Pratinjau harga per unit + pembagian paket + Σ DP (tanpa menulis apa pun)."""
+    from services.pricing import dp_amount_for
+    n = len(body.units or [])
+    if n < GROUP_MIN_UNITS or n > GROUP_MAX_UNITS:
+        raise GroupError(f"Booking multi-unit berisi {GROUP_MIN_UNITS}–{GROUP_MAX_UNITS} unit (diterima {n})")
+    prepared = await _prepare_units(db, body.units, body.customer_id)
+    mode, pkg = _pricing_of(body)
+    _price_units(prepared, mode, pkg)
+    pct = await get_dp_percent(db) if body.require_dp else 0
+    rounding = (await get_pricing_rules(db)).get("rounding")
+    rows = [{"index": p["index"], "vehicle_id": p["u"].vehicle_id, "vehicle_name": p["vehicle"].get("name"),
+             "tariff": p["tariff"], "base": p["base"], "add_ons": p["addons_total"], "total": p["total"],
+             "package_share": p.get("package_share"), "dp": dp_amount_for(p["total"], pct, rounding) if pct else 0}
+            for p in prepared]
+    return {"pricing_mode": mode, "package_total": pkg, "dp_percent": pct, "units": rows,
+            "total": sum(r["total"] for r in rows), "dp_total": sum(r["dp"] for r in rows)}
 
 
 async def create_group(db, body, user) -> dict:
@@ -152,29 +285,38 @@ async def create_group(db, body, user) -> dict:
     customer = await db.customers.find_one({"id": body.customer_id}, {"_id": 0})
     if not customer:
         raise GroupError("Customer tidak ditemukan")
-    prepared = await _prepare_units(db, body.units)
+    mode, pkg = _pricing_of(body)
+    prepared = await _prepare_units(db, body.units, body.customer_id)
+    _price_units(prepared, mode, pkg)
     ts = now_iso()
     hold = {}
     require_dp = bool(body.require_dp) and (await get_dp_percent(db)) > 0  # E-35: DP 0% → langsung confirmed
     if require_dp:
+        holding = await db.bookings.count_documents({"customer_id": body.customer_id, "status": "hold"})
+        if holding + n > MAX_HOLD_UNITS_PER_CUSTOMER:
+            raise GroupError(f"Pelanggan ini sudah menahan {holding} unit (hold). Maksimal "
+                             f"{MAX_HOLD_UNITS_PER_CUSTOMER} unit hold per pelanggan — selesaikan DP grup lain dulu")
         flow = await bf.get_flow(db)
         pct = await get_dp_percent(db)
         rounding = (await get_pricing_rules(db)).get("rounding")
         base_now = datetime.now(timezone.utc)  # SATU batas hold untuk semua unit (INV-G6)
-        hold = {"dp_percent": pct, "hold_hours": None, "hold_expires_at": None}
         for p in prepared:
             p["hold"] = bf.hold_fields(total=p["total"], dp_percent=pct, now=base_now,
                                        hold_hours=flow.get("approval_hold_hours") or 24, rounding=rounding)
-        hold["hold_expires_at"] = prepared[0]["hold"]["hold_expires_at"]
-        hold["hold_hours"] = prepared[0]["hold"]["hold_hours"]
+        hold = {"dp_percent": pct, "hold_expires_at": prepared[0]["hold"]["hold_expires_at"]}
     gid = new_id("grp")
     group = {
         "id": gid, "code": await next_free_code(db, "booking_group", lambda k: f"GRP-{k:04d}", "booking_groups"),
         "customer_id": body.customer_id, "customer_name": customer.get("name"),
-        "state": "creating", "finance_mode": "group", "unit_count": n,
+        "state": "creating", "finance_mode": FINANCE_GROUP, "unit_count": n,
+        "kind": "multi_unit" if len({p["u"].vehicle_id for p in prepared}) == n else "multi_leg",
+        "pricing_mode": mode, "package_total": pkg,
         "require_dp": require_dp, "dp_percent": hold.get("dp_percent"),
         "hold_expires_at": hold.get("hold_expires_at"), "note": body.note or "",
         "idempotency_key": idem, "request_hash": rhash, "confirmed_at": None,
+        "created_event_at": None, "confirmed_event_at": None, "public_token_version": 1,
+        "active_op": {"id": f"create:{gid}", "kind": "create", "owner": "create",
+                      "lease_until": (datetime.now(timezone.utc) + timedelta(minutes=STUCK_MINUTES)).isoformat()},
         "created_by": (user or {}).get("id"), "created_at": ts, "updated_at": ts,
     }
     try:
@@ -191,7 +333,7 @@ async def create_group(db, body, user) -> dict:
             for did in sorted({p["u"].driver_id for p in prepared if p["u"].driver_id}):
                 await locks.enter_async_context(driver_lock(db, did))
             await _check_availability(db, prepared)
-            for idx, p in enumerate(prepared):
+            for p in prepared:
                 doc = {
                     "id": new_id("bk"), "code": await next_booking_code(db),
                     "customer_id": body.customer_id, "customer_name": customer.get("name"),
@@ -203,27 +345,29 @@ async def create_group(db, body, user) -> dict:
                     "base_price": p["base"], "add_ons": p["add_ons"], "total_amount": p["total"],
                     "paid_amount": 0, "payment_status": "belum_bayar",
                     "status": "hold" if require_dp else "confirmed",
-                    "notes": body.note or "", "created_at": ts, "source": "erp_group",
-                    "group_id": gid, "group_code": group["code"], "group_size": n, "group_index": idx + 1,
+                    # C-17/H-16: catatan grup TIDAK disalin ke anak (satu sumber di dokumen grup).
+                    "notes": "", "created_at": ts, "source": "erp_group",
+                    "group_id": gid, "group_code": group["code"], "group_size": n, "group_index": p["index"],
+                    "group_finance_mode": FINANCE_GROUP,
+                    **({"package_share": p["package_share"], "package_weight": p["package_weight"]}
+                       if mode == "package" else {}),
                     **(p.get("hold") or {}),
                 }
                 await db.bookings.insert_one(dict(doc))
                 children.append(doc)
     except BaseException:
         # Saga: tanpa transaksi → kompensasi. Anak baru belum punya pembayaran/trip → aman dihapus.
-        # Grup yang tak pernah jadi ikut dihapus agar formulir yang diperbaiki (armada lain) bisa
-        # dikirim ulang dengan kunci idempoten yang sama. Crash proses → penyapu menandai `failed`.
         await db.bookings.delete_many({"group_id": gid, "paid_amount": {"$in": [0, 0.0, None]}})
         await db.booking_groups.delete_one({"id": gid, "state": "creating"})
         raise
     await db.booking_groups.update_one({"id": gid, "state": "creating"},
-                                       {"$set": {"state": "active", "updated_at": now_iso()}})
-    group["state"] = "active"
+                                       {"$set": {"state": "active", "active_op": None, "updated_at": now_iso()}})
+    group.update({"state": "active", "active_op": None})
     summary = derive_group(group, children)
     await record(db, actor=user, action="create", entity_type="booking_group", entity_id=gid,
                  summary=(f"Buat booking multi-unit {group['code']}: {n} unit ({customer.get('name')}) — "
-                          f"total Rp {summary['total_amount']:,}").replace(",", "."))
-    await _notify_created(db, group, children, summary, customer)
+                          f"total {rp(summary['total_amount'])}" + (f" (paket {rp(pkg)})" if pkg else "")))
+    await deliver_created_event(db, group)
     return await group_detail(db, gid)
 
 
@@ -239,28 +383,44 @@ async def _replay(db, prior: dict, rhash: str) -> dict:
     raise GroupError("Percobaan sebelumnya dengan kunci ini gagal — ulangi dari formulir baru", status_code=409)
 
 
-async def _notify_created(db, group, children, summary, customer) -> None:
-    """Satu WA per grup (K-21). Mode DP → instruksi DP Σ per unit; tanpa DP → konfirmasi."""
+async def _customer_phone(db, g: dict) -> str:
+    cust = await db.customers.find_one({"id": g.get("customer_id")}, {"_id": 0, "phone": 1}) or {}
+    return cust.get("phone") or ""
+
+
+async def deliver_created_event(db, group: dict) -> None:
+    """Satu WA per grup (K-21). Mode DP → instruksi DP Σ per unit + tautan halaman status grup (H-11);
+    tanpa DP → konfirmasi. Penanda `created_event_at` (H-08): crash sesudah aktivasi → penyapu mengirim
+    ulang (event ber-dedupe, jadi tak pernah ganda)."""
     from services import booking_flow as bf
+    from services.group_public import status_link
+    children = await _children(db, group["id"])
+    if not children:
+        return
+    summary = derive_group(group, children)
     lead = children[0]
-    cust = await db.customers.find_one({"id": group["customer_id"]}, {"_id": 0, "phone": 1}) or {}
+    phone = await _customer_phone(db, group)
     unit_label = f"{group['unit_count']} unit ({group['code']})"
-    if group["require_dp"]:
+    if group.get("require_dp"):
+        url = await status_link(db, group)
         await emit(db, "booking.hold_created", {
             "booking_id": lead["id"], "group_id": group["id"], "code": group["code"],
-            "customer_name": customer.get("name"), "phone": cust.get("phone"),
+            "customer_name": group.get("customer_name"), "phone": phone,
             "vehicle_name": unit_label, "total_amount": float(summary["total_amount"]),
             "dp_amount": float(summary["dp_required"]), "hold_expires_at": group.get("hold_expires_at") or "",
-            "start_datetime": summary.get("start_datetime") or "", "status_url": "",
-            "status_hint": "Kirim bukti transfer DP dengan membalas pesan ini.",
+            "start_datetime": summary.get("start_datetime") or "", "status_url": url,
+            "status_hint": (f"Unggah bukti transfer di halaman status grup: {url}" if url
+                            else "Kirim bukti transfer DP dengan membalas pesan ini."),
         }, source="booking_groups", ref_type="booking_group", ref_id=group["id"],
             dedupe_key=f"booking.hold_created:group:{group['id']}")
     else:
         await bf.emit_booking_confirmed(db, lead, overrides={
-            "code": group["code"], "customer_name": customer.get("name"), "phone": cust.get("phone"),
-            "total_amount": float(summary["total_amount"]), "vehicle_name": unit_label,
+            "group_id": group["id"], "code": group["code"], "customer_name": group.get("customer_name"),
+            "phone": phone, "total_amount": float(summary["total_amount"]), "vehicle_name": unit_label,
             "start_datetime": summary.get("start_datetime")}, source="booking_groups",
             dedupe_key=f"booking.confirmed:group:{group['id']}")
+    await db.booking_groups.update_one({"id": group["id"], "created_event_at": None},
+                                       {"$set": {"created_event_at": now_iso()}})
 
 
 # ---------------------------------------------------------------- turunan (satu sumber angka)
@@ -276,8 +436,8 @@ def _order(children):
     return sorted(children, key=lambda b: (str(b.get("start_datetime") or ""), int(b.get("group_index") or 0)))
 
 
-def derive_group(group: dict, children: list) -> dict:
-    """Ringkasan grup DITURUNKAN dari anak (tidak pernah disimpan — INV-G5)."""
+def derive_group(group: dict, children: list, payments: list = None) -> dict:
+    """Ringkasan grup DITURUNKAN dari anak (+ titipan/PPh dari group_payments; tidak pernah disimpan, INV-G5)."""
     active = [c for c in children if c.get("status") != "cancelled"]
     counts = {}
     for c in children:
@@ -300,6 +460,8 @@ def derive_group(group: dict, children: list) -> dict:
         status = "confirmed"
     starts = [c.get("start_datetime") for c in active if c.get("start_datetime")]
     ends = [c.get("end_datetime") for c in active if c.get("end_datetime")]
+    receipts = [p for p in payments or [] if p.get("kind", "receipt") == "receipt"]
+    wh = [p.get("withholding") or {} for p in receipts]
     return {
         "status": status, "status_counts": counts, "unit_count": len(children), "active_units": len(active),
         "total_amount": total, "paid_amount": paid_active, "retained_cancelled": retained,
@@ -307,6 +469,9 @@ def derive_group(group: dict, children: list) -> dict:
         "payment_status": derive_payment_status(paid_active, total),
         "dp_required": dp_required, "dp_paid": dp_paid, "dp_outstanding": max(dp_required - dp_paid, 0),
         "start_datetime": min(starts) if starts else None, "end_datetime": max(ends) if ends else None,
+        "unapplied_amount": sum(money(p.get("unapplied_amount")) for p in receipts),
+        "withholding_total": sum(money(w.get("amount")) for w in wh),
+        "withholding_pending": sum(money(w.get("amount")) for w in wh if w.get("status") != "received"),
     }
 
 
@@ -321,29 +486,51 @@ async def group_or_404(db, gid: str) -> dict:
     return g
 
 
+def require_finance_group(g: dict) -> None:
+    if g.get("finance_mode") == FINANCE_LEGACY:
+        raise GroupError(f"{g.get('code')} adalah rombongan lama (per unit) — catat pembayaran, invoice, dan "
+                         "pembatalan per unit dari daftar Booking", status_code=409)
+    if g.get("state") != "active":
+        raise GroupError("Grup belum/tidak aktif")
+
+
 async def group_detail(db, gid: str) -> dict:
     g = await group_or_404(db, gid)
     kids = await _children(db, gid)
     pays = await db.group_payments.find({"group_id": gid}, {"_id": 0}).sort("created_at", -1).to_list(500)
-    return safe_doc({**g, "summary": derive_group(g, kids), "bookings": kids, "payments": pays})
+    invs = await db.invoices.find({"group_id": gid, "scope": "group", "archived": {"$ne": True}},
+                                  {"_id": 0}).sort("created_at", -1).to_list(50)
+    proofs = await db.payment_proofs.find({"group_id": gid}, {"_id": 0}).sort("created_at", -1).to_list(50)
+    ops = await db.group_ops.find({"group_id": gid}, {"_id": 0}).sort("created_at", -1).to_list(50)
+    from services.media_lib import signed_url  # S-04: bukti transfer = URL bertanda tangan
+    for p in proofs:
+        p["media_url"] = await signed_url(db, p.get("media_url") or "")
+    g.pop("request_hash", None)
+    return safe_doc({**g, "summary": derive_group(g, kids, pays), "bookings": kids, "payments": pays,
+                     "invoices": invs, "proofs": proofs, "ops": ops})
 
 
 async def list_groups(db, *, q: str = "", status: str = "", limit: int = 100, skip: int = 0) -> list:
     query = {"state": "active"}
     if q:
-        import re
         rx = {"$regex": re.escape(q.strip()), "$options": "i"}
         query["$or"] = [{"code": rx}, {"customer_name": rx}]
-    groups = await db.booking_groups.find(query, {"_id": 0}).sort("created_at", -1).skip(skip).to_list(limit)
+    groups = await db.booking_groups.find(query, {"_id": 0, "request_hash": 0}).sort("created_at", -1).skip(skip).to_list(limit)
     if not groups:
         return []
-    kids = await db.bookings.find({"group_id": {"$in": [g["id"] for g in groups]}}, {"_id": 0}).to_list(5000)
-    by = {}
+    ids = [g["id"] for g in groups]
+    kids = await db.bookings.find({"group_id": {"$in": ids}}, {"_id": 0}).to_list(5000)
+    pays = await db.group_payments.find({"group_id": {"$in": ids}, "kind": "receipt"},
+                                        {"_id": 0, "group_id": 1, "kind": 1, "unapplied_amount": 1,
+                                         "withholding": 1}).to_list(5000)
+    by, pby = {}, {}
     for k in kids:
         by.setdefault(k["group_id"], []).append(k)
+    for p in pays:
+        pby.setdefault(p["group_id"], []).append(p)
     out = []
     for g in groups:
-        s = derive_group(g, by.get(g["id"], []))
+        s = derive_group(g, by.get(g["id"], []), pby.get(g["id"], []))
         if status and s["status"] != status:
             continue
         out.append({**g, "summary": s})
@@ -352,9 +539,9 @@ async def list_groups(db, *, q: str = "", status: str = "", limit: int = 100, sk
 
 # ---------------------------------------------------------------- pembayaran grup
 
-def plan_allocation(amount: int, children: list) -> tuple:
+def plan_allocation(amount: int, children: list, start_line: int = 1) -> tuple:
     """Alokasi deterministik (R5 §7.4): DP unit `hold` dulu, lalu sisa ke unit yang berangkat paling awal.
-    Tanpa pembulatan: Σ baris + sisa == amount. Return (lines, unplaced)."""
+    Tanpa pembulatan: Σ baris + sisa == amount. Return (lines, unplaced) — sisa = calon titipan (H-04)."""
     order = [c for c in _order(children) if c.get("status") in RECEIVING]
     left = money(amount)
     alloc = {c["id"]: 0 for c in order}
@@ -373,7 +560,7 @@ def plan_allocation(amount: int, children: list) -> tuple:
         a = min(cap, left)
         alloc[c["id"]] += a
         left -= a
-    lines, no = [], 0
+    lines, no = [], start_line - 1
     for c in order:
         if alloc[c["id"]] > 0:
             no += 1
@@ -388,21 +575,51 @@ async def preview_payment(db, gid: str, amount) -> dict:
     kids = await _children(db, gid)
     lines, left = plan_allocation(money(amount), kids)
     s = derive_group(g, kids)
-    return {"lines": lines, "unplaced": left, "outstanding": s["outstanding"], "dp_outstanding": s["dp_outstanding"]}
+    return {"lines": lines, "unplaced": left, "unapplied_if_accepted": left,
+            "outstanding": s["outstanding"], "dp_outstanding": s["dp_outstanding"]}
 
 
-async def record_group_payment(db, gid: str, body, user) -> dict:
-    """Satu transfer pelanggan → baris per unit. Rencana disimpan sebelum diterapkan (resume aman)."""
+def _withholding(body, amount: int):
+    """H-05: potongan PPh 23 oleh pelanggan korporat = DATA (tidak dialokasikan ke unit, tidak masuk kas).
+    Tarif tidak dihitung sistem (perlu dikonfirmasi ke konsultan); nominal diisi sesuai bukti potong."""
+    w = getattr(body, "withholding", None)
+    if not w:
+        return None
+    wd = w.model_dump() if hasattr(w, "model_dump") else dict(w)
+    amt = money(wd.get("amount"))
+    if amt <= 0:
+        return None
+    if amt > amount:
+        raise GroupError("Potongan PPh 23 tidak boleh melebihi uang yang diterima")
+    status = (wd.get("status") or "pending").strip().lower()
+    if status not in ("pending", "received"):
+        raise GroupError("Status bukti potong: pending / received")
+    return {"type": "pph23", "amount": amt, "bukti_potong_no": (wd.get("bukti_potong_no") or "").strip()[:64],
+            "status": status, "note": "Data saja — perlu dikonfirmasi ke konsultan pajak"}
+
+
+def _bank_time(value) -> str:
+    if not value:
+        return now_iso()
+    iso = aware_iso(value, "Tanggal transfer")
+    if parse_iso(iso) > datetime.now(timezone.utc) + timedelta(minutes=5):
+        raise GroupError("Tanggal transfer tidak boleh di masa depan")
+    return iso
+
+
+async def record_group_payment(db, gid: str, body, user, *, proof_id: str = None) -> dict:
+    """Satu transfer pelanggan → baris per unit (+ titipan bila tak muat). Rencana disimpan sebelum diterapkan."""
     from services.refs import PAYMENT_METHODS, must_be_choice
     amount = money(body.amount)
     if amount <= 0:
         raise GroupError("Nominal pembayaran harus lebih dari 0")
     method = must_be_choice(body.method, PAYMENT_METHODS, field_label="Metode pembayaran", default="transfer")
     idem = (getattr(body, "idempotency_key", None) or "").strip() or None
-    async with named_lock(db, f"group:{gid}", "Pembayaran grup sedang diproses, coba lagi sebentar"):
+    withholding = _withholding(body, amount)
+    paid_at = _bank_time(getattr(body, "paid_at", None))
+    async with group_op(db, gid, "payment"):
         g = await group_or_404(db, gid)
-        if g.get("state") != "active":
-            raise GroupError("Grup belum/tidak aktif")
+        require_finance_group(g)
         if idem:
             prior = await db.group_payments.find_one({"idempotency_key": idem}, {"_id": 0})
             if prior:
@@ -413,13 +630,19 @@ async def record_group_payment(db, gid: str, body, user) -> dict:
                 return safe_doc(prior)
         kids = await _children(db, gid)
         lines, left = plan_allocation(amount, kids)
-        if left > 0:
+        if left > 0 and not getattr(body, "accept_unapplied", False):
             s = derive_group(g, kids)
-            raise GroupError(f"Pembayaran melebihi sisa tagihan grup (sisa Rp {s['outstanding']:,})".replace(",", "."))
+            raise GroupError(
+                f"Pembayaran melebihi sisa tagihan grup (sisa {rp(s['outstanding'])}). Bila memang lebih bayar "
+                f"atau transfer terlambat, catat kelebihan {rp(left)} sebagai titipan (accept_unapplied).")
         gp = {"id": new_id("gpy"), "group_id": gid, "group_code": g.get("code"), "kind": "receipt",
               "amount": amount, "method": method, "note": (body.note or "")[:400], "state": "planned",
-              "plan": lines, "idempotency_key": idem, "recorded_by": (user or {}).get("id"),
-              "paid_at": now_iso(), "created_at": now_iso()}
+              "plan": lines, "unapplied_amount": left, "titipan_refunded": 0, "titipan_refunds": [],
+              "applications": [], "withholding": withholding,
+              "bank_ref": (getattr(body, "bank_ref", "") or "")[:64], "proof_id": proof_id,
+              "idempotency_key": idem, "recorded_by": (user or {}).get("id"),
+              "paid_at": paid_at, "business_date": wib_date(paid_at), "recorded_at": now_iso(),
+              "receipt_no": None, "event_at": None, "created_at": now_iso()}
         try:
             await db.group_payments.insert_one(dict(gp))
         except DuplicateKeyError:
@@ -427,20 +650,21 @@ async def record_group_payment(db, gid: str, body, user) -> dict:
         return await _apply(db, g, gp, user)
 
 
-async def _apply(db, g: dict, gp: dict, user) -> dict:
-    """Terapkan rencana (idempoten per baris), lalu gerbang DP grup + satu WA."""
-    from services.payments_core import record_payment
+async def _apply(db, g: dict, gp: dict, user, *, notify: bool = True) -> dict:
+    """Terapkan rencana (idempoten per baris), lalu gerbang DP grup, sinkron invoice grup, satu WA."""
+    from services.group_docs import sync_group_invoices
+    from services.payments_core import post_group_line
     try:
         for ln in gp["plan"]:
-            await record_payment(db, SimpleNamespace(
-                booking_id=ln["booking_id"], amount=ln["amount"], type=ln["type"], method=gp["method"],
+            await post_group_line(
+                db, booking_id=ln["booking_id"], amount=ln["amount"], ptype=ln["type"], method=gp["method"],
+                cash_effect="in", key=f"gp:{gp['id']}:{ln['line_no']}", user=user,
                 note=f"Pembayaran grup {g.get('code')} (baris {ln['line_no']})" + (f" — {gp['note']}" if gp.get("note") else ""),
-                idempotency_key=f"gp:{gp['id']}:{ln['line_no']}"), user,
-                notify=False, promote=False,
-                extra={"group_id": g["id"], "group_payment_id": gp["id"], "line_no": ln["line_no"]})
+                extra={"group_id": g["id"], "group_payment_id": gp["id"], "line_no": ln["line_no"],
+                       "paid_at": gp.get("paid_at") or now_iso()})
     except HTTPException as exc:
-        # Status unit berubah di sela (mis. dibatalkan per unit) → baris yang sudah masuk tetap tercatat
-        # (idempoten), sisanya ditinjau ops — TIDAK menebak alokasi baru diam-diam.
+        # Status unit berubah di sela (mis. dibatalkan) → baris yang sudah masuk tetap tercatat (idempoten),
+        # sisanya ditinjau ops — TIDAK menebak alokasi baru diam-diam.
         await db.group_payments.update_one({"id": gp["id"], "state": "planned"},
                                            {"$set": {"state": "needs_review", "error": str(exc.detail)[:300]}})
         raise GroupError(f"Sebagian alokasi gagal diterapkan ({exc.detail}) — pembayaran ditandai perlu ditinjau",
@@ -448,28 +672,50 @@ async def _apply(db, g: dict, gp: dict, user) -> dict:
     await db.group_payments.update_one({"id": gp["id"], "state": "planned"},
                                        {"$set": {"state": "applied", "applied_at": now_iso()}})
     confirmed = await evaluate_dp_gate(db, g, user)
+    await sync_group_invoices(db, g["id"])
+    fresh = await db.group_payments.find_one({"id": gp["id"]}, {"_id": 0})
+    if notify and not fresh.get("audit_at"):
+        await record(db, actor=user, action="create", entity_type="group_payment", entity_id=gp["id"],
+                     summary=(f"Pembayaran grup {g.get('code')} {rp(gp['amount'])} → {len(gp['plan'])} unit"
+                              + (f", titipan {rp(gp['unapplied_amount'])}" if money(gp.get("unapplied_amount")) else "")
+                              + (f", PPh 23 {rp(gp['withholding']['amount'])}" if gp.get("withholding") else "")))
+        await db.group_payments.update_one({"id": gp["id"]}, {"$set": {"audit_at": now_iso()}})
+    if money(fresh.get("unapplied_amount")) > 0:
+        from services.notifications import create_task
+        await create_task(db, f"group-unapplied:{gp['id']}", {
+            "type": "group_unapplied_funds",
+            "title": f"Titipan grup {g.get('code')}: {rp(fresh['unapplied_amount'])}",
+            "body": "Uang diterima melebihi tagihan unit aktif (lebih bayar / transfer terlambat). Alokasikan "
+                    "ke unit atau kembalikan (refund) dari halaman grup.",
+            "ref_type": "booking_group", "ref_id": g["id"], "scheduled_at": now_iso(), "target_role": "manager"})
+    if notify:
+        await deliver_payment_event(db, g, fresh)
+    kids = await _children(db, g["id"])
+    return safe_doc({**fresh, "confirmed_units": confirmed, "summary": derive_group(g, kids)})
+
+
+async def deliver_payment_event(db, g: dict, gp: dict) -> None:
+    """Satu WA `payment.recorded` per penerimaan grup + penanda `event_at` (H-08)."""
+    if gp.get("kind") != "receipt" or gp.get("state") != "applied" or gp.get("event_at"):
+        return
     kids = await _children(db, g["id"])
     s = derive_group(g, kids)
-    await record(db, actor=user, action="create", entity_type="group_payment", entity_id=gp["id"],
-                 summary=(f"Pembayaran grup {g.get('code')} Rp {money(gp['amount']):,} → "
-                          f"{len(gp['plan'])} unit").replace(",", "."))
-    cust = await db.customers.find_one({"id": g.get("customer_id")}, {"_id": 0, "phone": 1}) or {}
+    titip = money(gp.get("unapplied_amount"))
     await emit(db, "payment.recorded", {
         "payment_id": gp["id"], "booking_id": kids[0]["id"] if kids else None, "group_id": g["id"],
-        "code": g.get("code"), "customer_name": g.get("customer_name"), "phone": cust.get("phone"),
+        "code": g.get("code"), "customer_name": g.get("customer_name"), "phone": await _customer_phone(db, g),
         "amount": float(gp["amount"]), "type": "group", "type_label": f"pembayaran {s['active_units']} unit",
         "outstanding": float(s["outstanding"]),
         "outstanding_note": ("Pembayaran Anda sudah lunas." if s["outstanding"] <= 0 else
-                             f"Sisa tagihan Rp {s['outstanding']:,}.".replace(",", ".")),
+                             f"Sisa tagihan {rp(s['outstanding'])}.")
+        + (f" Kelebihan {rp(titip)} kami catat sebagai titipan." if titip else ""),
     }, source="booking_groups", ref_type="booking_group", ref_id=g["id"],
         dedupe_key=f"payment.recorded:group:{gp['id']}")
-    out = await db.group_payments.find_one({"id": gp["id"]}, {"_id": 0})
-    return safe_doc({**out, "confirmed_units": confirmed, "summary": s})
+    await db.group_payments.update_one({"id": gp["id"], "event_at": None}, {"$set": {"event_at": now_iso()}})
 
 
 async def evaluate_dp_gate(db, g: dict, user=None) -> int:
     """Gerbang DP GRUP: semua anak `hold` dikonfirmasi SERENTAK saat setiap DP unit terpenuhi (R5-02)."""
-    from services import booking_flow as bf
     kids = await _children(db, g["id"])
     holds = [k for k in kids if k.get("status") == "hold"]
     if not holds or any(money(k.get("paid_amount")) < _dp_of(k) for k in holds):
@@ -483,32 +729,171 @@ async def evaluate_dp_gate(db, g: dict, user=None) -> int:
         await db.booking_groups.update_one({"id": g["id"], "confirmed_at": None}, {"$set": {"confirmed_at": ts}})
         await record(db, actor=user or {}, action="update", entity_type="booking_group", entity_id=g["id"],
                      summary=f"DP grup {g.get('code')} terpenuhi → {n} unit dikonfirmasi serentak")
-        kids = await _children(db, g["id"])
-        s = derive_group(g, kids)
-        cust = await db.customers.find_one({"id": g.get("customer_id")}, {"_id": 0, "phone": 1}) or {}
-        await bf.emit_booking_confirmed(db, kids[0], overrides={
-            "code": g.get("code"), "customer_name": g.get("customer_name"), "phone": cust.get("phone"),
-            "total_amount": float(s["total_amount"]), "paid_amount": float(s["paid_amount"]),
-            "vehicle_name": f"{s['active_units']} unit ({g.get('code')})", "start_datetime": s["start_datetime"]},
-            source="booking_groups", dedupe_key=f"booking.confirmed:group:{g['id']}")
+        await deliver_confirmed_event(db, g)
     return n
+
+
+async def deliver_confirmed_event(db, g: dict) -> None:
+    from services import booking_flow as bf
+    kids = await _children(db, g["id"])
+    if not kids:
+        return
+    s = derive_group(g, kids)
+    await bf.emit_booking_confirmed(db, kids[0], overrides={
+        "group_id": g["id"], "code": g.get("code"), "customer_name": g.get("customer_name"),
+        "phone": await _customer_phone(db, g), "total_amount": float(s["total_amount"]),
+        "paid_amount": float(s["paid_amount"]), "vehicle_name": f"{s['active_units']} unit ({g.get('code')})",
+        "start_datetime": s["start_datetime"]}, source="booking_groups",
+        dedupe_key=f"booking.confirmed:group:{g['id']}")
+    await db.booking_groups.update_one({"id": g["id"], "confirmed_event_at": None},
+                                       {"$set": {"confirmed_event_at": now_iso()}})
+
+
+# ---------------------------------------------------------------- titipan (H-04)
+
+async def _receipt_or_404(db, gid: str, gpid: str) -> dict:
+    gp = await db.group_payments.find_one({"id": gpid, "group_id": gid, "kind": "receipt"}, {"_id": 0})
+    if not gp:
+        raise GroupError("Penerimaan grup tidak ditemukan", status_code=404)
+    return gp
+
+
+async def apply_unapplied(db, gid: str, body, user) -> dict:
+    """Alokasikan titipan ke unit (DP dulu, lalu yang berangkat paling awal). Baris baru ditambahkan ke rencana
+    penerimaan asal dengan tanggal kas asal (paid_at) — kas bulan penerimaan tidak berubah."""
+    key = (getattr(body, "idempotency_key", None) or "").strip() or new_id("apl")
+    async with group_op(db, gid, "apply_unapplied"):
+        g = await group_or_404(db, gid)
+        require_finance_group(g)
+        gp = await _receipt_or_404(db, gid, body.group_payment_id)
+        if any(a.get("key") == key for a in gp.get("applications") or []):
+            return await group_detail(db, gid)
+        if gp.get("state") != "applied":
+            raise GroupError("Penerimaan ini belum selesai diterapkan — muat ulang", status_code=409)
+        avail = money(gp.get("unapplied_amount"))
+        want = money(body.amount) if getattr(body, "amount", None) else avail
+        if want <= 0 or want > avail:
+            raise GroupError(f"Nominal alokasi harus 1–{rp(avail)} (titipan tersedia)")
+        kids = await _children(db, gid)
+        lines, left = plan_allocation(want, kids, start_line=len(gp.get("plan") or []) + 1)
+        used = want - left
+        if used <= 0:
+            raise GroupError("Tidak ada sisa tagihan unit aktif — titipan hanya bisa dikembalikan (refund)")
+        res = await db.group_payments.update_one(
+            {"id": gp["id"], "state": "applied", "unapplied_amount": avail, "applications.key": {"$ne": key}},
+            {"$inc": {"unapplied_amount": -used}, "$push": {"plan": {"$each": lines},
+                                                            "applications": {"key": key, "amount": used, "at": now_iso(),
+                                                                             "by": (user or {}).get("id")}},
+             "$set": {"state": "planned"}})
+        if not res.modified_count:
+            raise GroupError("Titipan baru saja berubah — muat ulang", status_code=409)
+        gp = await db.group_payments.find_one({"id": gp["id"]}, {"_id": 0})
+        await _apply(db, g, gp, user, notify=False)
+        await record(db, actor=user, action="update", entity_type="group_payment", entity_id=gp["id"],
+                     summary=f"Alokasikan titipan grup {g.get('code')} {rp(used)} → {len(lines)} unit")
+    return await group_detail(db, gid)
+
+
+async def refund_unapplied(db, gid: str, body, user) -> dict:
+    """Kembalikan titipan (kas keluar). Dokumen refund ditulis DULU (planned), lalu titipan penerimaan asal
+    dikurangi dengan CAS ber-penanda (idempoten), lalu refund `applied` — crash di mana pun bisa dilanjutkan."""
+    from services.refs import PAYMENT_METHODS, must_be_choice
+    key = (getattr(body, "idempotency_key", None) or "").strip() or None
+    method = must_be_choice(getattr(body, "method", None), PAYMENT_METHODS, field_label="Metode pengembalian",
+                            default="transfer")
+    async with group_op(db, gid, "refund_unapplied"):
+        g = await group_or_404(db, gid)
+        require_finance_group(g)
+        if key:
+            prior = await db.group_payments.find_one({"idempotency_key": key}, {"_id": 0})
+            if prior:
+                if prior.get("group_id") != gid or prior.get("kind") != "refund":
+                    raise GroupError("Kunci idempoten sudah dipakai untuk transaksi lain", status_code=409)
+                await _finish_titipan_refund(db, prior)
+                return await group_detail(db, gid)
+        gp = await _receipt_or_404(db, gid, body.group_payment_id)
+        avail = money(gp.get("unapplied_amount"))
+        amount = money(body.amount) if getattr(body, "amount", None) else avail
+        if amount <= 0 or amount > avail:
+            raise GroupError(f"Nominal pengembalian harus 1–{rp(avail)} (titipan tersedia)")
+        ts = now_iso()
+        ref = {"id": new_id("gpy"), "group_id": gid, "group_code": g.get("code"), "kind": "refund",
+               "source": "titipan", "source_id": gp["id"], "amount": -amount, "method": method,
+               "note": (getattr(body, "note", "") or "")[:400], "state": "planned", "plan": [],
+               "idempotency_key": key, "recorded_by": (user or {}).get("id"), "paid_at": ts,
+               "business_date": wib_date(ts), "recorded_at": ts, "created_at": ts, "event_at": ts}
+        try:
+            await db.group_payments.insert_one(dict(ref))
+        except DuplicateKeyError:
+            raise GroupError("Pengembalian dengan kunci ini sedang diproses — muat ulang", status_code=409) from None
+        await _finish_titipan_refund(db, ref)
+        await record(db, actor=user, action="refund", entity_type="group_payment", entity_id=ref["id"],
+                     summary=f"Kembalikan titipan grup {g.get('code')} {rp(amount)} ({method})")
+    return await group_detail(db, gid)
+
+
+async def _finish_titipan_refund(db, ref: dict) -> None:
+    if ref.get("state") == "applied":
+        return
+    amount = -money(ref.get("amount"))
+    done = await db.group_payments.find_one({"id": ref["source_id"], "titipan_refunds": ref["id"]}, {"_id": 1})
+    if not done:
+        res = await db.group_payments.update_one(
+            {"id": ref["source_id"], "unapplied_amount": {"$gte": amount}, "titipan_refunds": {"$ne": ref["id"]}},
+            {"$inc": {"unapplied_amount": -amount, "titipan_refunded": amount}, "$push": {"titipan_refunds": ref["id"]}})
+        if not res.modified_count:
+            await db.group_payments.update_one({"id": ref["id"], "state": "planned"}, {"$set": {
+                "state": "needs_review", "error": "Titipan sumber tidak cukup"}})
+            raise GroupError("Titipan sudah berubah — pengembalian ditandai perlu ditinjau", status_code=409)
+    await db.group_payments.update_one({"id": ref["id"], "state": "planned"},
+                                       {"$set": {"state": "applied", "applied_at": now_iso()}})
+
+
+async def update_withholding(db, gid: str, gpid: str, body, user) -> dict:
+    """Perbarui data PPh 23 (mis. bukti potong diterima). Data saja — tidak menggerakkan alokasi/kas."""
+    async with group_op(db, gid, "withholding"):
+        g = await group_or_404(db, gid)
+        require_finance_group(g)
+        gp = await _receipt_or_404(db, gid, gpid)
+        wh = _withholding(body, money(gp.get("amount")))
+        await db.group_payments.update_one({"id": gpid}, {"$set": {"withholding": wh}})
+        await record(db, actor=user, action="update", entity_type="group_payment", entity_id=gpid,
+                     summary=(f"PPh 23 penerimaan grup {g.get('code')}: "
+                              + (f"{rp(wh['amount'])} ({wh['status']}, bukti {wh['bukti_potong_no'] or '-'})"
+                                 if wh else "dihapus")))
+    return await group_detail(db, gid)
 
 
 # ---------------------------------------------------------------- batal seluruh grup (tanpa uang)
 
+async def has_money(db, gid: str) -> bool:
+    if await db.bookings.find_one({"group_id": gid, "paid_amount": {"$gt": 0}}, {"_id": 1}):
+        return True
+    return bool(await db.group_payments.find_one({"group_id": gid, "kind": "receipt",
+                                                  "unapplied_amount": {"$gt": 0}}, {"_id": 1}))
+
+
+async def pending_group_proof(db, gid: str):
+    return await db.payment_proofs.find_one({"group_id": gid, "status": "pending"}, {"_id": 0, "id": 1})
+
+
 async def cancel_group(db, gid: str, reason: str, user) -> dict:
     """Batalkan SEMUA unit yang belum berjalan — hanya bila belum ada uang masuk. Grup yang sudah dibayar
-    dibatalkan per unit (denda/refund tercatat per unit lewat Batalkan booking)."""
+    dibatalkan lewat `cancel-units` (pratinjau denda → realokasi → refund; services/group_ops)."""
     from services.booking_cancel import apply_cancel_effects
     from services.trips import release_booking_resources
-    async with named_lock(db, f"group:{gid}", "Grup sedang diproses, coba lagi sebentar"):
+    async with group_op(db, gid, "cancel"):
         g = await group_or_404(db, gid)
+        require_finance_group(g)
         kids = await _children(db, gid)
         live = [k for k in kids if k.get("status") not in ("cancelled", "completed")]
         if any(k.get("status") == "ongoing" for k in live):
-            raise GroupError("Ada unit yang sedang berjalan — selesaikan dulu, lalu batalkan unit lain per unit")
-        if any(money(k.get("paid_amount")) > 0 for k in kids):
-            raise GroupError("Grup sudah menerima pembayaran — batalkan per unit dengan denda/refund agar uangnya tercatat")
+            raise GroupError("Ada unit yang sedang berjalan — selesaikan dulu, lalu batalkan unit lain")
+        if await has_money(db, gid):
+            raise GroupError("Grup sudah menerima pembayaran — gunakan Batalkan unit (pratinjau denda/realokasi/"
+                             "refund) agar uangnya tercatat")
+        if await pending_group_proof(db, gid):
+            raise GroupError("Ada bukti transfer grup yang menunggu verifikasi — verifikasi atau tolak dulu")
         n, ts = 0, now_iso()
         for k in live:
             won = await db.bookings.find_one_and_update(
@@ -520,17 +905,80 @@ async def cancel_group(db, gid: str, reason: str, user) -> dict:
                 n += 1
                 await release_booking_resources(db, k)
                 await apply_cancel_effects(db, k, ts=ts, reason=f"Grup {g.get('code')} dibatalkan")
+        from services.group_docs import void_group_invoices
+        await void_group_invoices(db, g, f"Grup {g.get('code')} dibatalkan", reissue=False)
         await record(db, actor=user, action="cancel", entity_type="booking_group", entity_id=gid,
                      summary=f"Batalkan grup {g.get('code')}: {n} unit" + (f" — {reason[:120]}" if reason else ""))
         if n:
-            cust = await db.customers.find_one({"id": g.get("customer_id")}, {"_id": 0, "phone": 1}) or {}
             await emit(db, "booking.cancelled", {
                 "booking_id": kids[0]["id"], "group_id": gid, "code": g.get("code"),
-                "customer_name": g.get("customer_name"), "phone": cust.get("phone"),
+                "customer_name": g.get("customer_name"), "phone": await _customer_phone(db, g),
+                "destination": kids[0].get("destination") or "tujuan Anda",
+                "start_datetime": kids[0].get("start_datetime"),
                 "cancellation_reason": reason or "", "vehicle_name": f"{n} unit ({g.get('code')})",
             }, source="booking_groups", ref_type="booking_group", ref_id=gid,
                 dedupe_key=f"booking.cancelled:group:{gid}")
     return await group_detail(db, gid)
+
+
+# ---------------------------------------------------------------- hold grup lewat batas (penyapu)
+
+async def expire_hold(db, gid: str) -> int:
+    """Hold grup lewat batas (dipanggil penyapu notifications.scan). Ada uang/titipan/bukti tertunda/operasi
+    berjalan → TIDAK dibatalkan, ops diberi alarm (K-01a). Tanpa uang → semua unit hold batal, satu WA."""
+    from services.booking_cancel import apply_cancel_effects
+    from services.notifications import _upsert
+    from services.trips import release_booking_resources
+    g = await db.booking_groups.find_one({"id": gid}, {"_id": 0})
+    if not g or g.get("finance_mode") == FINANCE_LEGACY:
+        return 0
+    try:
+        async with group_op(db, gid, "expire", wait=0):
+            kids = await _children(db, gid)
+            holds = [k for k in kids if k.get("status") == "hold"]
+            if not holds:
+                return 0
+            money_in = await has_money(db, gid)
+            proof = await pending_group_proof(db, gid)
+            planned = await db.group_payments.find_one({"group_id": gid, "state": "planned"}, {"_id": 1})
+            if money_in or proof or planned:
+                why = ("bukti transfer grup menunggu verifikasi" if proof else
+                       "sebagian DP grup sudah masuk" if money_in else "pembayaran grup sedang diterapkan")
+                return await _upsert(db, f"hold-partial-dp-group:{gid}", {
+                    "type": "booking_hold_partial_dp",
+                    "title": f"DP grup kurang & batas hold lewat: {g.get('code')}",
+                    "body": (f"{g.get('customer_name')} — {why}. Grup TIDAK dibatalkan otomatis: tagih sisa DP, "
+                             "verifikasi bukti, atau batalkan unit dengan pratinjau denda/refund di halaman grup."),
+                    "ref_type": "booking_group", "ref_id": gid, "booking_id": holds[0]["id"],
+                    "scheduled_at": now_iso(), "target_role": "manager"})
+            ts, n = now_iso(), 0
+            for bk in holds:
+                won = await db.bookings.find_one_and_update(
+                    {"id": bk["id"], "status": "hold", "paid_amount": {"$in": [0, 0.0, None]}},
+                    {"$set": {"status": "cancelled", "hold_expired_at": ts}})
+                if not won:
+                    continue
+                n += 1
+                await release_booking_resources(db, bk)
+                await apply_cancel_effects(db, bk, reason="Hold DP kedaluwarsa")
+            if not n:
+                return 0
+            from services.group_docs import void_group_invoices
+            await void_group_invoices(db, g, "Hold DP grup kedaluwarsa", reissue=False)
+            created = await _upsert(db, f"hold-expired:group:{gid}", {
+                "type": "booking_hold_expired", "title": f"Hold kedaluwarsa: {g.get('code')}",
+                "body": f"{g.get('customer_name')} — DP tak masuk sebelum batas waktu; semua unit grup dibatalkan.",
+                "ref_type": "booking", "ref_id": holds[0]["id"], "booking_id": holds[0]["id"],
+                "scheduled_at": ts, "target_role": "manager"})
+            await emit(db, "booking.hold_expired", {
+                "booking_id": holds[0]["id"], "group_id": gid, "code": g.get("code"),
+                "customer_name": g.get("customer_name"), "phone": await _customer_phone(db, g),
+                "vehicle_name": f"{n} unit ({g.get('code')})",
+            }, source="scheduler", ref_type="booking", ref_id=holds[0]["id"],
+                dedupe_key=f"evt-hold-expired:group:{gid}")
+            return created
+    except GroupError:
+        return 0  # operasi grup lain sedang berjalan → putaran penyapu berikutnya
 
 
 # ---------------------------------------------------------------- ketersediaan (matriks armada)
@@ -539,10 +987,9 @@ async def availability_matrix(db, start: str, end: str) -> dict:
     """Semua armada aktif untuk satu periode: tersedia/bentrok/perawatan + estimasi tarif & DP."""
     from services.availability import BLOCKED_VEHICLE_STATUSES
     from services.pricing import dp_amount_for
-    s_dt, e_dt = parse_iso(start), parse_iso(end)
-    if not s_dt or not e_dt or e_dt <= s_dt:
+    s_iso, e_iso = aware_iso(start, "Mulai"), aware_iso(end, "Selesai")
+    if parse_iso(e_iso) <= parse_iso(s_iso):
         raise GroupError("Periode tidak valid (selesai harus setelah mulai)")
-    s_iso, e_iso = s_dt.isoformat(), e_dt.isoformat()
     pct = await get_dp_percent(db)
     rounding = (await get_pricing_rules(db)).get("rounding")
     vehicles = await db.vehicles.find({}, {"_id": 0}).sort("name", 1).to_list(500)
@@ -563,37 +1010,185 @@ async def availability_matrix(db, start: str, end: str) -> dict:
     return {"start": s_iso, "end": e_iso, "days": span_days(s_iso, e_iso), "dp_percent": pct, "vehicles": rows}
 
 
+# ---------------------------------------------------------------- WA per grup (H-12)
+
+DAMPED_EVENTS = ("payment.recorded", "booking.confirmed", "booking.cancelled", "booking.rescheduled",
+                 "booking.hold_expired", "booking.hold_created", "trip.assigned", "booking.departure_due",
+                 "trip.completed")
+
+
+async def damp_target(db, event: dict):
+    """Event pelanggan PER UNIT milik anak grup → WA pelanggannya diredam (satu WA per grup). Event tingkat
+    grup membawa `group_id` di payload dan tidak diredam. Return booking anak (diredam) atau None."""
+    payload = event.get("payload") or {}
+    if event.get("type") not in DAMPED_EVENTS or payload.get("group_id") or not payload.get("booking_id"):
+        return None
+    bk = await db.bookings.find_one({"id": payload["booking_id"]},
+                                    {"_id": 0, "id": 1, "group_id": 1, "group_code": 1, "group_finance_mode": 1})
+    return bk if is_group_finance(bk) else None
+
+
+async def on_child_event(db, event: dict, child: dict) -> None:
+    """Agregator event per unit → SATU event grup bila relevan: semua unit ditugaskan (trip.assigned),
+    keberangkatan per hari WIB (departure_due), semua unit selesai (trip.completed + ulasan)."""
+    etype, payload = event.get("type"), event.get("payload") or {}
+    if etype not in ("trip.assigned", "booking.departure_due", "trip.completed"):
+        return
+    g = await db.booking_groups.find_one({"id": child["group_id"]}, {"_id": 0})
+    if not g or g.get("finance_mode") == FINANCE_LEGACY:
+        return
+    kids = await _children(db, g["id"])
+    active = [k for k in kids if k.get("status") != "cancelled"]
+    if not active:
+        return
+    lead = active[0]
+    base = {"group_id": g["id"], "booking_id": lead["id"], "code": g.get("code"),
+            "customer_name": g.get("customer_name"), "phone": await _customer_phone(db, g),
+            "company": payload.get("company") or "", "destination": lead.get("destination") or "tujuan Anda",
+            "pickup": payload.get("pickup") or lead.get("origin") or "sesuai kesepakatan",
+            "start_datetime": derive_group(g, kids)["start_datetime"],
+            "vehicle_name": f"{len(active)} unit ({g.get('code')})"}
+    if etype == "trip.assigned":
+        from services.trips import _ACTIVE_TRIP_STATUSES
+        trips = await db.trips.find({"booking_id": {"$in": [k["id"] for k in active]},
+                                     "status": {"$in": list(_ACTIVE_TRIP_STATUSES)}},
+                                    {"_id": 0, "booking_id": 1, "driver_id": 1}).to_list(200)
+        by = {t["booking_id"]: t.get("driver_id") for t in trips if t.get("driver_id")}
+        if any(k["id"] not in by for k in active if k.get("status") in ("confirmed", "hold")):
+            return  # tunggu sampai SEMUA unit aktif punya sopir → satu WA berisi daftar
+        names = {d["id"]: d for d in await db.drivers.find({"id": {"$in": list(by.values())}},
+                                                           {"_id": 0, "id": 1, "name": 1, "phone": 1}).to_list(60)}
+        pairs = [f"{k.get('vehicle_name')}: {(names.get(by.get(k['id'])) or {}).get('name') or k.get('driver_name') or '-'}"
+                 for k in active]
+        sig = hashlib.sha1("|".join(f"{k['id']}={by.get(k['id'])}" for k in active).encode()).hexdigest()[:12]
+        await emit(db, "trip.assigned", {**base, "driver_name": "; ".join(pairs), "driver_phone": "lihat daftar"},
+                   source="booking_groups", ref_type="booking_group", ref_id=g["id"],
+                   dedupe_key=f"trip.assigned:group:{g['id']}:{sig}")
+    elif etype == "booking.departure_due":
+        day = wib_date(parse_iso((await db.bookings.find_one({"id": child["id"]}, {"_id": 0, "start_datetime": 1})
+                                  or {}).get("start_datetime")))
+        same = [k for k in active if wib_date(k.get("start_datetime")) == day]
+        await emit(db, "booking.departure_due", {
+            **base, "when": payload.get("when") or "", "vehicle_name": f"{len(same)} unit ({g.get('code')})",
+            "driver_name": ", ".join(sorted({k.get("driver_name") or "-" for k in same}))},
+            source="scheduler", ref_type="booking_group", ref_id=g["id"],
+            dedupe_key=f"evt-departure:group:{g['id']}:{day}")
+    elif etype == "trip.completed":
+        if any(k.get("status") != "completed" for k in active):
+            return
+        await emit(db, "trip.completed", base, source="booking_groups", ref_type="booking_group",
+                   ref_id=g["id"], dedupe_key=f"trip.completed:group:{g['id']}")
+
+
+async def review_target(db, booking: dict):
+    """Ulasan SATU per grup (H-12): anak grup → None sampai semua unit aktif selesai; lalu unit pertama
+    (kode GRP) sekali saja. Booking biasa dikembalikan apa adanya."""
+    if not is_group_finance(booking):
+        return booking
+    kids = await _children(db, booking.get("group_id"))
+    active = [k for k in kids if k.get("status") != "cancelled"]
+    if not active or any(k.get("status") != "completed" for k in active):
+        return None
+    lead = active[0]
+    if lead["id"] != booking.get("id") and await db.review_requests.find_one({"booking_id": lead["id"]}, {"_id": 1}):
+        return None
+    return {**lead, "code": booking.get("group_code") or lead.get("code")}
+
+
+# ---------------------------------------------------------------- migrasi rombongan lama E20 (H-15)
+
+async def migrate_legacy(db) -> int:
+    """Rombongan E20 lama (booking ber-`group_id` tanpa dokumen grup) → `booking_groups` berkode GRP dengan
+    `finance_mode=per_unit_legacy`: uang, invoice, & batal TETAP per unit (tidak ada uang dipindah).
+    Idempoten: hanya anak tanpa `group_code` yang disentuh; crash di tengah → putaran berikut melanjutkan."""
+    gids = await db.bookings.distinct("group_id", {"group_id": {"$type": "string", "$ne": ""},
+                                                   "group_code": {"$in": [None, ""]}})
+    made = 0
+    for gid in gids:
+        g = await db.booking_groups.find_one({"id": gid}, {"_id": 0})
+        kids = await db.bookings.find({"group_id": gid}, {"_id": 0}).sort("start_datetime", 1).to_list(500)
+        if not kids:
+            continue
+        if not g:
+            customers = {k.get("customer_id") for k in kids}
+            ts = now_iso()
+            g = {"id": gid, "code": await next_free_code(db, "booking_group", lambda k: f"GRP-{k:04d}", "booking_groups"),
+                 "customer_id": kids[0].get("customer_id"), "customer_name": kids[0].get("customer_name"),
+                 "state": "active", "finance_mode": FINANCE_LEGACY, "legacy": True, "unit_count": len(kids),
+                 "kind": "multi_unit" if len({k.get("vehicle_id") for k in kids}) == len(kids) else "multi_leg",
+                 "mixed_customers": len(customers) > 1, "pricing_mode": "per_unit", "package_total": None,
+                 "require_dp": any(k.get("hold_expires_at") for k in kids), "dp_percent": None,
+                 "hold_expires_at": None, "note": "Rombongan lama (E20) — dimigrasikan; dibayar per unit",
+                 "idempotency_key": None, "request_hash": None, "confirmed_at": None,
+                 "created_event_at": ts, "confirmed_event_at": ts, "public_token_version": 1, "active_op": None,
+                 "created_by": "migration", "created_at": min(str(k.get("created_at") or ts) for k in kids),
+                 "updated_at": ts, "migrated_at": ts}
+            try:
+                await db.booking_groups.insert_one(dict(g))
+                made += 1
+            except DuplicateKeyError:
+                g = await db.booking_groups.find_one({"id": gid}, {"_id": 0})
+                if not g:
+                    continue
+        await db.bookings.update_many({"group_id": gid, "group_code": {"$in": [None, ""]}}, {"$set": {
+            "group_code": g["code"], "group_finance_mode": g.get("finance_mode") or FINANCE_LEGACY,
+            "group_size": g.get("unit_count") or len(kids)}})
+    return made
+
+
 # ---------------------------------------------------------------- penyapu (dipanggil scheduler)
 
 async def sweep(db) -> dict:
-    """(1) grup `creating` yang macet (crash di tengah saga) → anak tanpa uang dihapus, grup `failed`;
-    (2) pembayaran grup `planned` yang macet → diterapkan ulang (idempoten per baris)."""
+    """(1) grup `creating` macet → anak tanpa uang dihapus, grup `failed`; (2) pembayaran grup `planned`
+    macet → diterapkan ulang (idempoten per baris); (3) operasi grup (batal unit/jadwal ulang) macet →
+    dilanjutkan dari rencana tersimpan; (4) event grup yang belum terkirim (penanda) → dikirim (H-08)."""
     cutoff = (datetime.now(timezone.utc) - timedelta(minutes=STUCK_MINUTES)).isoformat()
-    failed = resumed = 0
+    grace = (datetime.now(timezone.utc) - timedelta(minutes=EVENT_GRACE_MINUTES)).isoformat()
+    failed = resumed = ops = events = 0
     async for g in db.booking_groups.find({"state": "creating", "created_at": {"$lt": cutoff}}, {"_id": 0}):
         await db.bookings.delete_many({"group_id": g["id"], "paid_amount": {"$in": [0, 0.0, None]}})
         res = await db.booking_groups.update_one({"id": g["id"], "state": "creating"},
-                                                 {"$set": {"state": "failed", "updated_at": now_iso()}})
+                                                 {"$set": {"state": "failed", "active_op": None, "updated_at": now_iso()}})
         failed += res.modified_count
-    async for gp in db.group_payments.find({"state": "planned", "created_at": {"$lt": cutoff}}, {"_id": 0}):
+    async for gp in db.group_payments.find({"state": "planned", "created_at": {"$lt": grace}}, {"_id": 0}):
         g = await db.booking_groups.find_one({"id": gp["group_id"]}, {"_id": 0})
         if not g:
             continue
         try:
-            async with named_lock(db, f"group:{g['id']}"):
-                await _apply(db, g, gp, {"id": "system", "name": "Penyapu grup"})
+            async with group_op(db, g["id"], "sweep-payment", wait=0):
+                cur = await db.group_payments.find_one({"id": gp["id"], "state": "planned"}, {"_id": 0})
+                if cur and cur.get("kind") == "refund":
+                    await _finish_titipan_refund(db, cur)
+                elif cur:
+                    await _apply(db, g, cur, {"id": "system", "name": "Penyapu grup"},
+                                 notify=not cur.get("applications"))
             resumed += 1
         except HTTPException:
-            pass  # sudah ditandai needs_review oleh _apply
-    return {"failed_groups": failed, "resumed_payments": resumed}
-
-
-async def groups_with_money(db, group_ids) -> set:
-    """Grup yang sudah menerima uang di salah satu anaknya (penyapu hold memperlakukan grup sbg satu)."""
-    ids = [g for g in set(group_ids) if g]
-    if not ids:
-        return set()
-    return set(await db.bookings.distinct("group_id", {"group_id": {"$in": ids}, "paid_amount": {"$gt": 0}}))
+            pass  # sibuk / sudah ditandai needs_review
+    from services.group_ops import resume_op
+    async for op in db.group_ops.find({"state": {"$in": ["planned", "applying"]}, "created_at": {"$lt": grace}},
+                                      {"_id": 0}):
+        try:
+            await resume_op(db, op)
+            ops += 1
+        except HTTPException:
+            pass
+    async for g in db.booking_groups.find({"state": "active", "created_event_at": None,
+                                           "updated_at": {"$lt": grace}}, {"_id": 0}):
+        await deliver_created_event(db, g)
+        events += 1
+    async for g in db.booking_groups.find({"state": "active", "confirmed_at": {"$ne": None},
+                                           "confirmed_event_at": None}, {"_id": 0}):
+        if str(g.get("confirmed_at")) < grace:
+            await deliver_confirmed_event(db, g)
+            events += 1
+    async for gp in db.group_payments.find({"kind": "receipt", "state": "applied", "event_at": None,
+                                            "created_at": {"$lt": grace}}, {"_id": 0}):
+        g = await db.booking_groups.find_one({"id": gp["group_id"]}, {"_id": 0})
+        if g:
+            await deliver_payment_event(db, g, gp)
+            events += 1
+    return {"failed_groups": failed, "resumed_payments": resumed, "resumed_ops": ops, "events": events}
 
 
 async def ensure_indexes(db) -> None:
@@ -602,10 +1197,24 @@ async def ensure_indexes(db) -> None:
     await db.booking_groups.create_index("idempotency_key", unique=True,
                                          partialFilterExpression={"idempotency_key": {"$type": "string"}})
     await db.booking_groups.create_index([("state", 1), ("created_at", -1)])
+    await db.booking_groups.create_index([("state", 1), ("created_event_at", 1)])
     await db.group_payments.create_index("id", unique=True)
     await db.group_payments.create_index("idempotency_key", unique=True,
                                          partialFilterExpression={"idempotency_key": {"$type": "string"}})
+    await db.group_payments.create_index("receipt_no", unique=True,
+                                         partialFilterExpression={"receipt_no": {"$type": "string"}})
     await db.group_payments.create_index([("group_id", 1), ("created_at", -1)])
     await db.group_payments.create_index([("state", 1), ("created_at", 1)])
+    await db.group_ops.create_index("id", unique=True)
+    await db.group_ops.create_index("idempotency_key", unique=True,
+                                    partialFilterExpression={"idempotency_key": {"$type": "string"}})
+    await db.group_ops.create_index([("group_id", 1), ("created_at", -1)])
+    await db.group_ops.create_index([("state", 1), ("created_at", 1)])
     await db.bookings.create_index([("group_id", 1), ("group_index", 1)], unique=True, name="group_index_unique",
                                    partialFilterExpression={"group_id": {"$type": "string"}})
+    await db.invoices.create_index([("group_id", 1), ("status", 1)],
+                                   partialFilterExpression={"group_id": {"$type": "string"}})
+    await db.payment_proofs.create_index([("group_id", 1), ("status", 1)],
+                                         partialFilterExpression={"group_id": {"$type": "string"}})
+    # H-15: rombongan lama E20 → grup per_unit_legacy (idempoten; dipanggil saat startup).
+    await migrate_legacy(db)

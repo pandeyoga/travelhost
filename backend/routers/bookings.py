@@ -78,6 +78,9 @@ async def list_bookings(status: str = Query(default=None), vehicle_id: str = Que
     ids = [d["id"] for d in docs]
     with_inv = set(await db.invoices.distinct("booking_id", {"booking_id": {"$in": ids}, "status": {"$ne": "void"}}))
     with_open = set(await db.invoices.distinct("booking_id", {"booking_id": {"$in": ids}, "status": {"$in": list(OPEN_INVOICE)}}))
+    # H-07: anak grup ditagih lewat invoice GRUP (booking_ids) — ikon kirim invoice tetap muncul.
+    with_inv |= set(await db.invoices.distinct("booking_ids", {"scope": "group", "booking_ids": {"$in": ids},
+                                                               "status": {"$ne": "void"}}))
     return safe_doc([{**d, "has_invoice": d["id"] in (with_open if d.get("status") == "cancelled" else with_inv)}
                      for d in docs])
 
@@ -385,6 +388,7 @@ async def confirm_booking(booking_id: str, user=Depends(MANAGER)):
         raise HTTPException(status_code=404, detail="Booking tidak ditemukan")
     if booking.get("status") == "confirmed":  # idempotent — tanpa emit/WA ulang
         return safe_doc(booking)
+    _group_redirect(booking, "dikonfirmasi serentak lewat gerbang DP grup (catat pembayaran grup)")
     if booking.get("status") not in CONFIRMABLE:
         raise HTTPException(status_code=400, detail=(
             f"Booking berstatus '{booking.get('status')}' tidak bisa dikonfirmasi"))
@@ -420,6 +424,15 @@ async def confirm_booking(booking_id: str, user=Depends(MANAGER)):
     return res
 
 
+def _group_redirect(booking: dict, how: str) -> None:
+    """H-10/H-14: anak grup ber-uang grup tidak diubah lewat jalur tunggal (memecah gerbang DP, uang &
+    invoice grup) → 409 yang menunjuk halaman grup. Rombongan lama (per_unit_legacy) tetap per unit."""
+    from services.booking_groups import is_group_finance
+    if is_group_finance(booking):
+        raise HTTPException(status_code=409, detail=(
+            f"Booking ini bagian dari grup {booking.get('group_code')} — {how}"))
+
+
 async def _release_booking_resources(db, booking):
     """RC-04 — delegasi ke SSOT services.trips.release_booking_resources (pindah demi batas ukuran file)."""
     from services.trips import release_booking_resources
@@ -438,6 +451,10 @@ async def cancel_booking(booking_id: str, body: Optional[CancelBooking] = None, 
     # yang merusak pengakuan pendapatan/riwayat). Sudah cancelled → idempotent (tanpa refund ganda).
     if booking.get("status") == "completed":
         raise HTTPException(status_code=400, detail="Booking sudah selesai — tidak bisa dibatalkan")
+    if booking.get("status") == "cancelled" and booking.get("group_op_id"):
+        return safe_doc(booking)  # dibatalkan oleh operasi grup (pembukuannya dilanjutkan layanan grup)
+    if booking.get("status") != "cancelled":
+        _group_redirect(booking, "dibatalkan lewat Batalkan unit di halaman grup (pratinjau denda → realokasi → refund)")
     if booking.get("status") == "cancelled":
         if "paid_at_cancel" in booking and not booking.get("cancel_posted_at"):
             # L-14/R4-11: batal sebelumnya terputus (crash) setelah transisi status → lanjutkan pembukuan
@@ -543,6 +560,7 @@ async def reschedule_booking(booking_id: str, body: BookingReschedule, user=Depe
         raise HTTPException(status_code=404, detail="Booking tidak ditemukan")
     if booking.get("status") in ("cancelled", "completed"):
         raise HTTPException(status_code=400, detail="Booking selesai/dibatalkan tidak bisa dijadwalkan ulang")
+    _group_redirect(booking, "dijadwal ulang lewat Jadwal ulang di halaman grup (cek antar-unit & harga grup)")
     start_dt = parse_iso(body.start_datetime)
     end_dt = parse_iso(body.end_datetime)
     if not start_dt or not end_dt:

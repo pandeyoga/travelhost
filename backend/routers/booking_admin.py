@@ -52,6 +52,18 @@ async def list_payment_proofs(status: str = Query(default="pending"),
          "hold_expires_at": 1, "service_label": 1},
     ).to_list(300)
     by_id = {b["id"]: b for b in bookings}
+    # H-11: bukti transfer GRUP (booking_id = group_id) → ringkasan grup sebagai "booking" baris antrean.
+    gids = [r["group_id"] for r in rows if r.get("group_id")]
+    if gids:
+        from services.booking_groups import derive_group
+        for g in await db.booking_groups.find({"id": {"$in": gids}}, {"_id": 0}).to_list(300):
+            kids = await db.bookings.find({"group_id": g["id"]}, {"_id": 0}).to_list(40)
+            s = derive_group(g, kids)
+            by_id[g["id"]] = {"id": g["id"], "code": g.get("code"), "status": s["status"], "is_group": True,
+                              "total_amount": s["total_amount"], "paid_amount": s["paid_amount"],
+                              "dp_amount": s["dp_required"], "customer_name": g.get("customer_name"),
+                              "vehicle_name": f"{s['active_units']} unit", "start_datetime": s["start_datetime"],
+                              "hold_expires_at": g.get("hold_expires_at"), "service_label": "Multi-unit"}
     from services.media_lib import signed_url  # S-04: bukti transfer = URL bertanda tangan
     for r in rows:
         r["media_url"] = await signed_url(db, r.get("media_url") or "")
@@ -93,6 +105,10 @@ async def verify_proof(booking_id: str, proof_id: str, body: ProofVerifyRequest,
                        user=Depends(FIN)):
     """Sahkan bukti → catat pembayaran lewat jalur resmi (DP cukup → otomatis confirmed)."""
     db = get_db()
+    if await db.payment_proofs.find_one({"id": proof_id, "group_id": booking_id}, {"_id": 1}):
+        from services.group_public import verify_group_proof  # H-11: bukti GRUP → pembayaran grup `proof:{id}`
+        return await verify_group_proof(db, booking_id, proof_id, amount=body.amount, method=body.method,
+                                        note=body.note, user=user)
     proof, booking = await _proof_or_404(db, booking_id, proof_id)
     if proof.get("status") == "verified":
         return {"verified": True, "already": True, "proof": safe_doc(proof)}
@@ -134,6 +150,9 @@ async def reject_proof(booking_id: str, proof_id: str, body: ProofRejectRequest,
                        user=Depends(FIN)):
     """Tolak bukti (mis. nominal tak cocok) — alasan tampil di halaman status pelanggan."""
     db = get_db()
+    if await db.payment_proofs.find_one({"id": proof_id, "group_id": booking_id}, {"_id": 1}):
+        from services.group_public import reject_group_proof  # H-11: bukti GRUP
+        return await reject_group_proof(db, booking_id, proof_id, body.reason, user)
     proof, booking = await _proof_or_404(db, booking_id, proof_id)
     if proof.get("status") == "verified":
         raise HTTPException(status_code=400,

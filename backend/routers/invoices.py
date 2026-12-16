@@ -39,8 +39,11 @@ def _with_next(inv: dict) -> dict:
 
 @router.get("/invoices")
 async def list_invoices(status: str = Query(default=None), kind: str = Query(default=None), booking_id: str = Query(default=None),
-                        limit: int = Query(default=300, le=1000), skip: int = Query(default=0, ge=0), user=Depends(FIN)):
+                        limit: int = Query(default=300, le=1000), skip: int = Query(default=0, ge=0),
+                        group_id: str = Query(default=None, max_length=40), user=Depends(FIN)):
     query = {"archived": {"$ne": True}}  # invoice terhapus = arsip (E-13), tak tampil di daftar
+    if group_id:  # H-07: invoice grup (scope=group) milik satu grup multi-unit
+        query["group_id"] = group_id
     if status:
         query["status"] = status
     if kind:
@@ -121,6 +124,10 @@ async def _create_invoice(db, body: InvoiceCreate, user):
         raise HTTPException(status_code=400, detail="Booking tidak ditemukan")
     if booking.get("status") == "cancelled":
         raise HTTPException(status_code=400, detail="Booking dibatalkan — invoice ditolak")
+    from services.booking_groups import is_group_finance
+    if is_group_finance(booking):  # H-07/INV-G8: tagihan anak grup = invoice GRUP (bukan per unit)
+        raise HTTPException(status_code=409, detail=(
+            f"Booking ini bagian dari grup {booking.get('group_code')} — terbitkan invoice grup di halaman grup"))
     pending = await _open_unpaid(db, booking)
     if pending:
         nums = ", ".join(i.get("number") or i["id"] for i in pending)
@@ -219,9 +226,8 @@ async def _invoice_caption(db, inv) -> str:
     """Caption WA invoice. Dulu selalu "sebesar Rp <nominal> … Jatuh tempo …" — invoice yang
     sudah lunas/dibayar sebagian ikut ditagih penuh; invoice denda tanpa label jenis; dan SEMUA
     koma diganti titik ("Halo Budi. berikut …"). Nominal kini diformat sendiri-sendiri (pl.rp)."""
-    bk = await db.bookings.find_one({"id": inv.get("booking_id")}, {"_id": 0, "paid_amount": 1}) or {}
     amount = money(inv.get("amount") or 0)
-    covered = docs.invoice_paid_portion(inv, bk.get("paid_amount") or 0)
+    covered = docs.invoice_paid_portion(inv, await docs.paid_basis(db, inv))  # H-07: invoice grup = Σ unit
     head = (f"Halo {inv.get('customer_name') or 'Pelanggan'}, berikut invoice {docs.kind_label(inv).lower()} "
             f"{inv.get('number')} sebesar {pl.rp(amount)} untuk booking {inv.get('booking_code')}. ")
     if inv.get("status") == "paid" or (amount > 0 and covered >= amount):
@@ -262,6 +268,9 @@ async def send_booking_invoice_wa(booking_id: str, user=Depends(FIN)):
     # lama yang sudah lunas pun bisa terkirim ulang ke pelanggan yang sudah membatalkan.
     q = {"booking_id": booking_id, "status": {"$in": list(docs.OPEN_STATUS)} if bk.get("status") == "cancelled" else {"$ne": "void"}}
     inv = await db.invoices.find_one(q, {"_id": 0}, sort=[("created_at", -1)])
+    if not inv and bk.get("status") != "cancelled":  # H-07: anak grup → invoice grup yang memuat unit ini
+        inv = await db.invoices.find_one({"scope": "group", "booking_ids": booking_id, "status": {"$ne": "void"}},
+                                         {"_id": 0}, sort=[("created_at", -1)])
     if not inv:
         raise HTTPException(status_code=404, detail=(
             "Booking batal ini tidak punya tagihan terbuka" if bk.get("status") == "cancelled"
@@ -282,6 +291,8 @@ async def update_invoice(invoice_id: str, body: InvoiceStatusUpdate, user=Depend
             why = ("lunas/sebagian mengikuti pembayaran yang dicatat" if body.status in ("paid", "partial")
                    else f"tidak bisa diubah dari '{current}' ke '{body.status}'")
             raise HTTPException(status_code=400, detail=f"Status invoice {why}")
+        if current == "void" and inv.get("scope") == "group":  # komposisi grup bisa sudah berubah (INV-G8)
+            raise HTTPException(status_code=400, detail="Invoice grup yang dibatalkan tidak dibuka ulang — terbitkan invoice grup baru")
         if current == "void":
             bk = await db.bookings.find_one({"id": inv.get("booking_id")}, {"_id": 0, "status": 1}) or {}
             if bk.get("status") == "cancelled":
@@ -361,6 +372,8 @@ async def list_receipts(booking_id: str = Query(default=None), only_issued: bool
 async def _issue_receipt(db, pay: dict, user) -> dict:
     if pay.get("receipt_no"):
         return pay
+    if pay.get("group_payment_id"):  # H-06: satu transfer grup = satu kwitansi di level penerimaan grup
+        raise HTTPException(status_code=409, detail="Pembayaran ini bagian dari penerimaan grup — terbitkan kwitansi grup di halaman grup")
     if money(pay.get("amount")) <= 0 or pay.get("type") == "refund":
         # Dulu refund tercetak "Telah diterima dari … Rp -150.000, terbilang: nol rupiah".
         raise HTTPException(status_code=400, detail="Refund/pengembalian bukan penerimaan — tidak diterbitkan kwitansi")

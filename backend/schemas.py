@@ -124,10 +124,12 @@ class GroupUnit(APIModel):
     driver_id: Optional[str] = None
     origin: Optional[str] = Field(default="", max_length=160)
     destination: Optional[str] = Field(default="", max_length=160)
-    start_datetime: str
-    end_datetime: str
+    start_datetime: str = Field(max_length=40)
+    end_datetime: str = Field(max_length=40)
     base_price: float = Field(default=0, ge=0)
-    add_ons: Optional[List[AddOn]] = None
+    add_ons: Optional[List[AddOn]] = Field(default=None, max_length=10)
+    # H-16: opsional — bila diisi WAJIB sama dengan pelanggan grup (satu transaksi = satu pelanggan).
+    customer_id: Optional[str] = Field(default=None, max_length=40)
 
 
 class GroupBookingCreate(APIModel):
@@ -140,6 +142,16 @@ class GroupBookingCreate(APIModel):
     # Multi-unit (services.booking_groups): kunci idempoten dari formulir (dibuat saat dialog dibuka) →
     # klik ganda / ulang jaringan = satu grup.
     idempotency_key: Optional[str] = Field(default=None, max_length=64)
+    # H-14: harga paket (Σ harga unit = package_total, dibagi berbobot tarif) atau per unit (bawaan).
+    pricing_mode: Optional[str] = Field(default="per_unit", max_length=16)
+    package_total: Optional[float] = Field(default=None, ge=0, le=10_000_000_000)
+
+
+class GroupWithholding(APIModel):
+    """H-05: potongan PPh 23 oleh pelanggan korporat — DATA saja (perlu dikonfirmasi ke konsultan)."""
+    amount: float = Field(default=0, ge=0, le=10_000_000_000)
+    bukti_potong_no: Optional[str] = Field(default="", max_length=64)
+    status: Optional[str] = Field(default="pending", max_length=16)
 
 
 class GroupPaymentCreate(APIModel):
@@ -148,6 +160,76 @@ class GroupPaymentCreate(APIModel):
     method: Optional[str] = Field(default="transfer", max_length=20)
     note: Optional[str] = Field(default="", max_length=400)
     idempotency_key: Optional[str] = Field(default=None, max_length=64)
+    # H-04: kelebihan bayar / transfer terlambat → titipan (wajib dikonfirmasi eksplisit, cegah salah ketik).
+    accept_unapplied: Optional[bool] = False
+    paid_at: Optional[str] = Field(default=None, max_length=40)  # tanggal transfer bank (ber-zona)
+    bank_ref: Optional[str] = Field(default="", max_length=64)
+    withholding: Optional[GroupWithholding] = None
+
+
+class GroupUnappliedApply(APIModel):
+    group_payment_id: str = Field(min_length=1, max_length=40)
+    amount: Optional[float] = Field(default=None, ge=0, le=10_000_000_000)  # kosong = seluruh titipan
+    idempotency_key: Optional[str] = Field(default=None, max_length=64)
+
+
+class GroupUnappliedRefund(APIModel):
+    group_payment_id: str = Field(min_length=1, max_length=40)
+    amount: Optional[float] = Field(default=None, ge=0, le=10_000_000_000)
+    method: Optional[str] = Field(default="transfer", max_length=20)
+    note: Optional[str] = Field(default="", max_length=400)
+    idempotency_key: Optional[str] = Field(default=None, max_length=64)
+
+
+class GroupUnitFee(APIModel):
+    booking_id: str = Field(min_length=1, max_length=40)
+    fee: float = Field(default=0, ge=0, le=10_000_000_000)
+
+
+class GroupCancelUnits(APIModel):
+    """H-10: batal sebagian/seluruh unit — denda per unit → realokasi ke unit tersisa → refund."""
+    booking_ids: List[str] = Field(min_length=1, max_length=30)
+    fees: Optional[List[GroupUnitFee]] = Field(default=None, max_length=30)
+    reason: Optional[str] = Field(default="", max_length=400)
+    reallocate: Optional[bool] = True
+    refund_method: Optional[str] = Field(default="transfer", max_length=20)
+    idempotency_key: Optional[str] = Field(default=None, max_length=64)
+
+
+class GroupRescheduleUnit(APIModel):
+    booking_id: str = Field(min_length=1, max_length=40)
+    start_datetime: str = Field(min_length=10, max_length=40)
+    end_datetime: str = Field(min_length=10, max_length=40)
+    vehicle_id: Optional[str] = Field(default=None, max_length=40)
+
+
+class GroupReschedule(APIModel):
+    """H-14: jadwal ulang SUBSET unit (semua-atau-tidak); harga ulang opsional (paket: dibagi ulang berbobot)."""
+    units: List[GroupRescheduleUnit] = Field(min_length=1, max_length=30)
+    reprice: Optional[bool] = False
+    reason: Optional[str] = Field(default="", max_length=400)
+    idempotency_key: Optional[str] = Field(default=None, max_length=64)
+
+
+class GroupInvoiceCreate(APIModel):
+    kind: Optional[str] = Field(default="full", max_length=16)
+    due_at: Optional[str] = Field(default=None, max_length=40)
+    notes: Optional[str] = Field(default="", max_length=1000)
+
+
+class GroupProofVerify(APIModel):
+    amount: Optional[float] = Field(default=None, ge=0, le=10_000_000_000)
+    method: Optional[str] = Field(default="transfer", max_length=20)
+    note: Optional[str] = Field(default="", max_length=400)
+
+
+class GroupProofReject(APIModel):
+    reason: str = Field(min_length=3, max_length=240)
+
+
+class GroupPublicLookup(APIModel):
+    code: str = Field(min_length=3, max_length=20)
+    phone: str = Field(min_length=6, max_length=24)
 
 
 class GroupPaymentPreview(APIModel):

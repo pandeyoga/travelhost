@@ -14,6 +14,8 @@ Keputusan bisnis (dari user):
     LUNAS saat payout DIBAYAR (realisasi kas). Tidak dobel-hitung.
   - Bonus & potongan: baris manual bebas (label + nominal, boleh banyak).
 """
+from pymongo.errors import DuplicateKeyError
+
 from core_utils import money, new_id, now_iso
 from services.geo import business_date
 
@@ -46,6 +48,7 @@ def get_comp(driver: dict) -> dict:
             comp[k] = float(comp[k] or 0)
         except (TypeError, ValueError):
             comp[k] = 0.0
+    comp["commission_pct_revenue"] = min(max(comp["commission_pct_revenue"], 0.0), 100.0)  # L-16: data lama > 100%
     if comp.get("revenue_base") not in ("trip", "booking"):
         comp["revenue_base"] = "trip"
     for k in ("enable_base", "enable_commission_trip", "enable_commission_pct", "enable_allowance_km"):
@@ -68,7 +71,7 @@ def _in_period(trip: dict, start: str, end: str) -> bool:
 async def _period_trips(db, driver_id: str, start: str, end: str):
     trips = await db.trips.find(
         {"driver_id": driver_id, "status": "completed"}, {"_id": 0}
-    ).sort("created_at", -1).to_list(5000)
+    ).sort("created_at", -1).to_list(None)  # L-21: tanpa potong diam-diam
     return [t for t in trips if _in_period(t, start, end)]
 
 
@@ -116,7 +119,8 @@ async def build_accrual(db, driver: dict, period_type: str, start: str, end: str
         {"_id": 0, "trip_id": 1, "amount": 1}).to_list(5000)
     fee_trip_ids = {r["trip_id"] for r in fee_rows}
     trips = [t for t in all_trips if t["id"] not in fee_trip_ids
-             and not float(t.get("driver_fee_rate") or 0) > 0]
+             and not float(t.get("driver_fee_rate") or 0) > 0
+             and not t.get("payout_id")]  # L-27: trip yang sudah ditautkan ke payout lain tak dihitung ulang
     trips_count = len(trips)
     total_km = round(sum(float(t.get("distance_km") or 0) for t in trips), 1)
     total_revenue = await _revenue_for(db, trips, comp["revenue_base"])
@@ -137,6 +141,8 @@ async def build_accrual(db, driver: dict, period_type: str, start: str, end: str
         "revenue_base": comp["revenue_base"],
         "base_salary": base_salary, "commission_trip": commission_trip,
         "commission_pct": commission_pct, "allowance_km": allowance_km,
+        # L-27/R2-18: tautan eksplisit trip yang dihitung payout ini (dulu implisit per periode)
+        "trip_ids": [t["id"] for t in trips],
         "bonuses": list(bonuses or []), "deductions": list(deductions or []),
         "notes": notes or "",
         "status": "draft",
@@ -149,9 +155,13 @@ async def build_accrual(db, driver: dict, period_type: str, start: str, end: str
 
 
 async def create_payout_expense(db, payout: dict):
-    """Buat expense akrual (kategori gaji_driver) saat payout disetujui. Return expense_id | None."""
+    """Buat expense akrual (kategori gaji_driver) saat payout disetujui. Return expense_id | None.
+    Idempoten per payout (L-72/R4-13: dipanggil ulang untuk melengkapi approve yang terputus)."""
     if float(payout.get("total") or 0) <= 0:
         return None
+    existing = await db.expenses.find_one({"payout_id": payout["id"]}, {"_id": 0, "id": 1})
+    if existing:
+        return existing["id"]
     exp = {
         "id": new_id("exp"),
         "booking_id": None, "trip_id": None,
@@ -162,7 +172,11 @@ async def create_payout_expense(db, payout: dict):
         "paid": False, "paid_at": None,
         "created_at": now_iso(),
     }
-    await db.expenses.insert_one(exp)
+    try:
+        await db.expenses.insert_one(exp)
+    except DuplicateKeyError:  # indeks unik expenses.payout_id: approve & perbaikan bersamaan → satu biaya
+        existing = await db.expenses.find_one({"payout_id": payout["id"]}, {"_id": 0, "id": 1})
+        return (existing or {}).get("id")
     return exp["id"]
 
 
@@ -186,11 +200,11 @@ async def summary(db) -> dict:
     }
 
 
-async def bulk_generate(db, period_type: str, start: str, end: str, driver_ids=None) -> dict:
+async def bulk_generate(db, period_type: str, start: str, end: str, driver_ids=None, user=None) -> dict:
     """Generate payout DRAFT untuk banyak driver sekaligus. Lewati yang sudah punya payout
     pada periode sama. Return {created:[...], skipped:[...]}."""
     q = {} if not driver_ids else {"id": {"$in": list(driver_ids)}}
-    drivers = await db.drivers.find(q, {"_id": 0}).to_list(5000)
+    drivers = await db.drivers.find(q, {"_id": 0}).to_list(None)
     created, skipped = [], []
     from services.availability import named_lock
     for drv in drivers:
@@ -206,6 +220,11 @@ async def bulk_generate(db, period_type: str, start: str, end: str, driver_ids=N
                 skipped.append({"driver_id": drv["id"], "driver_name": drv.get("name")})
                 continue
             payout = await build_accrual(db, drv, period_type, start, end)
-            await db.driver_payouts.insert_one(dict(payout))
+            payout.update({"created_by": (user or {}).get("id"), "created_by_name": (user or {}).get("name")})
+            try:
+                await db.driver_payouts.insert_one(dict(payout))
+            except DuplicateKeyError:  # unik (sopir, periode) — lapis DB (L-16)
+                skipped.append({"driver_id": drv["id"], "driver_name": drv.get("name")})
+                continue
         created.append({"id": payout["id"], "driver_id": drv["id"], "driver_name": drv.get("name"), "total": payout["total"]})
     return {"created": created, "skipped": skipped, "created_count": len(created), "skipped_count": len(skipped)}

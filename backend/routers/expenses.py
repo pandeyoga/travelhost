@@ -6,6 +6,7 @@ Menjaga INV-5: bila expense terkait trip, trip.profit dihitung ulang.
 Akses section 'finance' (owner/ops_admin). Router thin.
 """
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pymongo.errors import DuplicateKeyError
 
 from core_utils import money, new_id, now_iso, safe_doc
 from db import get_db
@@ -22,8 +23,11 @@ FIN = require_section("finance")
 @router.get("/expenses")
 async def list_expenses(booking_id: str = Query(default=None), trip_id: str = Query(default=None),
                         limit: int = Query(default=300, le=1000), skip: int = Query(default=0, ge=0),
-                        user=Depends(FIN)):
+                        archived: bool = Query(default=False), user=Depends(FIN)):
     query = {}
+    if archived:  # L-30: biaya yang "dihapus" tetap tersimpan di arsip (retensi dokumen)
+        docs = await get_db().expense_archive.find(query, {"_id": 0}).sort("deleted_at", -1).skip(skip).to_list(limit)
+        return safe_doc(docs)
     if booking_id:
         query["booking_id"] = booking_id
     if trip_id:
@@ -102,7 +106,7 @@ async def update_expense(expense_id: str, body: ExpenseUpdate, user=Depends(FIN)
 
 
 @router.delete("/expenses/{expense_id}")
-async def delete_expense(expense_id: str, user=Depends(FIN)):
+async def delete_expense(expense_id: str, reason: str = Query(default="", max_length=300), user=Depends(FIN)):
     db = get_db()
     before = await db.expenses.find_one({"id": expense_id}, {"_id": 0})
     if not before:
@@ -110,10 +114,18 @@ async def delete_expense(expense_id: str, user=Depends(FIN)):
     if is_system_expense(before):
         raise HTTPException(status_code=400, detail="Pengeluaran otomatis (payroll/fee sopir/sewa mitra) "
                             "tidak bisa dihapus — batalkan lewat modul asalnya")
+    # L-30/E-13: TIDAK dihapus permanen — dipindah ke arsip (siapa/kapan/alasan) lalu keluar dari laporan.
+    # Retensi pembukuan (UU KUP) perlu dikonfirmasi ke konsultan; kunci periode = keputusan pemilik KP-05.
+    try:
+        await db.expense_archive.insert_one({**before, "deleted_at": now_iso(), "deleted_by": user.get("id"),
+                                             "deleted_by_name": user.get("name"),
+                                             "delete_reason": (reason or "").strip() or "Dihapus dari daftar"})
+    except DuplicateKeyError:
+        pass  # sudah diarsipkan (retry) — lanjut hapus dari daftar aktif
     await db.expenses.delete_one({"id": expense_id})
     if before.get("trip_id"):
         await recompute_trip_profit(db, before["trip_id"])
     await record(db, actor=user, action="delete", entity_type="expense", entity_id=expense_id,
                  before=before,
-                 summary=f"Hapus pengeluaran {before.get('category')} Rp {int(before.get('amount') or 0):,}".replace(",", "."))
-    return {"ok": True, "id": expense_id}
+                 summary=f"Arsipkan (hapus dari daftar) pengeluaran {before.get('category')} Rp {int(before.get('amount') or 0):,}".replace(",", "."))
+    return {"ok": True, "id": expense_id, "archived": True}

@@ -61,12 +61,10 @@ async def dashboard(user=Depends(get_current_user)):
     total_revenue = await _sum("payments", {})
     revenue_month = await _sum("payments", {"paid_at": month_range_wib(business_month())})  # bulan WIB
 
-    ar_rows = await db.bookings.aggregate([
-        {"$match": {"status": {"$ne": "cancelled"}}},
-        {"$group": {"_id": None, "t": {"$sum": {"$max": [
-            {"$subtract": [{"$ifNull": ["$total_amount", 0]}, {"$ifNull": ["$paid_amount", 0]}]}, 0]}}}},
-    ]).to_list(1)
-    outstanding_ar = float(ar_rows[0]["t"]) if ar_rows else 0.0
+    # L-17: piutang dasbor = definisi piutang Keuangan (SSOT services.finance.accounts_receivable) — dulu
+    # termasuk permintaan `pending`/hold & tanpa denda batal, sehingga angka dasbor ≠ halaman Piutang.
+    from services.finance import accounts_receivable
+    outstanding_ar = float((await accounts_receivable(db, limit=1))["total_outstanding"])
 
     reminders = await _build_reminders(db)
     # INV-RBAC-05: booking terbaru hanya untuk peran ber-section "bookings"; sopir hanya miliknya &

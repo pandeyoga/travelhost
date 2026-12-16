@@ -306,7 +306,7 @@ async def _convert_quotation(db, quotation_id: str, body: QuotationConvert, user
         "customer_id": cust["id"], "vehicle_id": body.vehicle_id, "driver_id": body.driver_id,
         "origin": quo.get("origin") or "", "destination": quo.get("destination") or "",
         "start_datetime": start_iso, "end_datetime": end_iso,
-        "base_price": base, "add_ons": [], "total_amount": base, "paid_amount": 0.0,
+        "base_price": base, "add_ons": [], "total_amount": base, "paid_amount": 0,
         # Rincian item penawaran ikut ke booking → invoice tercetak per item (dulu satu baris "Sewa …").
         "price_breakdown": [{"label": i.get("label"), "amount": i.get("amount")} for i in (quo.get("items") or [])
                             if i.get("label")],

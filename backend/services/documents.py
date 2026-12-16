@@ -15,9 +15,10 @@ CANCEL_FEE_LABEL = "Denda Pembatalan"
 OPEN_STATUS = ("draft", "sent", "partial")  # tagihan yang masih bisa ditagih/dikirim
 ROLE_LABEL = {"owner": "Pemilik", "ops_admin": "Admin Operasional", "marketing_admin": "Admin Marketing", "driver": "Driver"}
 KIND_RULE = {"dp": "invoice_dp", "settlement": "invoice_settlement", "full": "invoice"}
-METHOD_LABEL = {"transfer": "Transfer bank", "cash": "Tunai", "qris": "QRIS", "ewallet": "E-wallet", "card": "Kartu"}
+METHOD_LABEL = {"transfer": "Transfer bank", "cash": "Tunai", "qris": "QRIS", "ewallet": "E-wallet", "card": "Kartu",
+                "other": "Lainnya", "refund": "Pengembalian"}
 TYPE_LABEL = {"dp": "Uang muka (DP)", "settlement": "Pelunasan", "full": "Pembayaran penuh", "penalty": "Denda",
-              "refund": "Pengembalian"}
+              "refund": "Pengembalian", "pph23": "Potongan PPh 23", "reversal": "Pembalik salah catat"}
 INVOICE_CONFIG_DEFAULT = {
     "dp_percent_default": 30, "dp_due_days": 3, "settlement_due_days": 7, "settlement_due_before_start_days": 1,
     "bank_accounts": [], "payment_terms": ("DP bersifat mengikat jadwal & armada. Pelunasan paling lambat H-1 keberangkatan. "
@@ -202,6 +203,23 @@ def _finish_content(content: str, inv: dict, ctx: dict, script: str) -> str:
     return content
 
 
+async def stamp_duty_note(db, layout: dict, amount) -> str:
+    """L-23: dokumen bernominal di atas ambang (default Rp5 jt, UU 10/2020 — perlu dikonfirmasi ke
+    konsultan) → kotak meterai di tanda tangan pertama + catatan kaki. Kosong bila tak wajib."""
+    from services.finance_controls import get_controls, stamp_duty_required
+    threshold = (await get_controls(db))["stamp_duty_threshold"]
+    if not stamp_duty_required(amount, threshold):
+        return ""
+    layout.setdefault("options", {})["show_materai"] = True
+    if not (layout["options"].get("materai_note") or "").strip() or layout["options"]["materai_note"] == "Bermeterai cukup":
+        layout["options"]["materai_note"] = "Tempat meterai"
+    return f"Dokumen bernominal di atas {pl.rp(threshold)} — wajib dibubuhi meterai."
+
+
+def _join_note(*parts) -> str:
+    return "<br/>".join(p for p in parts if p)
+
+
 async def invoice_pdf(db, inv: dict, issuer: dict = None) -> bytes:
     booking = await db.bookings.find_one({"id": inv.get("booking_id")}, {"_id": 0}) or {}
     cfg = await invoice_config(db)
@@ -224,11 +242,12 @@ async def invoice_pdf(db, inv: dict, issuer: dict = None) -> bytes:
             ("Tanggal terbit", ctx["date"]), ("Jatuh tempo", ctx["due_date"]), ("Status", STATUS_LABEL.get(inv.get("status"), inv.get("status")))]
     layout.setdefault("options", {})["doc_date"] = ctx["date"]
     banks = bank_lines(inv.get("bank_accounts") or cfg.get("bank_accounts")) if dl.section_visible(layout, "bank") and "{{bank_accounts}}" not in script else None
+    stamp = await stamp_duty_note(db, layout, inv.get("amount") or 0)
     return pl.render_letter(
         layout, await dl.images(db, layout), title=layout["title"], doc_number=inv.get("number"), content=content,
         meta=meta if dl.section_visible(layout, "identitas") else None,
         money_rows=dl.money_rows_for(layout, amounts), item_table=(["Deskripsi", "Qty", "Harga", "Jumlah"], rows, total_row),
-        bank_lines=banks, note=cfg.get("footer_note") or "", terbilang=terbilang(inv.get("amount") or 0),
+        bank_lines=banks, note=_join_note(cfg.get("footer_note") or "", stamp), terbilang=terbilang(inv.get("amount") or 0),
         signatures_override=dl.signatures_for(layout, issuer_name=issuer_name, issuer_position=issuer.get("role")))
 
 
@@ -281,10 +300,11 @@ async def receipt_pdf(db, pay: dict, issuer: dict = None) -> bytes:
         ("Jenis pembayaran", ctx["payment_type"]), ("Tanggal", ctx["date"])]
     layout.setdefault("options", {})["doc_date"] = ctx["date"]
     cfg = await invoice_config(db)
+    stamp = await stamp_duty_note(db, layout, pay.get("amount") or 0)
     return pl.render_letter(
         layout, await dl.images(db, layout), title=layout["title"], doc_number=pay.get("receipt_no"), content=content,
         meta=meta if dl.section_visible(layout, "identitas") else None, money_rows=dl.money_rows_for(layout, amounts),
-        note=cfg.get("footer_note") or "", terbilang="" if "{{amount_words}}" in script else ctx["amount_words"],
+        note=_join_note(cfg.get("footer_note") or "", stamp), terbilang="" if "{{amount_words}}" in script else ctx["amount_words"],
         signatures_override=dl.signatures_for(layout, issuer_name=issuer_name, issuer_position=issuer.get("role")))
 
 
@@ -318,15 +338,36 @@ def invoice_paid_portion(inv: dict, booking_paid) -> int:
     return max(0, min(money(booking_paid) - before, amount))
 
 
-async def sync_invoice_status(db, booking_id: str):
-    """Setelah pembayaran: invoice booking → partial/paid berdasarkan paid_amount booking."""
+def invoice_status_for(inv: dict, covered, *, keep_paid: bool = True) -> str:
+    """L-32/R2-16: SATU aturan status invoice dari porsi bayar yang dialokasikan kepadanya (dulu sinkron
+    per-pembayaran & sinkron massal punya aturan berbeda). Invoice LUNAS tidak diturunkan otomatis
+    (E-09: refund pembatalan menghidupkan tagihan DP) kecuali `keep_paid=False` — dipakai pembalikan
+    pembayaran yang salah catat (L-18), karena uangnya memang tidak pernah ada."""
+    amount, cur = money(inv.get("amount") or 0), inv.get("status")
+    covered = money(covered)
+    if amount > 0 and covered >= amount:
+        return "paid"
+    if keep_paid and cur == "paid":
+        return "paid"
+    if covered > 0:
+        return "partial"
+    return cur if cur in ("draft", "sent") else "sent"
+
+
+async def sync_invoice_status(db, booking_id: str, *, keep_paid: bool = True):
+    """Setelah pembayaran: invoice booking → status dari `invoice_status_for` + alokasi eksplisit
+    (`allocated_amount` = porsi bayar yang menutup invoice ini, L-32)."""
     booking = await db.bookings.find_one({"id": booking_id}, {"_id": 0, "paid_amount": 1})
     if not booking:
         return
     paid = money(booking.get("paid_amount") or 0)
     async for inv in db.invoices.find({"booking_id": booking_id, "status": {"$nin": ["void"]}}, {"_id": 0}):
         covered = invoice_paid_portion(inv, paid)
-        amount = money(inv.get("amount") or 0)
-        new = "paid" if amount > 0 and covered >= amount else ("partial" if covered > 0 else None)
-        if new and new != inv.get("status"):
-            await db.invoices.update_one({"id": inv["id"]}, {"$set": {"status": new, "paid_at": now_iso() if new == "paid" else None}})
+        new = invoice_status_for(inv, covered, keep_paid=keep_paid)
+        patch = {}
+        if new != inv.get("status"):
+            patch.update({"status": new, "paid_at": (inv.get("paid_at") or now_iso()) if new == "paid" else None})
+        if inv.get("allocated_amount") != covered:
+            patch["allocated_amount"] = covered
+        if patch:
+            await db.invoices.update_one({"id": inv["id"], "status": inv.get("status")}, {"$set": patch})

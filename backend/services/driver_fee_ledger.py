@@ -50,23 +50,55 @@ async def _legacy_cash(db, driver_id: str) -> int:
 
 
 async def settle(db, driver_id: str, withdrawal_id: str = None) -> int:
-    """Tandai expense fee lunas FIFO sejauh Σ pencairan dibayar menutupinya. Return jumlah ditandai."""
-    rows = await db.driver_withdrawals.aggregate([
-        {"$match": {"driver_id": driver_id, "status": "paid"}},
-        {"$group": {"_id": None, "t": {"$sum": {"$ifNull": ["$amount", 0]}}}}]).to_list(1)
-    budget = money(rows[0]["t"]) if rows else 0
+    """Lunasi expense fee FIFO sejauh Σ pencairan dibayar menutupinya. Return jumlah expense berubah.
+
+    L-25/E-68: pelunasan PARSIAL dicatat (`paid_amount` per expense; dulu entri yang hanya tertutup
+    sebagian tetap terbaca utang penuh). L-27/R2-18: alokasi eksplisit pencairan ↔ entri fee
+    (`withdrawals.settled_entries`, `fee_entries.settled_by`) — dulu implisit FIFO nominal tanpa tautan.
+    Idempoten (ditulis ulang dari nol tiap panggilan; dipanggil juga saat startup — L-72/R4-16)."""
+    wds = await db.driver_withdrawals.find({"driver_id": driver_id, "status": "paid"},
+                                           {"_id": 0, "id": 1, "amount": 1, "paid_at": 1, "created_at": 1,
+                                            "settled_entries": 1}).to_list(None)
+    wds.sort(key=lambda w: (str(w.get("paid_at") or ""), str(w.get("created_at") or "")))
+    entries = await db.driver_fee_entries.find({"driver_id": driver_id}, {"_id": 0}).sort("created_at", 1).to_list(None)
+    by_entry = {e["id"]: [] for e in entries}
+    by_wd = {w["id"]: [] for w in wds}
+    i, rem_e = 0, (money(entries[0].get("amount")) if entries else 0)
+    for w in wds:
+        rem_w = money(w.get("amount"))
+        while rem_w > 0 and i < len(entries):
+            take = min(rem_w, rem_e)
+            if take > 0:
+                by_entry[entries[i]["id"]].append({"withdrawal_id": w["id"], "amount": take})
+                by_wd[w["id"]].append({"entry_id": entries[i]["id"], "amount": take})
+            rem_w -= take
+            rem_e -= take
+            if rem_e <= 0:
+                i += 1
+                rem_e = money(entries[i].get("amount")) if i < len(entries) else 0
+    for w in wds:
+        if w.get("settled_entries") != by_wd[w["id"]]:
+            await db.driver_withdrawals.update_one({"id": w["id"]}, {"$set": {"settled_entries": by_wd[w["id"]]}})
     marked = 0
-    entries = await db.driver_fee_entries.find({"driver_id": driver_id}, {"_id": 0}).sort("created_at", 1).to_list(10000)
     for e in entries:
-        amount = money(e.get("amount"))
-        if budget < amount:
-            break
-        budget -= amount
-        if e.get("expense_id"):
-            res = await db.expenses.update_one(
-                {"id": e["expense_id"], "paid": False},
-                {"$set": {"paid": True, "paid_at": now_iso(), "settled_by_withdrawal": withdrawal_id}})
-            marked += res.modified_count
+        alloc = by_entry[e["id"]]
+        covered = sum(a["amount"] for a in alloc)
+        if e.get("settled_by", []) != alloc or e.get("settled_amount", 0) != covered:
+            await db.driver_fee_entries.update_one({"id": e["id"]}, {"$set": {"settled_by": alloc, "settled_amount": covered}})
+        if not e.get("expense_id"):
+            continue
+        exp = await db.expenses.find_one({"id": e["expense_id"]}, {"_id": 0, "paid": 1, "paid_amount": 1, "paid_at": 1})
+        if not exp:
+            continue
+        patch = {}
+        if exp.get("paid_amount") != covered:
+            patch["paid_amount"] = covered
+        if covered >= money(e.get("amount")) > 0 and not exp.get("paid"):
+            patch.update({"paid": True, "paid_at": exp.get("paid_at") or now_iso(),
+                          "settled_by_withdrawal": alloc[-1]["withdrawal_id"] if alloc else withdrawal_id})
+        if patch:
+            await db.expenses.update_one({"id": e["expense_id"]}, {"$set": patch})
+            marked += 1
     return marked
 
 
@@ -90,15 +122,20 @@ async def backfill(db) -> int:
             await accrue_fee(db, e)
             created += 1
         await settle(db, driver_id)
+    # L-72/R4-16: pencairan yang ditandai dibayar tetapi pelunasan akrualnya terputus (crash setelah CAS)
+    # diperbaiki saat startup (settle idempoten).
+    for driver_id in await db.driver_withdrawals.distinct("driver_id", {"status": "paid"}):
+        await settle(db, driver_id)
     return created
 
 
 async def unpaid_accrued(db, driver_id: str = None) -> int:
-    """Fee sopir yang sudah dibiayakan tapi belum dicairkan (utang ke sopir)."""
+    """Fee sopir yang sudah dibiayakan tapi belum dicairkan (utang ke sopir) — dikurangi pelunasan parsial (L-25)."""
     q = {"source": SOURCE, "paid": False}
     if driver_id:
         q["driver_id"] = driver_id
-    rows = await db.expenses.aggregate([{"$match": q}, {"$group": {"_id": None, "t": {"$sum": "$amount"}}}]).to_list(1)
+    rows = await db.expenses.aggregate([{"$match": q}, {"$group": {"_id": None, "t": {"$sum": {
+        "$subtract": ["$amount", {"$ifNull": ["$paid_amount", 0]}]}}}}]).to_list(1)
     return money(rows[0]["t"]) if rows else 0
 
 

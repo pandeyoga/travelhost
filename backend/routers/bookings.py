@@ -596,10 +596,12 @@ async def reschedule_booking(booking_id: str, body: BookingReschedule, user=Depe
                                                    (await get_pricing_rules(db)).get("rounding"))
             updates.update(price)
         # CAS: booking yg dibatalkan/diselesaikan di antara baca & tulis tidak dihidupkan lagi.
-        done = await db.bookings.update_one(
-            {"id": booking_id, "status": {"$nin": ["cancelled", "completed"]}}, {"$set": updates})
+        cas = {"id": booking_id, "status": {"$nin": ["cancelled", "completed"]}}
+        if price:  # L-28: CAS juga pada terbayar yang divalidasi (pembayaran di sela → harga baru < terbayar)
+            cas["paid_amount"] = booking.get("paid_amount")
+        done = await db.bookings.update_one(cas, {"$set": updates})
         if not done.matched_count:
-            raise HTTPException(status_code=409, detail="Status booking berubah — muat ulang")
+            raise HTTPException(status_code=409, detail="Status/pembayaran booking berubah — muat ulang")
     if drop_promo:
         from services import promos as promo_svc
         await promo_svc.release(db, drop_promo)

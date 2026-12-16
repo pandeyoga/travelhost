@@ -321,6 +321,8 @@ async def _startup():
         await _ix(_crd.ensure_indexes(db), '_crd.ensure_indexes db')
         from services import ga4 as _ga4
         await _ix(_ga4.ensure_indexes(db), "ga4.ensure_indexes")  # E-71: dulu tak pernah dipanggil
+        from services import finance_controls as _fctl  # audit keuangan L-16/L-18/L-30
+        await _ix(_fctl.ensure_indexes(db), "_fctl.ensure_indexes db")
         # P1-1 (audit 2026-12-16): nomor bisnis/legal UNIK di level database — dulu hanya dijaga kode
         # aplikasi (counter $inc). Bila data lama berisi duplikat, pembuatan indeks GAGAL dan tercatat
         # ERROR di log (indeks lain tetap dibuat) → selesaikan duplikatnya lalu restart.

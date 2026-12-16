@@ -10,7 +10,7 @@ Urutan rute: literal/sub-path sebelum /{subcharter_id} berparameter.
 """
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from core_utils import new_id, now_iso, safe_doc
+from core_utils import money, new_id, now_iso, safe_doc
 from db import get_db
 from dependencies import require_section
 from schemas_partner import SubcharterCreate, SubcharterUpdate
@@ -103,7 +103,7 @@ async def create_subcharter(body: SubcharterCreate, user=Depends(PARTNERS)):
         "partner_id": body.partner_id, "partner_name": partner.get("name"),
         "vehicle_id": vehicle_id, "vehicle_label": vehicle_label or "Unit mitra",
         "start_datetime": start, "end_datetime": end,
-        "cost": float(body.cost), "status": "requested", "note": body.note or "",
+        "cost": money(body.cost), "status": "requested", "note": body.note or "",
         "expense_id": None, "confirmed_at": None, "settled_at": None, "created_at": now_iso(),
     }
     # RC-16 (anti-TOCTOU): cek-final bentrok unit mitra + insert HARUS serial per unit.
@@ -144,7 +144,7 @@ async def update_subcharter(subcharter_id: str, body: SubcharterUpdate, user=Dep
     if body.cost is not None:
         if float(body.cost) <= 0:
             raise HTTPException(status_code=400, detail="Biaya sewa harus lebih dari 0")
-        updates["cost"] = float(body.cost)
+        updates["cost"] = money(body.cost)
     for f in ("start_datetime", "end_datetime", "note", "vehicle_label"):
         v = getattr(body, f)
         if v is not None:

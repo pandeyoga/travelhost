@@ -6,7 +6,7 @@
 - BUSINESS_TZ / business_date(): zona & tanggal operasional (WIB) — SSOT "hari apa ini" untuk
   surcharge akhir pekan/libur, syarat promo, batas periode jadwal. Data tetap disimpan UTC.
 """
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from math import asin, cos, radians, sin, sqrt
 from typing import Optional
 
@@ -53,6 +53,29 @@ def parse_iso(value) -> Optional[datetime]:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
+
+
+def window_bounds(start, end):
+    """SSOT jendela berbasis tanggal (perawatan armada): (mulai, selesai-eksklusif) UTC aware.
+
+    'YYYY-MM-DD' = hari WIB utuh dan tanggal selesai INKLUSIF — perawatan 20–21 Des memblok
+    20 Des 00.00 WIB s/d 22 Des 00.00 WIB. Dulu tanggal murni dibaca 00.00 UTC (07.00 WIB) dengan
+    interval setengah-terbuka: hari terakhir, subuh hari pertama & perawatan 1 hari tidak memblok
+    booking (audit E-18). Nilai tak terbaca → (None, None).
+    """
+    def one(v, is_end):
+        s = str(v or "").strip()
+        if len(s) == 10:
+            try:
+                d = date.fromisoformat(s)
+            except ValueError:
+                return None
+            if is_end:
+                d += timedelta(days=1)
+            return datetime(d.year, d.month, d.day, tzinfo=BUSINESS_TZ).astimezone(timezone.utc)
+        return parse_iso(v) if s else None
+    a, b = one(start, False), one(end, True)
+    return (a, b) if a and b else (None, None)
 
 
 def valid_coord(lat, lng) -> bool:

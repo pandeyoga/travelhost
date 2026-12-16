@@ -370,11 +370,9 @@ async def status_payload(db, booking: dict, flow: dict = None) -> dict:
         "mode": flow.get("mode"),
         # Bukti sedang diverifikasi → form unggah disembunyikan (cegah bukti ganda utk transfer sama).
         "can_upload_proof": status in ("hold", "confirmed", "ongoing") and paid < total and not proof_waiting,
-        # Bukti DP sedang diverifikasi → uang mungkin sudah masuk: batal lewat admin (refund).
-        "can_cancel": status in ("hold", "pending") and not proof_waiting,
-        "cancel_blocked_reason": ("Bukti transfer Anda sedang diverifikasi. Untuk membatalkan, "
-                                  "hubungi kami agar dana dapat dikembalikan.") if (
-            status in ("hold", "pending") and proof_waiting) else "",
+        # Bukti DP sedang diverifikasi / uang sudah masuk → batal lewat admin (refund/denda tercatat, E-05).
+        "can_cancel": status in ("hold", "pending") and not proof_waiting and paid <= 0,
+        "cancel_blocked_reason": _cancel_blocked_reason(status, proof_waiting, paid),
         "cancellation_reason": (booking.get("cancellation_reason") or booking.get("cancel_reason") or "")
         if status == "cancelled" else "",
         "payments": safe_doc(payments),
@@ -449,6 +447,17 @@ async def attach_proof(db, booking: dict, *, data: bytes, content_type: str, fil
     return safe_doc(doc)
 
 
+def _cancel_blocked_reason(status, proof_waiting, paid) -> str:
+    if status not in ("hold", "pending"):
+        return ""
+    if paid > 0:
+        return ("Pesanan ini sudah ada pembayaran. Untuk membatalkan, hubungi kami via WhatsApp agar "
+                "pengembalian dana/denda dicatat dengan benar.")
+    if proof_waiting:
+        return "Bukti transfer Anda sedang diverifikasi. Untuk membatalkan, hubungi kami agar dana dapat dikembalikan."
+    return ""
+
+
 async def cancel_public(db, booking: dict, reason: str = "") -> dict:
     """Pembatalan oleh pelanggan — hanya selama belum dikonfirmasi (hold/pending)."""
     if booking.get("status") not in ("hold", "pending"):
@@ -457,8 +466,15 @@ async def cancel_public(db, booking: dict, reason: str = "") -> dict:
     if await bf.pending_proof(db, booking["id"]):
         raise BookingPublicError("Bukti transfer Anda sedang diverifikasi. Untuk membatalkan, "
                                 "hubungi kami via WhatsApp agar dana dapat dikembalikan.")
+    if money(booking.get("paid_amount") or 0) > 0:
+        # E-05 (K-01): dulu batal-mandiri dengan DP sebagian sudah masuk → uang tertahan tanpa refund,
+        # denda, maupun void invoice. Pembatalan berbayar diproses ops (refund/denda tercatat).
+        raise BookingPublicError("Pesanan ini sudah ada pembayaran. Untuk membatalkan, hubungi kami "
+                                "via WhatsApp agar pengembalian dana/denda dicatat dengan benar.")
     res = await db.bookings.find_one_and_update(
-        {"id": booking["id"], "status": {"$in": ["hold", "pending"]}},
+        # CAS paid_amount: pembayaran yang masuk di sela cek di atas membatalkan pembatalan ini.
+        {"id": booking["id"], "status": {"$in": ["hold", "pending"]},
+         "paid_amount": {"$in": [0, 0.0, None]}},
         {"$set": {"status": "cancelled", "cancelled_at": now_iso(),
                   "cancel_reason": str(reason or "Dibatalkan pelanggan")[:240],
                   "cancelled_by": "pelanggan"}})

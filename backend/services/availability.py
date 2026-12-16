@@ -20,7 +20,7 @@ from typing import List, Optional
 
 from pymongo.errors import DuplicateKeyError
 
-from services.geo import parse_iso
+from services.geo import parse_iso, window_bounds
 
 ACTIVE_BOOKING_STATUSES = {"hold", "confirmed", "ongoing"}  # E18: 'hold' mereservasi armada (DP-gate)
 
@@ -146,8 +146,7 @@ async def find_maintenance_conflicts(db, vehicle_id: str, start, end) -> List[di
     ).to_list(1000)
     out = []
     for m in recs:
-        if m.get("start_date") and m.get("end_date") and overlaps(
-            start, end, m["start_date"], m["end_date"]
-        ):
+        ms, me = window_bounds(m.get("start_date"), m.get("end_date"))  # hari WIB utuh (E-18)
+        if ms and overlaps(start, end, ms, me):
             out.append(m)
     return out

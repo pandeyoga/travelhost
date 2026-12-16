@@ -59,18 +59,21 @@ def test_payment_proofs_hidden_from_media_library():
         pytest.skip("MONGO_URL tidak tersedia")
     from pymongo import MongoClient
     db = MongoClient(ENV["MONGO_URL"])[ENV.get("DB_NAME", "test_database")]
-    mid = "med_r6privtest"
-    db.media_assets.insert_one({"id": mid, "source": "payment_proof", "kind": "image", "deleted": False,
-                                "original_filename": "bukti.png", "created_at": "2026-12-16T00:00:00+00:00"})
+    # E-04: bukti pencairan fee sopir & gambar dokumen (TTD/stempel) juga tak boleh dikelola dari pustaka.
+    ids = {"med_r6priv_pp": "payment_proof", "med_r6priv_wd": "withdrawal", "med_r6priv_doc": "documents"}
+    db.media_assets.insert_many([{"id": mid, "source": src, "kind": "image", "deleted": False,
+                                  "original_filename": "x.png", "created_at": "2026-12-16T00:00:00+00:00"}
+                                 for mid, src in ids.items()])
     try:
         mkt = _login("marketing@demo.local")
         lst = requests.get(f"{API}/media", headers=mkt, params={"limit": 200}, timeout=20).json()
-        assert all(a["id"] != mid for a in lst["assets"])
-        assert requests.get(f"{API}/media/{mid}", headers=mkt, timeout=20).status_code in (400, 404)
-        assert requests.delete(f"{API}/media/{mid}", headers=mkt, timeout=20).status_code in (400, 404)
-        assert db.media_assets.find_one({"id": mid})["deleted"] is False
+        assert not {a["id"] for a in lst["assets"]} & set(ids)
+        for mid in ids:
+            assert requests.get(f"{API}/media/{mid}", headers=mkt, timeout=20).status_code in (400, 404)
+            assert requests.delete(f"{API}/media/{mid}", headers=mkt, timeout=20).status_code in (400, 404)
+            assert db.media_assets.find_one({"id": mid})["deleted"] is False
     finally:
-        db.media_assets.delete_one({"id": mid})
+        db.media_assets.delete_many({"id": {"$in": list(ids)}})
 
 
 def _db():
@@ -118,3 +121,97 @@ def test_events_without_dedupe_key_are_all_recorded():
         db.lead_activities.delete_many({"lead_id": {"$in": lids}})
         db.leads.delete_many({"id": {"$in": lids}})
         db.events.delete_many({"type": "wa.inbound", "payload.phone": {"$in": nums}})
+
+
+def test_partially_paid_hold_is_not_auto_cancelled_or_self_cancelled():
+    """E-05 (K-01): hold kedaluwarsa & batal-mandiri pelanggan dgn DP sebagian SUDAH masuk dulu
+    dibatalkan tanpa refund/denda/void invoice. Kini hold dipertahankan + notifikasi ops."""
+    import asyncio
+    import random
+    db = _db()
+    tag = f"r6h{random.randint(10000, 99999)}"
+    bk = {"id": f"bk_{tag}", "code": f"TST-{tag}", "status": "hold", "customer_name": "Uji R6",
+          "start_datetime": "2032-05-01T01:00:00+00:00", "end_datetime": "2032-05-02T01:00:00+00:00",
+          "total_amount": 1000000, "dp_amount": 300000, "paid_amount": 100000, "payment_status": "dp",
+          "hold_expires_at": "2026-01-01T00:00:00+00:00", "public_token": f"tok{tag}", "source": "web_booking"}
+    db.bookings.insert_one(dict(bk))
+    try:
+        from motor.motor_asyncio import AsyncIOMotorClient
+        from services.notifications import scan
+
+        async def run():
+            client = AsyncIOMotorClient(ENV["MONGO_URL"])
+            try:
+                await scan(client[ENV.get("DB_NAME", "test_database")])
+            finally:
+                client.close()
+        asyncio.run(run())
+        assert db.bookings.find_one({"id": bk["id"]})["status"] == "hold"
+        assert db.notification_tasks.find_one({"dedupe_key": f"hold-partial-dp:{bk['id']}"})
+        from services.booking_public import BookingPublicError, cancel_public
+
+        async def cancel():
+            client = AsyncIOMotorClient(ENV["MONGO_URL"])
+            try:
+                await cancel_public(client[ENV.get("DB_NAME", "test_database")], dict(bk), "uji")
+            finally:
+                client.close()
+        with pytest.raises(BookingPublicError):
+            asyncio.run(cancel())
+        assert db.bookings.find_one({"id": bk["id"]})["status"] == "hold"
+    finally:
+        db.bookings.delete_one({"id": bk["id"]})
+        db.notification_tasks.delete_many({"booking_id": bk["id"]})
+        db.events.delete_many({"ref_id": bk["id"]})
+
+
+def test_invoice_sync_never_revives_cancelled_or_demotes_paid():
+    """E-09: 'Selaraskan' dulu menurunkan invoice DP lunas (paid→sent) milik booking batal yang sudah
+    direfund — invoice itu lalu bisa terkirim WA sebagai tagihan."""
+    import random
+    db = _db()
+    tag = f"r6s{random.randint(10000, 99999)}"
+    bid = f"bk_{tag}"
+    db.bookings.insert_one({"id": bid, "code": f"TST-{tag}", "status": "cancelled", "total_amount": 1000000,
+                            "paid_amount": 0, "start_datetime": "2032-06-01T01:00:00+00:00"})
+    db.payments.insert_many([{"id": f"pay_{tag}a", "booking_id": bid, "amount": 300000, "type": "dp",
+                              "paid_at": "2026-12-01T01:00:00+00:00"},
+                             {"id": f"pay_{tag}b", "booking_id": bid, "amount": -300000, "type": "refund",
+                              "paid_at": "2026-12-02T01:00:00+00:00"}])
+    db.invoices.insert_one({"id": f"inv_{tag}", "booking_id": bid, "number": f"TST-{tag}", "kind": "dp",
+                            "status": "paid", "amount": 300000, "paid_before": 0})
+    try:
+        r = requests.post(f"{API}/finance/reconciliation/sync", headers=_login("owner@demo.local"), timeout=30)
+        assert r.status_code == 200, r.text
+        assert db.invoices.find_one({"id": f"inv_{tag}"})["status"] == "paid"
+    finally:
+        db.bookings.delete_one({"id": bid})
+        db.payments.delete_many({"booking_id": bid})
+        db.invoices.delete_many({"booking_id": bid})
+
+
+def test_one_day_maintenance_blocks_whole_wib_day():
+    """E-18: tanggal-saja dulu dibaca 00.00 UTC (07.00 WIB) & setengah-terbuka → perawatan 1 hari,
+    hari terakhir, dan subuh hari pertama tidak memblok booking."""
+    import random
+    db = _db()
+    owner = _login("owner@demo.local")
+    veh = requests.get(f"{API}/vehicles", headers=owner, timeout=20).json()[0]
+    day = f"2033-0{random.randint(1, 9)}-1{random.randint(0, 8)}"
+    r = requests.post(f"{API}/maintenance", headers=owner, timeout=20, json={
+        "vehicle_id": veh["id"], "type": "service", "title": "Uji E-18", "status": "scheduled",
+        "start_date": day, "end_date": day})
+    assert r.status_code == 200, r.text
+    mid = r.json()["id"]
+    try:
+        def avail(s_wib, e_wib):
+            q = {"vehicle_id": veh["id"], "start": f"{day}T{s_wib}:00+07:00", "end": f"{day}T{e_wib}:00+07:00"}
+            return requests.get(f"{API}/bookings/availability", headers=owner, params=q, timeout=20).json()["available"]
+        assert avail("08:00", "17:00") is False      # siang hari perawatan
+        assert avail("05:00", "06:30") is False      # subuh hari perawatan (dulu lolos)
+        bad = requests.post(f"{API}/maintenance", headers=owner, timeout=20, json={
+            "vehicle_id": veh["id"], "type": "service", "title": "Uji format", "status": "scheduled",
+            "start_date": "20/12/2033", "end_date": "21/12/2033"})
+        assert bad.status_code == 400
+    finally:
+        db.maintenance_records.delete_one({"id": mid})

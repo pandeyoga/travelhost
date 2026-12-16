@@ -259,8 +259,24 @@ async def scan(db):
                 "scheduled_at": now_iso(), "target_role": "manager",
             })
             continue
+        if paid > 0:
+            # E-05 (K-01): DP sebagian SUDAH masuk. Dulu tetap dibatalkan otomatis tanpa refund, denda,
+            # maupun void invoice → uang pelanggan tertahan tanpa catatan. Kini hold dipertahankan dan
+            # ops memutuskan (perpanjang, tagih sisa DP, atau batalkan dgn refund/denda tercatat).
+            created += await _upsert(db, f"hold-partial-dp:{bk['id']}", {
+                "type": "booking_hold_partial_dp",
+                "title": f"DP kurang & batas hold lewat: {bk.get('code')}",
+                "body": (f"{bk.get('customer_name')} sudah membayar Rp {int(paid):,} dari DP Rp {int(dp_amount):,}. "
+                         "Booking TIDAK dibatalkan otomatis — perpanjang batas, tagih sisa DP, atau batalkan "
+                         "dengan refund/denda di menu Booking.").replace(",", "."),
+                "ref_type": "booking", "ref_id": bk["id"], "booking_id": bk["id"],
+                "scheduled_at": now_iso(), "target_role": "manager",
+            })
+            continue
         cancelled = await db.bookings.find_one_and_update(
-            {"id": bk["id"], "status": "hold", "proof_status": {"$ne": "pending"}},
+            # CAS paid_amount: pembayaran yang masuk di sela pemindaian membatalkan auto-cancel ini.
+            {"id": bk["id"], "status": "hold", "proof_status": {"$ne": "pending"},
+             "paid_amount": {"$in": [0, 0.0, None]}},
             {"$set": {"status": "cancelled", "hold_expired_at": now_iso()}})
         if not cancelled:
             continue

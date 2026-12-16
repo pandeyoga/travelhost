@@ -144,6 +144,11 @@ def _recon_status(invoice_amount, paid):
 def _status_from_paid(invoice_amount, paid, current):
     if invoice_amount > 0 and paid + 0.01 >= invoice_amount:
         return "paid"
+    if current == "paid":
+        # E-09: invoice LUNAS tidak diturunkan otomatis (dulu paid→sent saat porsi bayar 0, mis. setelah
+        # refund pembatalan → invoice DP hidup lagi & bisa terkirim WA sebagai tagihan). Selisih tampil
+        # di rekonsiliasi untuk ditinjau manusia.
+        return "paid"
     if paid > 0:
         return "partial"
     return current if current in ("draft", "sent") else "sent"
@@ -198,7 +203,12 @@ async def sync_invoice_statuses(db):
     # Invoice batal TIDAK disentuh (dulu sinkron menghidupkan 'void' jadi 'sent'/'paid').
     invoices = await db.invoices.find({"status": {"$ne": "void"}},
                                       {"_id": 0, "id": 1, "amount": 1, "booking_id": 1, "status": 1,
-                                       "number": 1, "paid_before": 1}).to_list(2000)
+                                       "number": 1, "paid_before": 1, "type": 1}).to_list(2000)
+    # E-09: invoice booking BATAL tidak disinkronkan ulang — statusnya ditetapkan saat pembatalan
+    # (void tagihan terbuka, invoice denda berstatus jujur); invoice denda diselaraskan lewat pembayarannya.
+    cancelled = set(await db.bookings.distinct("id", {"status": "cancelled",
+                                                       "id": {"$in": [i.get("booking_id") for i in invoices]}}))
+    invoices = [i for i in invoices if i.get("booking_id") not in cancelled or i.get("type") == "cancellation_fee"]
     updated = []
     for inv in invoices:
         amount = float(inv.get("amount", 0) or 0)

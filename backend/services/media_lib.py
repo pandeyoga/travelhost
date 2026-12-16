@@ -47,7 +47,11 @@ MEDIA = "media_assets"
 # keuangan/pribadi — dulu ikut tampil di Media Library bersama (marketing bisa melihat, mengunduh,
 # mengganti, menghapus). Aset dari sumber ini disembunyikan dari SEMUA operasi pustaka.
 PRIVATE_SOURCES = ("payment_proof", "withdrawal")
-NOT_PRIVATE = {"source": {"$nin": list(PRIVATE_SOURCES)}}
+# E-04: gambar dokumen (logo/tanda tangan/stempel) dirujuk doc_assets lewat storage_path — "ganti
+# berkas"/hapus dari pustaka dulu menghapus berkas aslinya (PDF invoice rusak) dan siapa pun ber-section
+# media (marketing) bisa mengganti tanda tangan perusahaan. Dikelola hanya dari menu Dokumen.
+LIBRARY_HIDDEN_SOURCES = PRIVATE_SOURCES + ("documents",)
+NOT_PRIVATE = {"source": {"$nin": list(LIBRARY_HIDDEN_SOURCES)}}
 FOLDERS = "media_folders"
 LANDING_PAGES = "landing_pages"
 

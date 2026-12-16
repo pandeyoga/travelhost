@@ -19,6 +19,7 @@ untuk semua kandidat (bukan per unit) supaya pencarian tetap cepat.
 """
 from core_utils import money
 from services.availability import ACTIVE_BOOKING_STATUSES, MAINT_BLOCKING_STATUSES, overlaps
+from services.geo import window_bounds
 from services.pricing import (compute_quote, get_dp_percent, get_pricing_rules,
                               resolve_day_rate, span_days, type_label)
 
@@ -106,8 +107,8 @@ async def busy_map(db, start_iso, end_iso) -> dict:
         vid = m.get("vehicle_id")
         if not vid or vid in busy:
             continue
-        if m.get("start_date") and m.get("end_date") and overlaps(
-                start_iso, end_iso, m["start_date"], m["end_date"]):
+        ms, me = window_bounds(m.get("start_date"), m.get("end_date"))  # hari WIB utuh (E-18)
+        if ms and overlaps(start_iso, end_iso, ms, me):
             busy[vid] = "Masuk jadwal perawatan"
     return busy
 

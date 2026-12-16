@@ -32,7 +32,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from services.availability import ACTIVE_BOOKING_STATUSES, MAINT_BLOCKING_STATUSES, overlaps
-from services.geo import parse_iso
+from services.geo import parse_iso, window_bounds
 
 # Statuses yang relevan untuk dimensi sopir (pending ikut: sopir sudah dijanjikan).
 DRIVER_SCOPE_STATUSES = set(ACTIVE_BOOKING_STATUSES) | {"pending"}
@@ -192,7 +192,8 @@ async def departure_attention(db, month: Optional[str] = None, start: Optional[s
                 [{"id": other["id"], "code": other.get("code")}])
         if b.get("status") in ACTIVE_BOOKING_STATUSES:
             for m in maint_by_vehicle.get(b.get("vehicle_id"), []):
-                if overlaps(m["start_date"], m["end_date"], b.get("start_datetime"), b.get("end_datetime")):
+                ms, me = window_bounds(m["start_date"], m["end_date"])
+                if ms and overlaps(ms, me, b.get("start_datetime"), b.get("end_datetime")):
                     add("maintenance_conflict",
                         f"Armada masuk perawatan “{m.get('title') or m.get('type')}” "
                         f"({_fmt_date(m.get('start_date'))}–{_fmt_date(m.get('end_date'))})")

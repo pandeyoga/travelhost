@@ -10,7 +10,7 @@ availability armada (INV-21) — lihat services/availability.find_maintenance_co
 """
 from datetime import datetime, timedelta, timezone
 
-from services.geo import parse_iso
+from services.geo import parse_iso, window_bounds
 
 REMINDER_FIELDS = (("kir_expiry", "KIR"), ("tax_expiry", "Pajak"), ("next_service_date", "Servis"))
 WINDOW_DAYS = 30
@@ -38,9 +38,8 @@ def derive_status(record, now=None):
     if st in ("done", "cancelled"):
         return st
     now = now or datetime.now(timezone.utc)
-    start = parse_iso(record.get("start_date"))
-    end = parse_iso(record.get("end_date"))
-    if start and end and start <= now <= end:
+    start, end = window_bounds(record.get("start_date"), record.get("end_date"))
+    if start and start <= now < end:
         return "in_progress"
     return st or "scheduled"
 
@@ -76,9 +75,8 @@ async def in_service_vehicle_ids(db):
     ).to_list(2000)
     ids = set()
     for m in recs:
-        start = parse_iso(m.get("start_date"))
-        end = parse_iso(m.get("end_date"))
-        if start and end and start <= now <= end and m.get("vehicle_id"):
+        start, end = window_bounds(m.get("start_date"), m.get("end_date"))
+        if start and start <= now < end and m.get("vehicle_id"):
             ids.add(m["vehicle_id"])
     return ids
 

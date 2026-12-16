@@ -12,6 +12,7 @@ from db import get_db
 from dependencies import require_role, require_section
 from schemas_ops import MaintenanceComplete, MaintenanceCreate, MaintenanceUpdate
 from services.audit import record
+from services.geo import window_bounds
 from services.refs import must_exist
 from services.availability import (
     MAINT_BLOCKING_STATUSES,
@@ -75,7 +76,10 @@ async def _assert_no_departure_clash(db, vehicle_id, start_date, end_date, veh_n
     menjadwalkan perawatan di atas keberangkatan yang sudah dikonfirmasi (invariant INV-21
     jadi merah & armada dobel-pakai di lapangan). Sekarang ditolak keras (400).
     """
-    conflicts = await find_conflicts(db, vehicle_id, start_date, end_date)
+    ws, we = window_bounds(start_date, end_date)  # hari WIB utuh, sama dgn sisi booking (E-18)
+    if not ws:
+        raise HTTPException(status_code=400, detail="Tanggal perawatan tidak valid (format YYYY-MM-DD)")
+    conflicts = await find_conflicts(db, vehicle_id, ws.isoformat(), we.isoformat())
     if conflicts:
         codes = ", ".join(c.get("code", c.get("id")) for c in conflicts[:5])
         raise HTTPException(

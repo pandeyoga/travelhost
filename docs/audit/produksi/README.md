@@ -14,6 +14,16 @@ cd /opt/travel/deploy
 docker compose exec -T backend python - < kueri-dampak.py > hasil-kueri.json
 ```
 
+Bila PR perbaikan belum di-merge (berkas belum ada di `/opt/travel`), ambil skrip dari branch-nya **tanpa**
+mengubah kode yang sedang berjalan (`git fetch` hanya memperbarui referensi, bukan berkas kerja):
+
+```bash
+cd /opt/travel && git fetch origin claude/nice-faraday-e2ohg0 && git show FETCH_HEAD:docs/audit/produksi/kueri-dampak.py > /tmp/kueri-dampak.py
+```
+
+lalu jalankan dengan `< /tmp/kueri-dampak.py`. **Waktu terbaik: SEBELUM deploy PR** — bagian `IDX` memberi tahu
+indeks unik mana yang akan gagal dibuat oleh kode baru.
+
 - Skrip memakai `MONGO_URL` dan `DB_NAME` dari env container backend.
 - Lebih aman lagi: jalankan pada **salinan** hasil backup (`deploy/backup.sh` → restore ke container
   mongo terpisah) dengan `MONGO_URL` diarahkan ke salinan itu.
@@ -31,7 +41,7 @@ Kirim berkas `hasil-kueri.json` apa adanya (isinya hanya angka + id internal). B
   "catatan": "…", "contoh_id": ["bk_…"], "biaya": "scan bookings"}, "…": {}}
 ```
 
-## Yang diukur (19 kelompok, 34 angka)
+## Yang diukur (20 kelompok)
 
 | Label | Temuan | Arti angka |
 |---|---|---|
@@ -55,9 +65,12 @@ Kirim berkas `hasil-kueri.json` apa adanya (isinya hanya angka + id internal). B
 | E-59 | uang berdesimal | nilai rupiah bukan bilangan bulat |
 | R5 | grup rombongan lama | jumlah & yang statusnya terpecah (migrasi per_unit_legacy) |
 | R2-04 | batal dengan bukti menunggu | uang mungkin masuk tanpa tercatat |
+| IDX (L-29, q20) | kesiapan indeks unik | untuk 73 indeks unik yang dibuat kode baru saat start: jumlah nilai kunci kembar (filter parsial/sparse sama dengan indeksnya). `IDX-RINGKAS` = berapa indeks akan **gagal** dibuat tanpa perapian manual; baris bertanda "OTOMATIS" dirapikan migrasi saat start. Nilai kunci tidak dikeluarkan — hanya id internal |
 
 **Tidak bisa diukur dari data:** balapan yang tidak meninggalkan jejak (mis. dua dispatch paralel yang
 salah satunya gagal), kebocoran akses yang tidak tercatat (R3-02/R3-05; log akses tidak disimpan), dan
 nomor yang bolong karena dokumen dihapus permanen (E-13; tidak ada jejak penghapusan).
 
-Diuji sintaksnya pada DB lokal `audit_kueri` (salinan data demo, sudah di-drop).
+Diuji sintaksnya pada DB lokal `audit_kueri` (salinan data demo, sudah di-drop). Versi `2026-12-16b` (+ q20) diuji
+pada DB demo (0 indeks terblokir) dan DB uji berisi duplikat sengaja (terdeteksi semua; jumlah dokumen & indeks DB
+sebelum = sesudah; nilai kunci seperti email tidak muncul di keluaran).

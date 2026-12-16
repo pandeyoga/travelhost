@@ -23,7 +23,7 @@ DBN = os.environ.get("DB_NAME", "travel")
 db = MongoClient(URL, serverSelectionTimeoutMS=8000).get_database(
     DBN, read_preference=ReadPreference.SECONDARY_PREFERRED)
 MAXMS = 60_000
-OUT = {"_meta": {"db": DBN, "dijalankan_utc": datetime.now(timezone.utc).isoformat(), "versi": "2026-12-16"}}
+OUT = {"_meta": {"db": DBN, "dijalankan_utc": datetime.now(timezone.utc).isoformat(), "versi": "2026-12-16b"}}
 WIB = timezone(timedelta(hours=7))
 
 
@@ -260,12 +260,122 @@ def q_hold_cancelled_with_proof():
     put("R2-04 batal-dengan-bukti-menunggu", len(n), "Booking batal yang masih punya bukti transfer menunggu verifikasi", contoh=n)
 
 
+# --------------------------------------------------------------------------- q20 kesiapan indeks unik
+# Kode baru membuat indeks unik di bawah ini saat start. Data kembar membuat pembuatan indeks GAGAL (aplikasi
+# tetap jalan, log "INDEKS GAGAL", pagar DB tidak terpasang). Kueri ini menghitung kelompok kembar PER indeks
+# memakai filter parsial/sparse yang sama. Nilai kunci TIDAK dikeluarkan (bisa berisi telepon/email) — hanya id
+# internal dokumen. `auto` = dirapikan otomatis oleh migrasi berversi saat start (tidak perlu tindakan).
+UNIQUE_INDEXES = [  # disalin dari indeks unik yang dibuat kode branch claude/nice-faraday-e2ohg0 saat start
+    {'c': 'ad_touches', 'name': 'uniq_click', 'key': ['click_id'], 'sparse': True},
+    {'c': 'ads_accounts', 'name': 'uniq_account', 'key': ['provider', 'account_id']},
+    {'c': 'ads_entities', 'name': 'uniq_entity', 'key': ['provider', 'level', 'entity_id']},
+    {'c': 'ads_metrics_daily', 'name': 'uniq_metric_day', 'key': ['provider', 'level', 'entity_id', 'date']},
+    {'c': 'audit_logs', 'name': 'seq_unique', 'key': ['seq'], 'partial': {'seq': {'$type': 'number'}}},
+    {'c': 'automation_runs', 'name': 'dedupe_key_1', 'key': ['dedupe_key'], 'sparse': True},
+    {'c': 'booking_groups', 'name': 'id_1', 'key': ['id']},
+    {'c': 'booking_groups', 'name': 'code_1', 'key': ['code']},
+    {'c': 'booking_groups', 'name': 'idempotency_key_1', 'key': ['idempotency_key'], 'partial': {'idempotency_key': {'$type': 'string'}}},
+    {'c': 'bookings', 'name': 'public_token_1', 'key': ['public_token'], 'sparse': True},
+    {'c': 'bookings', 'name': 'public_idempotency_key_1', 'key': ['public_idempotency_key'], 'partial': {'public_idempotency_key': {'$type': 'string'}}},
+    {'c': 'bookings', 'name': 'code_1', 'key': ['code'], 'partial': {'code': {'$type': 'string'}}},
+    {'c': 'bookings', 'name': 'quotation_id_1', 'key': ['quotation_id'], 'partial': {'quotation_id': {'$type': 'string'}}},
+    {'c': 'bookings', 'name': 'group_index_unique', 'key': ['group_id', 'group_index'], 'partial': {'group_id': {'$type': 'string'}}},
+    {'c': 'content_previews', 'name': 'token_1', 'key': ['token']},
+    {'c': 'content_redirects', 'name': 'from_path_1', 'key': ['from_path']},
+    {'c': 'content_stats', 'name': 'kind_1_slug_1', 'key': ['kind', 'slug']},
+    {'c': 'content_trash', 'name': 'id_1', 'key': ['id']},
+    {'c': 'content_versions', 'name': 'resource_1_item_id_1_version_-1', 'key': ['resource', 'item_id', 'version']},
+    {'c': 'conversations', 'name': 'channel_phone_norm_unique', 'key': ['channel', 'contact_phone_normalized'], 'partial': {'contact_phone_normalized': {'$gt': ''}}},
+    {'c': 'conversion_events', 'name': 'uniq_provider_event', 'key': ['provider', 'event_key']},
+    {'c': 'counters', 'name': 'id_1', 'key': ['id']},
+    {'c': 'customer_credits', 'name': 'id_1', 'key': ['id']},
+    {'c': 'customer_credits', 'name': 'idempotency_key_1', 'key': ['idempotency_key'], 'partial': {'idempotency_key': {'$type': 'string'}}},
+    {'c': 'customers', 'name': 'phone_normalized_1', 'key': ['phone_normalized'], 'partial': {'phone_normalized': {'$gt': ''}}},
+    {'c': 'driver_fee_entries', 'name': 'trip_id_1', 'key': ['trip_id'], 'partial': {'trip_id': {'$type': 'string'}}},
+    {'c': 'driver_fee_entries', 'name': 'uniq_fee_reversal', 'key': ['reverses'], 'partial': {'reverses': {'$type': 'string'}}},
+    {'c': 'driver_fee_entries', 'name': 'uniq_fee_transfer', 'key': ['transfer_of'], 'partial': {'transfer_of': {'$type': 'string'}}},
+    {'c': 'driver_payouts', 'name': 'uniq_payout_period', 'key': ['driver_id', 'period_start', 'period_end']},
+    {'c': 'drivers', 'name': 'user_id_unique', 'key': ['user_id'], 'partial': {'user_id': {'$gt': ''}}},
+    {'c': 'events', 'name': 'dedupe_key_1', 'key': ['dedupe_key'], 'sparse': True},
+    {'c': 'expense_archive', 'name': 'id_1', 'key': ['id']},
+    {'c': 'expenses', 'name': 'subcharter_id_1', 'key': ['subcharter_id'], 'partial': {'subcharter_id': {'$type': 'string'}, 'category': 'sewa_mitra'}},
+    {'c': 'expenses', 'name': 'uniq_expense_payout', 'key': ['payout_id'], 'partial': {'payout_id': {'$type': 'string'}}},
+    {'c': 'ga4_identities', 'name': 'identity_key_1', 'key': ['identity_key']},
+    {'c': 'geocode_cache', 'name': 'q_unique', 'key': ['q'], 'auto': '2026-12-16-unique-small-keys'},
+    {'c': 'group_ops', 'name': 'id_1', 'key': ['id']},
+    {'c': 'group_ops', 'name': 'idempotency_key_1', 'key': ['idempotency_key'], 'partial': {'idempotency_key': {'$type': 'string'}}},
+    {'c': 'group_payments', 'name': 'id_1', 'key': ['id']},
+    {'c': 'group_payments', 'name': 'idempotency_key_1', 'key': ['idempotency_key'], 'partial': {'idempotency_key': {'$type': 'string'}}},
+    {'c': 'group_payments', 'name': 'receipt_no_1', 'key': ['receipt_no'], 'partial': {'receipt_no': {'$type': 'string'}}},
+    {'c': 'group_payments', 'name': 'uniq_group_reversal', 'key': ['reverses_id'], 'partial': {'reverses_id': {'$type': 'string'}}},
+    {'c': 'invoice_allocations', 'name': 'uniq_invoice_alloc_seq', 'key': ['invoice_id', 'seq']},
+    {'c': 'invoices', 'name': 'number_1', 'key': ['number'], 'partial': {'number': {'$type': 'string'}}},
+    {'c': 'landing_pages', 'name': 'slug_1', 'key': ['slug']},
+    {'c': 'landing_stats', 'name': 'page_id_1_variant_id_1_date_1', 'key': ['page_id', 'variant_id', 'date']},
+    {'c': 'leads', 'name': 'lp_dedupe_key_1', 'key': ['lp_dedupe_key'], 'sparse': True},
+    {'c': 'maintenance_archive', 'name': 'id_1', 'key': ['id']},
+    {'c': 'media_assets', 'name': 'legacy_key_1', 'key': ['legacy_key'], 'partial': {'legacy_key': {'$type': 'string'}}},
+    {'c': 'media_assets', 'name': 'import_key_active_unique', 'key': ['import_key'], 'partial': {'import_key': {'$type': 'string'}, 'deleted': False}, 'auto': '2026-12-16-media-assets-unique-import-key'},
+    {'c': 'media_folders', 'name': 'parent_id_1_name_1', 'key': ['parent_id', 'name'], 'auto': '2026-12-16-media-folders-unique-parent-name'},
+    {'c': 'messages', 'name': 'wa_message_id_in_unique', 'key': ['wa_message_id'], 'partial': {'direction': 'in', 'wa_message_id': {'$gt': ''}}},
+    {'c': 'notification_tasks', 'name': 'dedupe_key_1', 'key': ['dedupe_key'], 'sparse': True},
+    {'c': 'notification_tasks', 'name': 'dedupe_key_unique', 'key': ['dedupe_key'], 'partial': {'dedupe_key': {'$type': 'string'}}},
+    {'c': 'numbering_rules', 'name': 'key_unique', 'key': ['key'], 'auto': '2026-12-16-unique-small-keys'},
+    {'c': 'partner_settlements', 'name': 'settle_of_1', 'key': ['settle_of'], 'partial': {'settle_of': {'$type': 'string'}}},
+    {'c': 'payment_proofs', 'name': 'booking_id_pending_unique', 'key': ['booking_id'], 'partial': {'status': 'pending'}},
+    {'c': 'payments', 'name': 'idempotency_key_1', 'key': ['idempotency_key'], 'partial': {'idempotency_key': {'$type': 'string'}}},
+    {'c': 'payments', 'name': 'receipt_no_1', 'key': ['receipt_no'], 'partial': {'receipt_no': {'$type': 'string'}}},
+    {'c': 'payments', 'name': 'reverses_1', 'key': ['reverses'], 'partial': {'reverses': {'$type': 'string'}}},
+    {'c': 'platform_leads', 'name': 'uniq_leadgen', 'key': ['leadgen_id']},
+    {'c': 'quotations', 'name': 'number_1', 'key': ['number'], 'partial': {'number': {'$type': 'string'}}},
+    {'c': 'review_requests', 'name': 'token_1', 'key': ['token']},
+    {'c': 'schedule_shares', 'name': 'token_1', 'key': ['token']},
+    {'c': 'sessions', 'name': 'token_hash_1', 'key': ['token_hash'], 'partial': {'token_hash': {'$type': 'string'}}},
+    {'c': 'sessions', 'name': 'token_1', 'key': ['token'], 'partial': {'token': {'$type': 'string'}}},
+    {'c': 'settings', 'name': 'key_1', 'key': ['key']},
+    {'c': 'subcharters', 'name': 'code_unique', 'key': ['code'], 'partial': {'code': {'$type': 'string'}}, 'auto': '2026-12-16-unique-small-keys'},
+    {'c': 'transfer_routes', 'name': 'code_1', 'key': ['code'], 'sparse': True},
+    {'c': 'trip_shares', 'name': 'token_1', 'key': ['token']},
+    {'c': 'trips', 'name': 'booking_id_active_trip_unique', 'key': ['booking_id'], 'partial': {'booking_id': {'$type': 'string'}, 'status': {'$in': ['standby', 'to_pickup', 'on_trip']}}},
+    {'c': 'user_onboarding', 'name': 'user_id_unique', 'key': ['user_id'], 'auto': '2026-12-16-unique-small-keys'},
+    {'c': 'users', 'name': 'email_1', 'key': ['email']},
+]
+
+
+def q_unique_index_readiness():
+    blocked, checked = [], 0
+    for ix in UNIQUE_INDEXES:
+        checked += 1
+        match = dict(ix.get("partial") or {})
+        if ix.get("sparse") and not match:
+            match = {ix["key"][0]: {"$exists": True}}
+        pipe = ([{"$match": match}] if match else []) + [
+            {"$group": {"_id": {k.replace(".", "_"): f"${k}" for k in ix["key"]}, "n": {"$sum": 1},
+                        "ids": {"$push": {"$ifNull": ["$id", {"$toString": "$_id"}]}}}},
+            {"$match": {"n": {"$gt": 1}}}, {"$project": {"_id": 0, "n": 1, "ids": {"$slice": ["$ids", 3]}}}]
+        groups = list(db[ix["c"]].aggregate(pipe, maxTimeMS=MAXMS, allowDiskUse=True))
+        if not groups:
+            continue
+        label = f"IDX {ix['c']}({','.join(ix['key'])})"
+        note = (f"{len(groups)} nilai kunci dipakai >1 dokumen ({sum(g['n'] for g in groups)} dokumen). "
+                + (f"Dirapikan OTOMATIS oleh migrasi {ix['auto']} saat start — tidak perlu tindakan."
+                   if ix.get("auto") else
+                   f"Indeks {ix['name']} akan GAGAL dibuat ('INDEKS GAGAL' di log) — rapikan data kembar dulu."))
+        put(label, len(groups), note, contoh=[i for g in groups[:5] for i in g["ids"]][:5], biaya="scan koleksi")
+        if not ix.get("auto"):
+            blocked.append(label)
+    put("IDX-RINGKAS kesiapan-indeks-unik", len(blocked),
+        f"{checked} indeks unik diperiksa; {len(blocked)} akan gagal dibuat tanpa perapian manual"
+        + (": " + "; ".join(blocked[:20]) if blocked else " — semua siap"), biaya="scan beberapa koleksi")
+
+
 for fid, fn in [("q1", q_cancelled_with_money), ("q2", q_open_invoices_cancelled), ("q3", q_paid_vs_ledger),
                 ("q4", q_overpaid), ("q5", q_dup_numbers), ("q6", q_proofs), ("q7", q_double_payments),
                 ("q8", q_subcharter_dups), ("q9", q_payroll_overlap), ("q10", q_trip_revenue),
                 ("q11", q_started_trips_cancelled), ("q12", q_notifications), ("q13", q_events),
                 ("q14", q_number_year), ("q15", q_date_formats), ("q16", q_phones), ("q17", q_float_money),
-                ("q18", q_legacy_groups), ("q19", q_hold_cancelled_with_proof)]:
+                ("q18", q_legacy_groups), ("q19", q_hold_cancelled_with_proof),
+                ("q20", q_unique_index_readiness)]:
     run(fid, fn)
 OUT["_meta"]["jumlah_booking"] = len(BK)
 json.dump(OUT, sys.stdout, ensure_ascii=False, indent=1, default=str)

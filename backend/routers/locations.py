@@ -15,10 +15,14 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 from core_utils import new_id, now_iso, safe_doc
 from db import get_db
-from dependencies import get_current_user
+from dependencies import require_section
 from schemas import LocationCreate
 from services.geo import parse_iso, valid_coord
+from services.rbac_scope import own_driver_id
 from services.trips import apply_geofence
+
+# A1-01: posisi & histori GPS hanya untuk peran ber-section "gps"; sopir hanya armada/trip miliknya.
+GPS = require_section("gps")
 
 router = APIRouter(prefix="/api", tags=["locations"])
 
@@ -27,7 +31,7 @@ MOVING_SPEED = 3.0   # km/j ambang "bergerak" vs "diam"
 
 
 @router.post("/locations")
-async def ingest_location(body: LocationCreate, user=Depends(get_current_user)):
+async def ingest_location(body: LocationCreate, user=Depends(GPS)):
     db = get_db()
     if not valid_coord(body.lat, body.lng):
         raise HTTPException(status_code=400, detail="Koordinat di luar rentang valid (-90..90 / -180..180)")
@@ -44,10 +48,7 @@ async def ingest_location(body: LocationCreate, user=Depends(get_current_user)):
     # RBAC kepemilikan: driver hanya boleh kirim lokasi untuk trip/dirinya sendiri
     # (cegah manipulasi status trip driver lain via geofence). Manajer bebas (monitoring).
     if user.get("role") == "driver":
-        me = await db.drivers.find_one(
-            {"$or": [{"user_id": user.get("id")}, {"phone": user.get("phone")},
-                     {"name": user.get("name")}]}, {"_id": 0, "id": 1})
-        my_id = (me or {}).get("id")
+        my_id = await own_driver_id(db, user)  # SSOT rbac_scope (dulu cocok-nama lokal)
         if trip is not None and trip.get("driver_id") != my_id:
             raise HTTPException(status_code=403, detail="Hanya boleh kirim lokasi untuk trip milik Anda")
         if driver_id and driver_id != my_id:
@@ -77,6 +78,14 @@ async def ingest_location(body: LocationCreate, user=Depends(get_current_user)):
     return out
 
 
+async def _driver_trip_vehicle_ids(db, user) -> dict:
+    """Trip & armada milik sopir yang login (trip aktif/terjadwal untuk posisi live)."""
+    me = await own_driver_id(db, user) or "__tanpa_driver__"
+    trips = await db.trips.find({"driver_id": me}, {"_id": 0, "id": 1, "vehicle_id": 1, "status": 1}).to_list(2000)
+    active = [t for t in trips if t.get("status") in ("standby", "to_pickup", "on_trip")]
+    return {"trips": {t["id"] for t in trips}, "vehicles": {t.get("vehicle_id") for t in active if t.get("vehicle_id")}}
+
+
 def _live_status(speed, stale):
     if stale:
         return "offline"
@@ -84,19 +93,24 @@ def _live_status(speed, stale):
 
 
 @router.get("/locations/live")
-async def live_locations(user=Depends(get_current_user)):
+async def live_locations(user=Depends(GPS)):
     """Posisi live per armada dgn FAILOVER device>phone (E15) + indikator stale/offline.
 
     Implementasi failover ada di services.gps.live_positions (memilih sumber device bila
     fresh, jika tidak fallback ke phone). Import lokal utk hindari import melingkar.
     """
     from services import gps as gps_svc
-    return safe_doc(await gps_svc.live_positions(get_db()))
+    db = get_db()
+    rows = await gps_svc.live_positions(db)
+    if user.get("role") == "driver":  # dulu sopir melihat posisi SELURUH armada
+        mine = await _driver_trip_vehicle_ids(db, user)
+        rows = [r for r in rows if r.get("vehicle_id") in mine["vehicles"] or r.get("trip_id") in mine["trips"]]
+    return safe_doc(rows)
 
 
 @router.get("/locations/history")
 async def location_history(vehicle_id: str = Query(default=None), trip_id: str = Query(default=None),
-                           limit: int = Query(default=1000, le=5000), user=Depends(get_current_user)):
+                           limit: int = Query(default=1000, le=5000), user=Depends(GPS)):
     """Histori titik lokasi (playback) per vehicle atau per trip, urut waktu naik."""
     db = get_db()
     query = {}
@@ -106,5 +120,8 @@ async def location_history(vehicle_id: str = Query(default=None), trip_id: str =
         query["trip_id"] = trip_id
     if not query:
         return []
+    if user.get("role") == "driver":  # histori hanya trip milik sopir sendiri
+        mine = (await _driver_trip_vehicle_ids(db, user))["trips"]
+        query["trip_id"] = {"$in": [t for t in ([trip_id] if trip_id else mine) if t in mine]}
     pts = await db.locations.find(query, {"_id": 0}).sort("timestamp", 1).to_list(limit)
     return safe_doc(pts)

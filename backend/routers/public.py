@@ -654,6 +654,9 @@ async def public_media(media_id: str, request: Request, thumb: int = Query(defau
     path = (doc.get("thumb_path") if want_thumb else doc.get("storage_path")) or ""
     fresh = str(v or "").strip() == str(version)
     cache = "public, max-age=31536000, immutable" if fresh else "public, max-age=60, must-revalidate"
+    from services.media_lib import PRIVATE_SOURCES
+    if doc.get("source") in PRIVATE_SOURCES:  # bukti transfer: jangan disimpan cache bersama (A1-02)
+        cache = "private, no-store"
     base_headers = {"Cache-Control": cache, "ETag": etag, "Accept-Ranges": "bytes"}
     ctype_hint = doc.get("content_type") or "application/octet-stream"
 

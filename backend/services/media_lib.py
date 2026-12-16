@@ -43,6 +43,11 @@ from services import media_store as ms
 logger = logging.getLogger("travel_fleet.media_lib")
 
 MEDIA = "media_assets"
+# A1-02 (audit 2026-12-16): bukti transfer DP pelanggan & bukti pencairan fee sopir adalah data
+# keuangan/pribadi — dulu ikut tampil di Media Library bersama (marketing bisa melihat, mengunduh,
+# mengganti, menghapus). Aset dari sumber ini disembunyikan dari SEMUA operasi pustaka.
+PRIVATE_SOURCES = ("payment_proof", "withdrawal")
+NOT_PRIVATE = {"source": {"$nin": list(PRIVATE_SOURCES)}}
 FOLDERS = "media_folders"
 LANDING_PAGES = "landing_pages"
 
@@ -261,7 +266,7 @@ async def delete_folder(db, folder_id: str) -> dict:
 
 # --------------------------------------------------------------------------- aset
 async def asset_or_404(db, media_id: str, include_deleted: bool = False) -> dict:
-    query = {"id": str(media_id or "").strip()}
+    query = {"id": str(media_id or "").strip(), **NOT_PRIVATE}
     if not include_deleted:
         query["deleted"] = {"$ne": True}
     doc = await db[MEDIA].find_one(query, {"_id": 0})
@@ -271,7 +276,7 @@ async def asset_or_404(db, media_id: str, include_deleted: bool = False) -> dict
 
 
 async def list_assets(db, q=None, kind=None, folder_id=None, limit=60, offset=0) -> dict:
-    query = {"deleted": {"$ne": True}}
+    query = {"deleted": {"$ne": True}, **NOT_PRIVATE}
     if kind in ("image", "video"):
         query["kind"] = kind
     if folder_id is not None:
@@ -288,8 +293,8 @@ async def list_assets(db, q=None, kind=None, folder_id=None, limit=60, offset=0)
     rows = await db[MEDIA].find(query, {"_id": 0}).sort("created_at", -1) \
         .skip(offset).limit(limit).to_list(limit)
     counts = {
-        "image": await db[MEDIA].count_documents({"deleted": {"$ne": True}, "kind": "image"}),
-        "video": await db[MEDIA].count_documents({"deleted": {"$ne": True}, "kind": "video"}),
+        "image": await db[MEDIA].count_documents({"deleted": {"$ne": True}, "kind": "image", **NOT_PRIVATE}),
+        "video": await db[MEDIA].count_documents({"deleted": {"$ne": True}, "kind": "video", **NOT_PRIVATE}),
     }
     counts["all"] = counts["image"] + counts["video"]
     return {"assets": safe_doc([public_doc(r) for r in rows]), "total": total,
@@ -321,7 +326,7 @@ async def move_assets(db, ids: list, folder_id: str) -> int:
     fid = str(folder_id or ROOT).strip()
     if fid:
         await folder_or_404(db, fid)
-    res = await db[MEDIA].update_many({"id": {"$in": clean_ids}, "deleted": {"$ne": True}},
+    res = await db[MEDIA].update_many({"id": {"$in": clean_ids}, "deleted": {"$ne": True}, **NOT_PRIVATE},
                                       {"$set": {"folder_id": fid, "updated_at": now_iso()}})
     return int(res.modified_count)
 
@@ -330,7 +335,7 @@ async def soft_delete_assets(db, ids: list) -> dict:
     clean_ids = [str(i).strip() for i in (ids or []) if str(i).strip()][:MAX_BULK]
     if not clean_ids:
         raise MediaLibError("Pilih minimal satu aset")
-    rows = await db[MEDIA].find({"id": {"$in": clean_ids}, "deleted": {"$ne": True}},
+    rows = await db[MEDIA].find({"id": {"$in": clean_ids}, "deleted": {"$ne": True}, **NOT_PRIVATE},
                                 {"_id": 0, "id": 1, "original_filename": 1}).to_list(MAX_BULK)
     if not rows:
         raise MediaLibError("Aset media tidak ditemukan")

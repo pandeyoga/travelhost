@@ -504,3 +504,40 @@ processed_at/last_error/dead`; `automation_runs.status ∈ {running, interrupted
 
 `booking_groups {state, created_event_at}`, `group_payments.receipt_no` unik-parsial, `group_ops` (`id` unik, `idempotency_key`
 unik-parsial, `{group_id, created_at}`, `{state, created_at}`), `invoices {group_id, status}` parsial, `payment_proofs {group_id, status}` parsial.
+
+### Putaran 2 — keuangan (L-72, L-18, L-27, L-32, L-70, L-12)
+
+- `payments`: `apply_state (pending|applied)` (tak ada = data lama, sudah berlaku), `created_at`, `received_amount`,
+  `credit_amount`, `credit_id`, `credit_entry_id`, `reverses_group_payment`; `type` + `reversal` untuk baris grup.
+  Baris `pending` BELUM uang: tidak dihitung Σ terbayar (INV-2), laporan, kwitansi, pemantau integritas.
+- `bookings`: `applied_payments[]` (penanda `$inc` sekali per baris payment/pembalik), `driver_corrections[]`,
+  `adjustments[]` (juga anak grup — L-18 sisa).
+- `group_payments`: `kind` + `reversal` (`reverses_id` unik-parsial, `reason`, `titipan_reversed`); penerimaan yang
+  dibalik: `reversed_by_id/reversed_at/reversal_reason`, `titipan_reversed`, `titipan_reversals[]`,
+  `receipt_voided_at/receipt_void_reason`. INV-G3: Σ baris + titipan + dikembalikan + **dibalik** = nominal; pembalik:
+  Σ baris − titipan dibalik = nominal (negatif). INV-G12: kas grup = Σ penerimaan + refund + **pembalik**.
+- Koleksi baru `customer_credits` (`overpay` {customer_id, amount, remaining, refunded, applications[], refunds[],
+  source_payment_id, …}, `apply`, `refund`) dan `invoice_allocations` (APPEND-ONLY {invoice_id, payment_id, amount ±,
+  kind, seq, balance_after, source}; `(invoice_id, seq)` unik) — sumber `invoices.allocated_amount`.
+- `invoices`: `sent_via`, `sent_by`, `last_sent_at` (`sent_at` = benar-benar terkirim; `issued_at` = terbit).
+- `driver_fee_entries`: `kind (reversal|adjustment|transfer)`, `reverses` / `transfer_of` (unik-parsial), `transfer_to`,
+  `trip_ref`, `reason`; `expenses.closed_by_reversal`; `trips.driver_corrected_at`.
+- Uang laporan = rupiah integer; data lama float → `scripts/migrate_money_ints.py` (dry-run bawaan, `--apply`).
+
+### Putaran 2 — multi-unit & keamanan
+
+- `booking_groups.hold_extensions[]`, `bookings.hold_extended_at`; `group_payments.possible_duplicate`.
+- Validator `$jsonSchema` pada `booking_groups`, `group_payments`, `group_ops` (bawaan `moderate`/`warn`; env
+  `GROUP_VALIDATION_ACTION`, `GROUP_VALIDATION_LEVEL`).
+- `integrity_runs`: + `group_counts{G1..G16, schema}`, `group_samples`, `groups_checked`, `missing_indexes[]` (L-29).
+- `audit_logs.{seq, prev_hash, hash, chain_error?}` (indeks `seq_unique`); `settings.audit_health`.
+- Koleksi baru `rate_limits` (`_id`, `key`, `n`, `expire_at` + TTL).
+- `users.{mfa_enabled, mfa_enabled_at, mfa_secret_enc, mfa_pending_enc, mfa_pending_at, mfa_backup_hashes,
+  mfa_last_step}` (hanya bila owner mengaktifkan MFA); `login_failures` kunci `mfa:{user_id}`.
+
+### Putaran 2 — indeks unik kunci kecil (L-29 sisa; migrasi `2026-12-16-unique-small-keys`)
+
+`geocode_cache.q` (`q_unique`), `numbering_rules.key` (`key_unique`), `user_onboarding.user_id` (`user_id_unique`),
+`subcharters.code` (`code_unique`, parsial string). Data kembar dirapikan dulu: cache/override = simpan terbaru,
+onboarding = gabung `completed[]`, sub-charter = kode kembar berikutnya diberi akhiran `-2` (`code_original`).
+Pemantau integritas memeriksa daftar indeks unik WAJIB (`integrity_monitor.REQUIRED_UNIQUE`) → `missing_indexes`.

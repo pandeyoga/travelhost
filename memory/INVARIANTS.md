@@ -60,13 +60,13 @@ TIDAK memperbaiki otomatis — audit L-80).
 | ID | Invarian | Catatan |
 |---|---|---|
 | INV-1 | `total_amount == base_price + Σ add_ons` | |
-| INV-2 ★ | `paid_amount == Σ payments.amount` (refund = pembayaran negatif); `paid ≤ total` **kecuali booking batal** | dulu booking batal dengan uang tertahan dianggap pelanggaran |
+| INV-2 ★ | `paid_amount == Σ payments.amount` atas baris yang SUDAH berlaku (`apply_state ≠ pending`, L-72; refund = pembayaran negatif); `paid ≤ total` **kecuali booking batal** | dulu booking batal dengan uang tertahan dianggap pelanggaran; baris `pending` = ditulis sebelum `$inc`, diselesaikan replay/penyapu |
 | INV-3 | `payment_status` turunan paid/total | |
 | INV-4 | tak ada booking aktif tumpang-tindih per armada | uji paralel nyata: `scripts/verify_concurrency.py` C2 |
 | INV-5 | `trip.profit == revenue − Σ expenses(trip)` | |
 | INV-6 | lokasi GPS monoton + lat/lng sah | |
 | INV-7 | `lead.stage` ∈ himpunan sah | |
-| INV-8 ★ | nomor unik: `bookings.code`, `invoices.number`, `payments.receipt_no`, `quotations.number` | juga indeks unik DB; uji paralel C3 |
+| INV-8 ★ | nomor unik: `bookings.code`, `invoices.number`, `payments.receipt_no`, `quotations.number`, `subcharters.code` | juga indeks unik DB; uji paralel C3; L-29: indeks unik WAJIB diperiksa pemantau (`integrity_monitor.REQUIRED_UNIQUE` → `missing_indexes`) |
 | INV-10 | snapshot nama terisi untuk booking ≥ confirmed | |
 | INV-11 | uang bilangan bulat rupiah | |
 | INV-21 | jendela perawatan tak tumpang-tindih booking aktif | |
@@ -76,7 +76,7 @@ TIDAK memperbaiki otomatis — audit L-80).
 | INV-25 | relasi (FK) sesuai **registri relasi tunggal** `backend/services/relations.py` | kebijakan `restrict` / `restrict_active` + snapshot; sama dgn penjaga hapus (tes `test_fix_infra.py`) dan `scripts/verify_schema.py` S2 |
 | INV-26 | armada `on_trip` ⇒ ada trip aktif; trip DIMULAI (to_pickup/on_trip) ⇒ armada `on_trip` (kecuali perawatan/nonaktif/terjual) | trip `standby` TIDAK menuntut `on_trip` (dulu positif palsu) |
 | INV-27 ★ | tak ada invoice terbuka (draft/sent/partial, bukan denda, tidak diarsip) untuk booking batal | |
-| INV-G1..G16 ★ | booking MULTI-UNIT (grup GRP-xxxx): anak = `unit_count`, `(group_id, group_index)` unik, Σ baris + titipan = nominal, realokasi Σ=0, hold seragam, gerbang DP serentak, invoice grup eksklusif, kas grup, paket, operasi macet + kepatuhan validator `$jsonSchema` | SSOT `backend/services/group_integrity.py` (spek `docs/audit/perbaikan/grup-spek.md` §6); validator koleksi bawaan `moderate`/`warn` (naikkan: `GROUP_VALIDATION_ACTION=error`, lihat `docs/audit/perbaikan/grup2.md`) |
+| INV-G1..G16 ★ | booking MULTI-UNIT (grup GRP-xxxx): anak = `unit_count`, `(group_id, group_index)` unik, Σ baris + titipan (+ dikembalikan + dibalik) = nominal, pembalik L-18 berpasangan, realokasi Σ=0, hold seragam, gerbang DP serentak, invoice grup eksklusif, kas grup, paket, operasi macet + kepatuhan validator `$jsonSchema` | SSOT `backend/services/group_integrity.py` (spek `docs/audit/perbaikan/grup-spek.md` §6); validator koleksi bawaan `moderate`/`warn` (naikkan: `GROUP_VALIDATION_ACTION=error`, lihat `docs/audit/perbaikan/grup2.md`) |
 
 ## Migrasi data & proses
 - Migrasi data **berversi** di `backend/services/migrations.py`, dijalankan otomatis saat startup (fase

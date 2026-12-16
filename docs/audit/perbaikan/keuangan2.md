@@ -104,3 +104,13 @@ lewat API (UI menyusul). Baru: `services/customer_credits.py`, `scripts/migrate_
 - Guardrail statis: INV-RACE-01, INV-AUTH-01, INV-RBAC-*, INV-NUM-01, INV-STR-01, INV-META-01, INV-5XX-01, INV-SEC-02,
   INV-SET-01 lulus; `verify_ssot_relations` (origin_or_400) & `verify_reference_integrity` (perawatan) sudah gagal di 104ddf4.
 - `flake8 --select=F,E9` bersih untuk semua berkas Python yang diubah.
+
+## Tambahan orkestrator saat penggabungan (2026-12-16)
+
+- **L-18 sisa ditutup:** penyesuaian tagihan anak grup kini didukung (`routers/finance._adjust_group_child`): di bawah
+  lease grup, total grup turunan ikut, invoice grup terbuka di-void & terbit ulang; unit `hold` → 409. FE: bagian
+  "Penyesuaian tagihan" di `PaymentDialog.jsx` tampil juga untuk anak grup non-hold. Tes:
+  `test_fix_merge_r2.py::test_group_child_bill_adjustment_updates_group_total_and_reissues_open_group_invoice`.
+- Pemeriksa INV-G3/G12 (`services/group_integrity.py`) kini mengenal pembalik penerimaan grup; pemantau integritas,
+  `documents.paid_upto`, dan status publik tidak menghitung baris `pending`; pemasukan Ringkasan/Analitik/Payroll memakai
+  definisi kas yang sama dengan Laba-Rugi. Tes: `test_fix_merge_r2.py`.

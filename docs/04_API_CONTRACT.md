@@ -847,3 +847,64 @@ operasi), baru `features/public/GroupStatus.jsx` (rute `/booking/group`), `servi
   hapus folder dgn subfolder bentrok nama di induk → 400.
 - **10**: modul baru `services/migrations.py`, `services/relations.py`, `services/integrity_monitor.py`,
   `routers/integrity.py`; skrip `deploy/restore_test.sh`, `deploy/enable_replset.sh`; `.github/` (CI + CODEOWNERS).
+
+### 14.6 Keuangan — putaran 2 (rinci `docs/audit/perbaikan/keuangan2.md`)
+
+Baru:
+- `POST /api/booking-groups/{id}/payments/{gpid}/reverse` (owner) `{reason ≥3}` → detail grup. Pembalik penerimaan
+  grup salah catat: baris negatif per unit + titipan dibalik, kwitansi lama ditandai batal (nomor tetap), invoice grup
+  disinkron. 409 bila titipan sudah dikembalikan / unit sudah batal / terbayar unit < alokasi. Idempoten.
+- `GET /api/finance/customer-credits?customer_id=&open=` (finance) · `POST …/{credit_id}/apply` `{booking_id, amount?,
+  idempotency_key?}` (booking lain pelanggan SAMA) · `POST …/{credit_id}/refund` `{amount?, method, note,
+  idempotency_key?}` (pemisahan tugas S-11).
+- `POST /api/driver/fees/adjustments` (owner) `{driver_id, amount ≠ 0, reason, allow_negative?}`;
+  `POST /api/driver/fees/entries/{entry_id}/reverse` (owner) `{reason, allow_settled?}`.
+- `POST /api/bookings/{id}/driver-correction` (owner; booking **selesai**) `{driver_id, reason, allow_settled?}` →
+  `{booking_id, from_driver_ids, to_driver_id, moved[], booking}`; 409 bila fee sudah dicairkan / trip sudah payroll.
+
+Berubah:
+- `POST /api/payments`: + `accept_overpay` (kelebihan → kredit pelanggan; respons + `received_amount`, `credit_amount`,
+  `apply_state`). Baris ditulis dulu `apply_state=pending`, lalu `$inc` sekali (penanda `bookings.applied_payments`);
+  baris `pending` tidak dihitung di Σ terbayar, laporan, kwitansi (`POST /payments/{id}/receipt` → 409).
+- `POST /api/finance/payments/{id}/reverse`: 409 untuk pembayaran ber-kredit; ulang setelah crash melanjutkan.
+- `PATCH /api/invoices/{id}` & kirim WA invoice: `sent` = benar-benar terkirim (`sent_at`, `sent_via`, `last_sent_at`);
+  terbit = `draft` + `issued_at`. Invoice denda pembatalan lahir `draft`.
+- `POST/PATCH /api/subcharters`: 400 bila unit dipakai booking aktif lain; `POST /api/subcharters/{id}/settle` di bawah
+  kunci utang mitra (bisa 409). Semua penulis booking + cek ketersediaan: bentrok juga dengan sub-charter aktif unit itu.
+- Respons uang laporan keuangan/laporan/analitik = rupiah **integer**.
+
+### 14.7 Multi-unit — putaran 2 (rinci `docs/audit/perbaikan/grup2.md`)
+
+- Baru `POST /api/booking-groups/{id}/extend-hold` (owner/ops) `{hours?: 1–168, hold_expires_at?: ISO ber-zona, reason?,
+  idempotency_key?}` → detail grup (`hold_extensions[]`); semua unit hold serentak, satu WA.
+- `POST /api/booking-groups/{id}/payments/preview` menerima `paid_at?` → `possible_duplicates[]`; `POST …/payments`
+  → `possible_duplicate {of[], at, reason} | null` (peringatan, tidak memblokir).
+- `GET /api/reports/summary` → `transactions_vs_units {…}`; `GET /api/reports/export` + sheet "Transaksi vs Unit".
+- `POST /api/integrity/run` & `GET /api/integrity/summary` → + `group_counts`, `group_samples`, `groups_checked`,
+  `group_labels` (INV-G1..G16 + `schema`); `counts` inti tidak berubah.
+
+### 14.8 Keamanan — putaran 2 (rinci `docs/audit/perbaikan/keamanan2.md`)
+
+- Baru `GET /api/bookings/{id}/public-link` (owner/ops, beraudit `share_link`) → `{code, token, path, url, expires_at,
+  expired}`; `POST …/public-link/rotate` (tautan lama langsung 404). Semua respons `safe_doc` tidak lagi memuat
+  `public_token` (juga `mfa_*`).
+- Baru `GET /api/audit-logs/verify?from_seq=&limit=` (owner) → `{ok, breaks[], unchained_after_start, legacy_unchained,
+  head{seq,hash}, …}`; entri audit baru memuat `seq`, `prev_hash`, `hash` (`chain_error` bila ditulis tanpa rantai).
+- MFA owner (opsional, **bawaan nonaktif**): `GET /api/auth/mfa`, `POST /api/auth/mfa/setup` `{password}`,
+  `POST /api/auth/mfa/enable` `{code}` → 10 kode cadangan, `POST /api/auth/mfa/disable` `{password, code}`,
+  `POST /api/auth/mfa/backup-codes` `{code}`. `POST /api/auth/login` + `otp?` → 401 `{detail:{code:"mfa_required"|
+  "mfa_invalid"}}`, 429 bila kode salah berulang.
+- `GET /api/public/booking/{code}` & `/api/public/booking/group/{code}`: token lewat header `X-Status-Token` (query
+  `token` tetap diterima). Batas laju endpoint publik sensitif kini persisten (koleksi `rate_limits`) — 429 tahan restart.
+
+### 14.9 Penggabungan & sisa (orkestrator, 2026-12-16)
+
+- **Pemasukan satu definisi (SSOT):** `GET /api/reports/summary` (`revenue_total`, `revenue_by_month`), forecast analitik
+  metrik `revenue`, dan rasio payroll kini memakai definisi KAS yang sama dgn Keuangan → Laba-Rugi
+  (`services.finance.cash_payments_match` / `CASH_PAYMENTS_BASE` + `CASH_DATE_EXPR`): tanpa non-kas (PPh 23,
+  realokasi), refund dihitung saat ditransfer, tanpa baris `pending`. Dulu Σ semua baris → angka Ringkasan ≠ Laba-Rugi.
+- **L-18 (sisa):** `POST /api/finance/bookings/{id}/adjustments` kini menerima **anak grup** (dulu 409): dijalankan di
+  bawah lease grup, total grup (turunan) ikut berubah, invoice grup TERBUKA di-void & terbit ulang (respons +
+  `group_invoices_voided[]`). Unit `hold` → 409 (DP grup dihitung dari total unit). Rombongan lama = jalur per unit.
+- **L-29 (sisa):** `POST /api/integrity/run` / `GET /api/integrity/summary` → + `missing_indexes[]` (indeks unik wajib
+  yang tidak terpasang; ikut menentukan `ok` & notifikasi `integrity_alert`). `duplicate_numbers` + `subcharters.code`.

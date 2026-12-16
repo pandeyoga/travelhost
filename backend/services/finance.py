@@ -163,6 +163,14 @@ def cash_payments_match(rng: dict) -> dict:
     ]}
 
 
+# Varian TANPA rentang dari definisi kas di atas — untuk agregasi per bulan (tren/forecast). Dipakai
+# bersama `CASH_DATE_EXPR` sebagai kunci tanggal kas; satu sumber agar Ringkasan, Analitik, Payroll,
+# dan Keuangan → Laba-Rugi/Arus kas menyebut angka pemasukan yang SAMA untuk bulan yang sama.
+CASH_PAYMENTS_BASE = {"cash_effect": {"$nin": [False, "none"]}, "apply_state": {"$ne": "pending"},
+                      "$or": [{"type": {"$ne": "refund"}}, {"refund_status": None}, {"refund_status": "paid"}]}
+CASH_DATE_EXPR = {"$ifNull": [{"$cond": [{"$eq": ["$refund_status", "paid"]}, "$refund_paid_at", "$paid_at"]}, ""]}
+
+
 # L-17: piutang = booking yang SUDAH disepakati (bukan permintaan web `pending`/hold menunggu DP).
 AR_STATUSES = ("confirmed", "ongoing", "completed")
 

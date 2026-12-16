@@ -278,7 +278,13 @@ async def layer_invariants(db):
     from services.integrity_monitor import compute as money_checks
     money = await money_checks(db, sample=5)
     dup = [] if not money["counts"]["duplicate_numbers"] else money["samples"]["duplicate_numbers"]
-    _report("INV-8 nomor unik (booking/invoice/kwitansi/penawaran)", dup, len(bookings))
+    _report("INV-8 nomor unik (booking/invoice/kwitansi/penawaran/sub-charter)", dup, len(bookings))
+    if PRODUCTION:  # L-29: DB yang pernah dijalankan backend WAJIB punya indeks unik (DB seed CI belum)
+        from services.integrity_monitor import REQUIRED_UNIQUE, missing_unique_indexes
+        # Koleksi kosong tanpa indeks belum melindungi/merusak apa pun (startup backend membuatnya) → abaikan.
+        miss = [m for m in await missing_unique_indexes(db)
+                if await db[m.split(".", 1)[0]].estimated_document_count() > 0]
+        _report("INV-8b indeks unik wajib terpasang (koleksi berisi)", miss, len(REQUIRED_UNIQUE))
     # INV-27 invoice terbuka pada booking batal → pemindai lewat tempo menagih pesanan batal (R2-01)
     _report("INV-27 tak ada invoice terbuka utk booking batal",
             money["samples"]["open_invoice_cancelled"] if money["counts"]["open_invoice_cancelled"] else [],

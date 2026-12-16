@@ -10,7 +10,7 @@ AR aging buckets, retention/cohort, forecast moving-average.
 from datetime import datetime, timedelta, timezone
 
 from core_utils import money
-from services.finance import accounts_receivable
+from services.finance import CASH_DATE_EXPR, CASH_PAYMENTS_BASE, accounts_receivable
 from services.attribution import channel_label as _channel_label
 from services.geo import business_date, wib_month_expr
 from services.statuses import BOOKING_REVENUE, TXN_KEY_EXPR, txn_key
@@ -438,8 +438,9 @@ async def forecast(db, months_back=6, horizon=3, metric="revenue"):
         ("bookings", None, "created_at")
     months = _month_keys(months_back)
     if metric == "revenue":
-        rows = await db.payments.aggregate([
-            {"$group": {"_id": wib_month_expr({"$ifNull": ["$paid_at", ""]}),
+        rows = await db.payments.aggregate([  # definisi kas yang sama dgn Laba-Rugi/Arus kas
+            {"$match": CASH_PAYMENTS_BASE},
+            {"$group": {"_id": wib_month_expr(CASH_DATE_EXPR),
                         "t": {"$sum": {"$ifNull": ["$amount", 0]}}}},
         ]).to_list(1000)
         by_m = {r["_id"]: float(r["t"]) for r in rows}

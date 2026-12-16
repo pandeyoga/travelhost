@@ -27,6 +27,166 @@ dalam penggabungan ini (aturan keselamatan).
 
 ---
 
+## Adendum status AKHIR — setelah perbaikan putaran 1 & 2 (orkestrator, 2026-12-16)
+
+Menggantikan kolom "Status di e9ebc1f" di seluruh laporan ini untuk keperluan tindak lanjut. Perbaikan dikerjakan per
+domain (catatan rinci, berkas, tes, dan catatan deploy di `docs/audit/perbaikan/`): putaran 1 `keuangan`, `operasional`,
+`keamanan`, `master`, `grup` (+ `grup-spek`), `infra`; putaran 2 `keuangan2`, `grup2`, `keamanan2`; ditambah perbaikan
+orkestrator saat penggabungan (tes `backend/tests/test_fix_merge_r2.py`). Branch `claude/nice-faraday-e2ohg0`, PR #2.
+
+| Register | Total | DIPERBAIKI | DIPERBAIKI¹ | SEBAGIAN | BELUM |
+|---|---|---|---|---|---|
+| L (sistem) | 82 | 76 | 6 | 0 | 0 |
+| S (keamanan) | 20 | 14 | 4 | 2 | 0 |
+| H (fitur multi-unit) | 20 | 20 | 0 | 0 | 0 |
+| **Total** | **122** | **110** | **10** | **2** | **0** |
+
+¹ Kode selesai dan aman dengan *default sementara*; sisanya **keputusan pemilik, konfirmasi konsultan, atau konfigurasi
+server** (tertulis per baris). Tidak ada temuan yang dibiarkan tanpa kode karena kesulitan teknis.
+
+**Celah yang ditemukan saat menggabungkan (bukan temuan audit asli, sudah diperbaiki + tes):**
+(1) pemeriksa INV-G3/G12 belum mengenal pembalik penerimaan grup → alarm palsu pada grup yang dibalik;
+(2) pemantau integritas & beberapa agregat menghitung baris payment `pending` (belum berlaku);
+(3) pemasukan di Ringkasan/Analitik/Payroll memakai Σ semua baris, sedangkan Laba-Rugi memakai definisi kas → kini satu
+definisi `services.finance.cash_payments_match`; (4) guardrail INV-REF-02 masih mencari jalur rombongan lama di
+`routers/bookings.py` → diarahkan ke `services/booking_groups.py`.
+
+**Pengujian akhir (lokal, Mongo + backend dev):** semua berkas `test_fix_*`, `test_audit_fixes_r6*`,
+`test_booking_groups_r6`, `test_calendar_multiday_r6`, `test_flow_fixes` lulus; seluruh suite backend dibandingkan
+dengan baseline `9e4bb3d` — tidak ada kegagalan baru selain yang bergantung lingkungan (OpenWA tak terpasang, path
+`/app`, berkas impor konten, tanggal uji yang sudah lewat), sama dengan baseline; 28 guardrail lulus; lint FE 0 warning;
+build produksi FE berhasil. **Belum** dijalankan pada data produksi (menunggu izin pemilik; skrip baca-saja
+`docs/audit/produksi/kueri-dampak.py`).
+
+**Masih butuh keputusan (tidak bisa diputuskan oleh kode):** K-13 replica set · target backup off-site + kunci enkripsi ·
+K-05 retensi data & kunci periode · K-02/KP-02 mode pemisahan tugas ketat · KP-21 MFA wajib · daftar domain pihak ketiga
+untuk CSP ketat · konsultan: PSAK 115 (akrual), PPh 23, meterai (K-03/K-04), dasar hukum retensi UU PDP (S-14).
+
+| ID | Sev | Temuan (ringkas) | Di e9ebc1f | Sekarang | Di mana / sisa |
+|---|---|---|---|---|---|
+| L-01 | Kritis | Hold hangus / batal pelanggan pada booking yang sudah dibayar sebagian → bata… | DIPERBAIKI | **DIPERBAIKI** | e9ebc1f |
+| L-02 | Tinggi | Bayar ∥ batal admin/tolak → batal dengan uang | DIPERBAIKI | **DIPERBAIKI** | e9ebc1f |
+| L-03 | Tinggi | Invoice DP & sub-charter tidak ikut batal di 3 dari 4 jalur → WA "mohon pelun… | DIPERBAIKI | **DIPERBAIKI** | e9ebc1f |
+| L-04 | Tinggi | `POST /payments` menaikkan terbayar sebelum validasi jenis/metode | DIPERBAIKI | **DIPERBAIKI** | e9ebc1f |
+| L-05 | Tinggi | `type=refund/penalty` lewat `POST /payments` menaikkan terbayar dan DP-gate | SEBAGIAN | **DIPERBAIKI** | keuangan |
+| L-06 | Tinggi | Sisa denda batal tak bisa dibayar; tak tampil di piutang | SEBAGIAN | **DIPERBAIKI** | keuangan |
+| L-07 | Tinggi | "Selaraskan" menurunkan invoice lunas → invoice DP hidup lagi & terkirim | DIPERBAIKI | **DIPERBAIKI** | e9ebc1f |
+| L-08 | Tinggi | Approve/approve-hold menurunkan total di bawah terbayar (mode `ops_approval`)… | DIPERBAIKI | **DIPERBAIKI** | e9ebc1f |
+| L-09 | Tinggi | `paid_amount` dua semantik: recompute saat trip selesai menimpa reservasi `$i… | DIPERBAIKI | **DIPERBAIKI** | e9ebc1f |
+| L-10 | Tinggi | Bukti transfer 2× → DP 2×; `proof_status` cermin bukti terakhir; bukti ditola… | DIPERBAIKI | **DIPERBAIKI** | e9ebc1f |
+| L-11 | Tinggi | Idempotensi pembayaran: tanpa kunci → N catatan; kunci global, tanpa sidik; d… | SEBAGIAN | **DIPERBAIKI** | keuangan |
+| L-12 | Tinggi | Sub-charter: confirm/settle ganda; settle membukukan biaya penuh setelah pelu… | SEBAGIAN | **DIPERBAIKI** | keuangan, keuangan2 |
+| L-13 | Tinggi | `trips.revenue` basi; Fleet ROI/kinerja sopir menghitung trip batal; komisi %… | SEBAGIAN | **DIPERBAIKI** | keuangan |
+| L-14 | Tinggi | Crash di tengah batal berbayar → invoice denda tak dibuat, armada/sopir tak d… | BELUM | **DIPERBAIKI** | 0e16c4b (adendum lama) |
+| L-15 | Tinggi | Crash setelah trip `completed` → booking `ongoing`, fee sopir 0 permanen | BELUM | **DIPERBAIKI** | 0e16c4b (adendum lama) |
+| L-16 | Tinggi | Payroll: generate ganda; PATCH payout tanpa CAS & audit; persen komisi tanpa … | SEBAGIAN | **DIPERBAIKI** | keuangan |
+| L-17 | Sedang | Piutang terlalu lebar (pending/hold, tanpa write-off, `$limit 1000`, aging da… | BELUM | **DIPERBAIKI** | keuangan |
+| L-18 | Sedang | Tanpa jalur koreksi pembayaran & penyesuaian tagihan | BELUM | **DIPERBAIKI** | keuangan, keuangan2 + orkestrator: penyesuaian tagihan anak grup |
+| L-19 | Sedang | Refund dicatat kas keluar saat keputusan, tanpa status transfer/bukti | BELUM | **DIPERBAIKI** | keuangan |
+| L-20 | Sedang | Arus kas: saldo kumulatif mulai 0; pelunasan mitra tak dibaca | BELUM | **DIPERBAIKI** | keuangan |
+| L-21 | Sedang | Pemotongan diam-diam (`to_list`/`$limit`) di AR/rekonsiliasi/BI | BELUM | **DIPERBAIKI** | keuangan |
+| L-22 | Sedang | Laba-rugi berbasis kas campuran (bukan PSAK 115/SAK EP — perlu dikonfirmasi k… | BELUM | **DIPERBAIKI¹** | keuangan — akrual PSAK 115: default sementara K-03 — konfirmasi konsultan |
+| L-23 | Sedang | Pajak & meterai tidak dimodelkan untuk booking tunggal | BELUM | **DIPERBAIKI¹** | keuangan — PPh 23/meterai: konfirmasi konsultan; penanggung meterai K-04 |
+| L-24 | Sedang | DP 0% dibaca 30% → hold dibatalkan otomatis | DIPERBAIKI | **DIPERBAIKI** | e9ebc1f |
+| L-25 | Rendah | Pencairan fee parsial tak menandai akrual lunas | BELUM | **DIPERBAIKI** | keuangan |
+| L-26 | Sedang | `payment_status` booking batal = rasio uang tertahan, FE menamai "Denda ditah… | BELUM | **DIPERBAIKI** | keuangan |
+| L-27 | Rendah | Fee, pencairan, payroll terhubung implisit (FIFO nominal, tanpa tautan) | BELUM | **DIPERBAIKI** | keuangan, keuangan2 |
+| L-28 | Rendah | Jadwal ulang membaca `paid` di luar CAS (TOCTOU) | BELUM | **DIPERBAIKI** | keuangan |
+| L-29 | Tinggi | Nomor dokumen tanpa indeks unik; counter upsert ganda pada scope baru; `start… | SEBAGIAN | **DIPERBAIKI** | e9ebc1f + orkestrator: indeks unik kunci kecil + pemantau indeks wajib |
+| L-30 | Tinggi | Hapus permanen dokumen bernomor & biaya → nomor bolong, laporan bulan lalu be… | SEBAGIAN | **DIPERBAIKI¹** | keuangan — kunci periode K-05 (keputusan pemilik) |
+| L-31 | Sedang | `void→draft` tanpa cek tumpang-tindih → dua invoice lunas atas uang yang sama | BELUM | **DIPERBAIKI** | keuangan |
+| L-32 | Sedang | Invoice: alokasi implisit, tiga penghitung status, `sent` ganda arti | SEBAGIAN | **DIPERBAIKI** | keuangan, keuangan2 |
+| L-33 | Sedang | Semua indeks startup dalam satu `try` | DIPERBAIKI | **DIPERBAIKI** | e9ebc1f |
+| L-34 | Tinggi | Jendela perawatan tanggal-saja tak memblok hari terakhir/1 hari | DIPERBAIKI | **DIPERBAIKI** | e9ebc1f |
+| L-35 | Sedang | Perawatan tanpa mesin status (`done→scheduled`, `/complete` dari batal) | DIPERBAIKI | **DIPERBAIKI** | e9ebc1f |
+| L-36 | Tinggi | Odometer awal bebas → jarak & uang jalan digelembungkan | DIPERBAIKI | **DIPERBAIKI** | e9ebc1f |
+| L-37 | Tinggi | Konversi penawaran ganda; `valid_until` tak ditegakkan; `origin` kosong | SEBAGIAN | **DIPERBAIKI** | operasional |
+| L-38 | Tinggi | Batal admin saat trip berjalan membatalkan trip & melepas armada | DIPERBAIKI | **DIPERBAIKI** | e9ebc1f |
+| L-39 | Sedang | Sopir dobel antar-booking | SEBAGIAN | **DIPERBAIKI** | operasional |
+| L-40 | Sedang | `/confirm` menerima booking tanpa armada & harga | DIPERBAIKI | **DIPERBAIKI** | e9ebc1f |
+| L-41 | Sedang | Lifecycle armada tak ditegakkan; `vehicles.status` dua dimensi; armada macet … | SEBAGIAN | **DIPERBAIKI** | operasional |
+| L-42 | Sedang | Sopir/armada di booking ≠ di trip | BELUM | **DIPERBAIKI** | operasional |
+| L-43 | Rendah | Trip ganda per booking (assign paralel / check-in) | BELUM | **DIPERBAIKI** | operasional |
+| L-44 | Sedang | Servis selesai tak memperbarui `last_service_odometer` | BELUM | **DIPERBAIKI** | operasional |
+| L-45 | Rendah | Balapan lintas agregat (checkout ∥ batal; assign cek status sebelum kunci) | SEBAGIAN | **DIPERBAIKI** | operasional |
+| L-46 | Rendah | Mutex tanpa token pagar: pemegang lama menghapus kunci pemegang baru | SEBAGIAN | **DIPERBAIKI** | operasional |
+| L-47 | Tinggi | Periode laporan, payroll, tahun/bulan penomoran dari string UTC | DIPERBAIKI | **DIPERBAIKI** | e9ebc1f |
+| L-48 | Sedang | "Hari ini" operasional = tanggal UTC | SEBAGIAN | **DIPERBAIKI** | operasional |
+| L-49 | Sedang | Tanggal/periode bisnis diterima sebagai teks bebas | SEBAGIAN | **DIPERBAIKI** | operasional |
+| L-50 | Rendah | Waktu tanpa zona ditafsirkan UTC; form rombongan memakai zona browser; zona B… | BELUM | **DIPERBAIKI** | operasional |
+| L-51 | Sedang | Event `wa.inbound` ke-2 dst. gagal (dedupe null) | DIPERBAIKI | **DIPERBAIKI** | e9ebc1f |
+| L-52 | Sedang | Instalasi baru hanya 4 dari 24 aturan otomasi | DIPERBAIKI | **DIPERBAIKI** | e9ebc1f |
+| L-53 | Sedang | Kampanye WA ganda; penjadwal paralel; outbox konversi terkirim 2× | DIPERBAIKI | **DIPERBAIKI** | e9ebc1f |
+| L-54 | Sedang | WA masuk paralel → pesan, lead, balasan otomatis ganda | BELUM | **DIPERBAIKI** | master |
+| L-55 | Rendah | Kunci dedupe event terlalu lebar | BELUM | **DIPERBAIKI** | master |
+| L-56 | Sedang | Permintaan ulasan hanya `contact_phone` | BELUM | **DIPERBAIKI** | master |
+| L-57 | Sedang | Efek samping fail-open tanpa outbox; aksi WA sebelum klaim idempotensi | BELUM | **DIPERBAIKI** | master |
+| L-58 | Sedang | Submit publik kunci sama ditolak "dipesan orang lain"; form permintaan tanpa … | BELUM | **DIPERBAIKI** | master |
+| L-59 | Sedang | Identitas pelanggan & percakapan terfragmentasi (`0062…`, `+62 0…`, lebar-pen… | BELUM | **DIPERBAIKI** | master |
+| L-60 | Sedang | Hapus sopir = hard delete; akun tetap aktif | SEBAGIAN | **DIPERBAIKI** | master |
+| L-61 | Sedang | Hapus master lain meninggalkan rujukan (pelanggan, armada, bengkel, lead); ha… | BELUM | **DIPERBAIKI** | master |
+| L-62 | Sedang | `customers.total_trips` tak ditulis; laporan per status tanpa hold/pending; R… | BELUM | **DIPERBAIKI** | master |
+| L-63 | Sedang | Nama & koordinat denormalisasi basi (`dest_lat/lng` tak ikut ganti tujuan) | BELUM | **DIPERBAIKI** | operasional |
+| L-64 | Sedang | Kamus enum & status tanpa SSOT (15 salinan status booking; koersi diam-diam) | BELUM | **DIPERBAIKI** | master |
+| L-65 | Sedang | Rombongan dihitung per unit di BI/RFM/konversi iklan | BELUM | **DIPERBAIKI** | master, grup2 |
+| L-66 | Sedang | Penawaran rombongan dikonversi jadi 1 booking 1 armada | BELUM | **DIPERBAIKI** | operasional |
+| L-67 | Sedang | Lead `won` & penawaran `converted` tak ikut nasib booking | BELUM | **DIPERBAIKI** | operasional |
+| L-68 | Rendah | Field & aktor pembatalan tidak seragam | SEBAGIAN | **DIPERBAIKI** | operasional |
+| L-69 | Rendah | Validasi lemah (`max_length`, `assigned_to` boleh sopir) | BELUM | **DIPERBAIKI** | operasional |
+| L-70 | Rendah | Uang `float` di API; pembulatan BE/FE beda | BELUM | **DIPERBAIKI** | keuangan, keuangan2 |
+| L-71 | Rendah | Rute antar-jemput kedua tanpa kode → HTTP 500 | BELUM | **DIPERBAIKI** | operasional |
+| L-72 | Sedang | Jendela crash lain: approve payroll tanpa biaya; DP tercatat tapi hold tak pe… | BELUM | **DIPERBAIKI** | keuangan, keuangan2 |
+| L-73 | Tinggi | Backup lokal 14 hari tanpa oplog, tanpa offsite, tanpa uji pulih; tar unggaha… | BELUM | **DIPERBAIKI¹** | infra — target offsite + kunci enkripsi backup = konfigurasi pemilik |
+| L-74 | Rendah | Daya tahan tulis `w:1` di memori pada standalone | BELUM | **DIPERBAIKI¹** | infra — replica set opsional (K-13, keputusan pemilik) |
+| L-75 | Sedang | Pemeriksa integritas hanya di seed yang dipoles; INV-26 positif palsu; regist… | BELUM | **DIPERBAIKI** | infra |
+| L-76 | Rendah | Drift dokumen SSOT | SEBAGIAN | **DIPERBAIKI** | infra + orkestrator: 03/04/10 diselaraskan |
+| L-77 | Rendah | Seed ulang tak membersihkan data aktivitas | BELUM | **DIPERBAIKI** | infra |
+| L-78 | Sedang | Keyakinan single-worker, register temuan mati, perbaikan per gejala | SEBAGIAN | **DIPERBAIKI** | infra |
+| L-79 | Sedang | Migrasi tak berversi; heuristik di startup | BELUM | **DIPERBAIKI** | infra |
+| L-80 | Sedang | Tak ada pemantauan integritas di produksi | BELUM | **DIPERBAIKI** | infra |
+| L-81 | Rendah | Riwayat perubahan program keuangan sulit ditelusuri; tanpa review | BELUM | **DIPERBAIKI¹** | infra — branch protection GitHub diaktifkan pemilik |
+| L-82 | Rendah | Impor konten & folder media ganda saat paralel | BELUM | **DIPERBAIKI** | infra |
+| S-01 | Kritis | Unggah bukti/status publik menerima token kosong untuk booking ERP: PII + nom… | DIPERBAIKI | **DIPERBAIKI** | e9ebc1f |
+| S-02 | Kritis | Marketing dan sopir membaca trip (pelanggan, rute, pendapatan), GPS semua arm… | DIPERBAIKI | **DIPERBAIKI** | e9ebc1f |
+| S-03 | Kritis | Dasbor mengirim booking terbaru (pelanggan, total) ke sopir & marketing; KPI … | DIPERBAIKI | **DIPERBAIKI** | e9ebc1f |
+| S-04 | Kritis | Aset privat (bukti transfer pelanggan, bukti pencairan berisi rekening sopir,… | SEBAGIAN | **DIPERBAIKI** | keamanan |
+| S-05 | Tinggi | Notifikasi bertarget pengguna terlihat dan dapat ditutup semua peran | DIPERBAIKI | **DIPERBAIKI** | e9ebc1f |
+| S-06 | Tinggi | Webhook Lead Ads publik tanpa tanda tangan: lead ber-consent palsu + WA teks … | DIPERBAIKI | **DIPERBAIKI** | e9ebc1f |
+| S-07 | Tinggi | Autentikasi & sesi: tanpa batas per akun, IP dari XFF, enumerasi via waktu, s… | SEBAGIAN | **SEBAGIAN** | keamanan, keamanan2 — MFA owner tersedia (bawaan OFF, KP-21); CSP ketat butuh daftar domain pihak ketiga; token sesi di localStorage |
+| S-08 | Sedang | Operator Mongo lewat `dict` body dan regex tanpa escape → HTTP 500, potensi R… | DIPERBAIKI | **DIPERBAIKI** | e9ebc1f |
+| S-09 | Sedang | Rahasia & data at-rest: token WA Meta plaintext di `settings`; kunci vault ti… | BELUM | **DIPERBAIKI¹** | keamanan, keamanan2 — backup terenkripsi off-site = konfigurasi pemilik |
+| S-10 | Tinggi | Pemetaan akun→sopir jatuh ke telepon lalu **nama**; `drivers.user_id` unik ha… | SEBAGIAN | **DIPERBAIKI** | master |
+| S-11 | Tinggi | Tanpa pemisahan tugas: ops membuat pencairan atas nama sopir mana pun ke reke… | BELUM | **DIPERBAIKI¹** | keuangan — mode SoD ketat = K-02/KP-02 (default sementara) |
+| S-12 | Sedang | Lookup kode+telepon membuat token untuk booking apa pun, batas hanya per IP; … | BELUM | **DIPERBAIKI** | keamanan, keamanan2 |
+| S-13 | Sedang | Jejak audit tak lengkap & tak tahan ubah: buat booking ERP, PATCH payout, eks… | BELUM | **DIPERBAIKI¹** | keamanan, keamanan2 — ekspor WORM/jangkar head.hash di luar server |
+| S-14 | Sedang | Siklus PII (UU PDP): consent diasumsikan, siaran tanpa saring consent, tanpa … | SEBAGIAN | **SEBAGIAN** | keamanan, keamanan2 — retensi/dasar hukum UU PDP — perlu konsultan (K-05); consent broadcast & ekspor/anonimisasi sudah |
+| S-15 | Sedang | `/api/uploads` tanpa autentikasi; nama foto POD = `trip_id`+detik dapat ditebak | SEBAGIAN | **DIPERBAIKI** | keamanan |
+| S-16 | Sedang | Wewenang marketing berlebih: promo hingga 100%; ganti kredensial/penyedia WA … | BELUM | **DIPERBAIKI** | keamanan |
+| S-17 | Sedang | Bawaan konfigurasi: webhook WA Meta tanpa autentikasi bila `app_secret` koson… | BELUM | **DIPERBAIKI¹** | keamanan, keamanan2 — URL halaman status FE tetap ber-token (sengaja: tautan bisa dibagikan); log & Referer disaring |
+| S-18 | Rendah | Batas sumber daya: tanpa batas ukuran body; unggahan dibaca penuh ke memori; … | BELUM | **DIPERBAIKI** | keamanan, keamanan2 |
+| S-19 | Tinggi | Instal dengan `SEED_DEMO=true` menghapus owner asli; akun demo bersandi publik | DIPERBAIKI | **DIPERBAIKI** | e9ebc1f |
+| S-20 | Sedang | Ekspor Excel menyimpan nama berawalan `=` sebagai rumus (CSV/formula injection) | DIPERBAIKI | **DIPERBAIKI** | e9ebc1f |
+| H-01 | Tinggi | DP grup = 30% × total dibagi proporsional → unit terbayar tetap hold/hangus | DIPERBAIKI | **DIPERBAIKI** | e9ebc1f |
+| H-02 | Tinggi | Rencana alokasi tak disimpan sebelum diterapkan → ulang setelah crash salah c… | DIPERBAIKI | **DIPERBAIKI** | e9ebc1f |
+| H-03 | Sedang | Gerbang DP per unit memecah grup; penyapu per unit | DIPERBAIKI | **DIPERBAIKI** | e9ebc1f |
+| H-04 | Tinggi | Tidak ada tempat untuk uang yang tidak muat (lebih bayar, transfer terlambat) | BELUM | **DIPERBAIKI** | grup |
+| H-05 | Tinggi | Potongan PPh 23 tidak dimodelkan | BELUM | **DIPERBAIKI** | grup |
+| H-06 | Sedang | Kwitansi per baris alokasi memecah satu penerimaan; tanpa penanda meterai/pen… | BELUM | **DIPERBAIKI** | grup |
+| H-07 | Tinggi | Invoice grup bertabrakan dengan 6 pembaca invoice per `booking_id` | BELUM | **DIPERBAIKI** | grup |
+| H-08 | Tinggi | Operasi grup tanpa atomisitas: pembuatan setengah jadi; event hilang bila cra… | SEBAGIAN | **DIPERBAIKI** | grup |
+| H-09 | Tinggi | "Terbayar grup" harus baris `payments` per anak | DIPERBAIKI | **DIPERBAIKI** | e9ebc1f |
+| H-10 | Tinggi | Batal sebagian / realokasi uang antar-unit tak punya model | BELUM | **DIPERBAIKI** | grup |
+| H-11 | Tinggi | Halaman publik, bukti dan token grup | BELUM | **DIPERBAIKI** | grup |
+| H-12 | Sedang | WA berlipat per unit | SEBAGIAN | **DIPERBAIKI** | grup |
+| H-13 | Sedang | Angka induk yang disimpan akan basi | DIPERBAIKI | **DIPERBAIKI** | e9ebc1f |
+| H-14 | Sedang | Jadwal ulang grup, harga paket berbobot | BELUM | **DIPERBAIKI** | grup |
+| H-15 | Sedang | Rombongan lama E20 tidak homogen | SEBAGIAN | **DIPERBAIKI** | grup |
+| H-16 | Rendah | Validasi grup lemah | SEBAGIAN | **DIPERBAIKI** | grup |
+| H-17 | Rendah | Kode GRP lewat counter + unik | DIPERBAIKI | **DIPERBAIKI** | e9ebc1f |
+| H-18 | Rendah | Sisa pembayaran proporsional tidak melunasi unit yang berangkat duluan | DIPERBAIKI | **DIPERBAIKI** | e9ebc1f |
+| H-19 | Rendah | Transaksi tak menghapus kebutuhan kunci | DIPERBAIKI | **DIPERBAIKI** | e9ebc1f |
+| H-20 | Sedang | Spesifikasi wajib: model, kontrak API, invarian, validator, tes alur uang | SEBAGIAN | **DIPERBAIKI** | grup, grup2 |
+
 ## Adendum status — perbaikan sesudah e9ebc1f (orkestrator, 2026-12-16)
 
 Laporan ini mengukur status pada e9ebc1f. Sesudahnya masuk 3 commit perbaikan (branch

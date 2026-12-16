@@ -18,6 +18,7 @@ kode commit `9e4bb3d` (bukti berkas:baris merujuk commit itu). Perbaikan masuk d
 | `rincian/` | Putaran 1: A1 operasional/penjualan, A2 keuangan, B profil empiris, C fitur rencana, ringkasan inventaris. |
 | `rincian/putaran2/` | R1 akar & standar, R2 relasi & siklus hidup, R3 keamanan data, R4 jalur tidak bahagia (eksperimen), R5 desain ideal multi-unit. |
 | `rincian/verifikasi/` | Verifikasi adversarial (berusaha membantah setiap temuan Kritis/Tinggi): putaran 1, R3+R4, R1+R2+R5. |
+| `perbaikan/` | Catatan perbaikan per domain: putaran 1 `keuangan`, `operasional`, `keamanan`, `master`, `grup` (+ `grup-spek` spesifikasi grup), `infra`; putaran 2 `keuangan2`, `grup2`, `keamanan2`. Tiap baris: status, berkas, tes regresi, catatan deploy/perbaikan data. Status akhir per ID: adendum "status AKHIR" di laporan akhir. |
 | `produksi/` | Skrip kueri **baca-saja** untuk mengukur dampak nyata di data produksi + cara menjalankan. Belum dijalankan — menunggu pemilik. |
 
 ## Catatan
@@ -25,7 +26,8 @@ kode commit `9e4bb3d` (bukti berkas:baris merujuk commit itu). Perbaikan masuk d
 - Skrip eksperimen & keluaran mentah (folder kerja audit, disebut `<folder-kerja-audit>/…` di laporan) tidak
   disertakan di repo; hasilnya sudah dirangkum di laporan rincian.
 - Tes regresi perbaikan: `backend/tests/test_audit_fixes_r6.py`, `test_audit_fixes_r6b.py`,
-  `test_booking_groups_r6.py`, `test_calendar_multiday_r6.py`.
+  `test_booking_groups_r6.py`, `test_calendar_multiday_r6.py`, `test_fix_{keuangan,operasional,keamanan,master,grup,infra}.py`
+  (putaran 1), `test_fix_{keuangan2,grup2,keamanan2}.py` (putaran 2), `test_fix_merge_r2.py` (celah penggabungan, L-18/L-29 sisa).
 - Butir hukum/pajak (UU PDP, PSAK 115, Bea Meterai, PPh 23, PM Perhubungan) ditandai "perlu dikonfirmasi ke
   konsultan".
 - Laporan tidak memuat kata sandi, token, atau data pribadi; rahasia hanya disebut lokasinya.

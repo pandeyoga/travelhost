@@ -126,6 +126,65 @@ async def m_media_assets_unique_import_key(db) -> dict:
     return {"duplicate_keys": len(groups), "released_assets": released}
 
 
+async def m_unique_small_keys(db) -> dict:
+    """L-29 (sisa): kunci yang dicari dgn `find_one`/upsert tetapi tanpa indeks unik — dua upsert bersamaan
+    membuat dokumen kembar dan `find_one` memilih acak. Data kembar dirapikan dulu, lalu indeks unik dipasang:
+      * `geocode_cache.q`        — cache: simpan yang terbaru, hapus sisanya;
+      * `numbering_rules.key`    — override penomoran: simpan yang terakhir diubah, hapus sisanya;
+      * `user_onboarding.user_id` — gabungkan `completed[]` ke satu dokumen, hapus sisanya;
+      * `subcharters.code`       — dokumen bisnis TIDAK dihapus: kode kembar berikutnya diberi akhiran
+        (`SC-0012-2`, kode asli di `code_original`) lalu indeks unik-parsial dipasang."""
+    out = {}
+
+    async def _dups(coll, field):
+        return await db[coll].aggregate([
+            {"$match": {field: {"$exists": True, "$ne": None}}},
+            {"$group": {"_id": f"${field}", "ids": {"$push": "$_id"}, "c": {"$sum": 1}}},
+            {"$match": {"c": {"$gt": 1}}}]).to_list(None)
+
+    for coll, field, sort_key in (("geocode_cache", "q", "updated_at"), ("numbering_rules", "key", "updated_at")):
+        removed = 0
+        for g in await _dups(coll, field):
+            docs = await db[coll].find({"_id": {"$in": g["ids"]}}, {"_id": 1, sort_key: 1}).to_list(None)
+            docs.sort(key=lambda d: (str(d.get(sort_key) or ""), str(d["_id"])), reverse=True)
+            r = await db[coll].delete_many({"_id": {"$in": [d["_id"] for d in docs[1:]]}})
+            removed += r.deleted_count
+        await db[coll].create_index(field, unique=True, name=f"{field}_unique")
+        out[coll] = removed
+
+    merged = 0
+    for g in await _dups("user_onboarding", "user_id"):
+        docs = await db.user_onboarding.find({"_id": {"$in": g["ids"]}}).to_list(None)
+        docs.sort(key=lambda d: (str(d.get("created_at") or ""), str(d["_id"])))
+        done = sorted({t for d in docs for t in (d.get("completed") or [])})
+        await db.user_onboarding.update_one({"_id": docs[0]["_id"]}, {"$set": {"completed": done}})
+        r = await db.user_onboarding.delete_many({"_id": {"$in": [d["_id"] for d in docs[1:]]}})
+        merged += r.deleted_count
+    await db.user_onboarding.create_index("user_id", unique=True, name="user_id_unique")
+    out["user_onboarding"] = merged
+
+    renamed = 0
+    for g in await db.subcharters.aggregate([
+            {"$match": {"code": {"$type": "string"}}},
+            {"$group": {"_id": "$code", "ids": {"$push": "$_id"}, "c": {"$sum": 1}}},
+            {"$match": {"c": {"$gt": 1}}}]).to_list(None):
+        docs = await db.subcharters.find({"_id": {"$in": g["ids"]}}, {"_id": 1, "created_at": 1}).to_list(None)
+        docs.sort(key=lambda d: (str(d.get("created_at") or ""), str(d["_id"])))
+        n = 1
+        for d in docs[1:]:
+            while True:
+                n += 1
+                cand = f"{g['_id']}-{n}"
+                if not await db.subcharters.find_one({"code": cand}, {"_id": 1}):
+                    break
+            await db.subcharters.update_one({"_id": d["_id"]}, {"$set": {"code": cand, "code_original": g["_id"]}})
+            renamed += 1
+    await db.subcharters.create_index("code", unique=True, name="code_unique",
+                                      partialFilterExpression={"code": {"$type": "string"}})
+    out["subcharters_renamed"] = renamed
+    return out
+
+
 # --------------------------------------------------------------------------- sinkronisasi tiap boot
 async def r_automation_system_rules(db) -> dict:
     from services.automation import sync_system_rules
@@ -144,6 +203,7 @@ MIGRATIONS = [
               m_partner_settlements_drop_unique_subcharter, "pre"),
     Migration("2026-12-16-media-folders-unique-parent-name", m_media_folders_unique_parent_name, "pre"),
     Migration("2026-12-16-media-assets-unique-import-key", m_media_assets_unique_import_key, "pre"),
+    Migration("2026-12-16-unique-small-keys", m_unique_small_keys, "pre"),
     Migration("sync-automation-system-rules", r_automation_system_rules, "post", repeatable=True),
     Migration("sync-driver-fee-accrual-backfill", r_driver_fee_accrual_backfill, "post", repeatable=True),
 ]

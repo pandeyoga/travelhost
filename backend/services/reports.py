@@ -8,7 +8,8 @@ import re
 from datetime import datetime, timezone
 
 from core_utils import money
-from services.finance import _agg_sum, accounts_receivable, EXPENSE_CATEGORIES
+from services.finance import (CASH_DATE_EXPR, CASH_PAYMENTS_BASE, EXPENSE_CATEGORIES, _agg_sum,
+                              accounts_receivable, cash_payments_match)
 from services.geo import business_month, month_range_wib, wib_month_expr
 from services.statuses import BOOKING_STATUSES, TXN_KEY_EXPR
 
@@ -52,7 +53,9 @@ async def summary(db, period=None) -> dict:
     period = period if period and _PERIOD_RE.match(str(period)) else business_month()
     in_period = month_range_wib(period)  # bulan WIB (E-27)
     # Totalan via aggregation server-side (tanpa memuat semua dokumen ke memori).
-    revenue_total = await _agg_sum(db, "payments", {"paid_at": in_period})
+    # Pemasukan = definisi KAS yang sama dgn Keuangan → Laba-Rugi (tanpa non-kas PPh 23/realokasi,
+    # refund saat ditransfer, tanpa baris `pending`) — dulu Σ semua baris payments sehingga angka beda.
+    revenue_total = await _agg_sum(db, "payments", cash_payments_match(in_period))
     # Biaya = pengeluaran + perawatan SELESAI (definisi sama dgn Keuangan → Laba-Rugi/pl_full).
     maint_by_m = await _maintenance_by_month(db)
     expense_total = await _agg_sum(db, "expenses", {"created_at": in_period}) + maint_by_m.get(period, 0.0)
@@ -63,7 +66,8 @@ async def summary(db, period=None) -> dict:
     # Tren 6 bulan yang BERAKHIR di periode terpilih — group by bulan (YYYY-MM) di DB.
     months = _last_months(6, period)
     rev_rows = await db.payments.aggregate([
-        {"$group": {"_id": wib_month_expr({"$ifNull": ["$paid_at", ""]}),
+        {"$match": CASH_PAYMENTS_BASE},
+        {"$group": {"_id": wib_month_expr(CASH_DATE_EXPR),
                     "t": {"$sum": {"$ifNull": ["$amount", 0]}}}},
     ]).to_list(1000)
     exp_rows_m = await db.expenses.aggregate([

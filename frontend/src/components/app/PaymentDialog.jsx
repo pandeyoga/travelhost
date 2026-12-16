@@ -213,13 +213,19 @@ export default function PaymentDialog({ open, onOpenChange, booking, onSaved }) 
             </>
           )}
 
-          {!penaltyMode && booking?.id && !booking?.group_code ? (
+          {/* L-18: anak grup juga bisa disesuaikan (kecuali masih hold — DP grup dihitung dari total unit). */}
+          {!penaltyMode && booking?.id && !(booking?.group_code && booking?.status === "hold") ? (
             <div className="rounded-[10px] border border-[#EFF0F2] px-3 py-2" data-testid="pay-adjust">
               <button type="button" className="text-[12px] font-semibold text-[#007AFF]" onClick={() => setAdj((a) => ({ ...a, open: !a.open }))} data-testid="pay-adjust-toggle">
                 {adj.open ? "Tutup penyesuaian tagihan" : "Penyesuaian tagihan (biaya tambahan / potongan)"}
               </button>
               {adj.open ? (
                 <div className="mt-2 space-y-2">
+                  {booking?.group_code ? (
+                    <p className="text-[12px] text-[#6B7280]" data-testid="pay-adjust-group-note">
+                      Unit grup {booking.group_code}: total grup ikut berubah; invoice grup yang masih terbuka diterbitkan ulang dengan nomor baru.
+                    </p>
+                  ) : null}
                   <Input value={adj.label} onChange={(e) => setAdj((a) => ({ ...a, label: e.target.value }))} placeholder="Keterangan, mis. Jam tambahan 3 jam" data-testid="pay-adjust-label" />
                   <Input type="number" value={adj.amount} onChange={(e) => setAdj((a) => ({ ...a, amount: e.target.value }))} placeholder={isOwner ? "Nominal (negatif = potongan)" : "Nominal biaya tambahan"} data-testid="pay-adjust-amount" />
                   <Input value={adj.reason} onChange={(e) => setAdj((a) => ({ ...a, reason: e.target.value }))} placeholder="Alasan (opsional)" data-testid="pay-adjust-reason" />

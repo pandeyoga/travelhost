@@ -262,7 +262,8 @@ STATUS_LABEL = {"draft": "Draft", "sent": "Terkirim", "partial": "Dibayar sebagi
 async def paid_upto(db, pay: dict) -> int:
     """Σ pembayaran booking SAMPAI DENGAN pembayaran ini (urut paid_at). Kwitansi DP yang dicetak
     ulang setelah pelunasan dulu menampilkan total terbayar & sisa TERKINI, bukan saat itu."""
-    rows = await db.payments.find({"booking_id": pay.get("booking_id")}, {"_id": 0, "id": 1, "amount": 1, "paid_at": 1}).to_list(1000)
+    rows = await db.payments.find({"booking_id": pay.get("booking_id"), "apply_state": {"$ne": "pending"}},
+                                  {"_id": 0, "id": 1, "amount": 1, "paid_at": 1}).to_list(1000)
     rows.sort(key=lambda r: str(r.get("paid_at") or ""))  # sort stabil → urutan input utk paid_at sama
     total = 0
     for r in rows:

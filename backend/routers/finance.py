@@ -297,26 +297,61 @@ async def add_bill_adjustment(booking_id: str, body: BillAdjustmentCreate, user=
         raise HTTPException(status_code=404, detail="Booking tidak ditemukan")
     if b.get("status") in ("cancelled", "pending"):
         raise HTTPException(status_code=400, detail="Booking batal/belum disetujui tidak bisa disesuaikan")
-    if b.get("group_code"):
-        raise HTTPException(status_code=409, detail=f"Booking bagian dari grup {b['group_code']} — penyesuaian grup belum tersedia")
+    from services import booking_groups as grp
+    if grp.is_group_finance(b):  # anak grup GRP-xxxx: total grup = Σ anak → di bawah lease grup + invoice grup terbit ulang
+        return await _adjust_group_child(db, b, amount, body, user)
+    # Booking tunggal & rombongan lama (uang/invoice per unit) — jalur biasa.
+    return safe_doc(await _apply_adjustment(db, booking_id, amount, body, user))
+
+
+async def _apply_adjustment(db, booking_id: str, amount: int, body, user, *, blocked=("cancelled", "pending")) -> dict:
+    """Satu jalur tulis penyesuaian: `$inc total_amount` atomik dgn syarat total baru ≥ terbayar + riwayat
+    `adjustments[]` (+ `price_breakdown` agar rincian invoice = total booking), status bayar, laba trip, audit."""
     adj = {"id": new_id("adj"), "label": body.label.strip(), "amount": amount, "reason": (body.reason or "").strip(),
            "by": user.get("id"), "by_name": user.get("name"), "at": now_iso()}
     upd = {"$inc": {"total_amount": amount}, "$push": {"adjustments": adj}}
-    if b.get("price_breakdown"):  # rincian invoice tetap = total booking
+    cur = await db.bookings.find_one({"id": booking_id}, {"_id": 0, "price_breakdown": 1})
+    if (cur or {}).get("price_breakdown"):  # rincian invoice tetap = total booking
         upd["$push"]["price_breakdown"] = {"label": adj["label"], "amount": amount, "adjustment_id": adj["id"]}
     g = await db.bookings.find_one_and_update(
-        {"id": booking_id, "status": {"$nin": ["cancelled", "pending"]},
+        {"id": booking_id, "status": {"$nin": list(blocked)},
          "$expr": {"$gte": [{"$add": [{"$ifNull": ["$total_amount", 0]}, amount]}, {"$ifNull": ["$paid_amount", 0]}]}},
         upd, return_document=ReturnDocument.AFTER)
     if not g:
-        raise HTTPException(status_code=400, detail="Total baru tidak boleh lebih kecil dari yang sudah dibayar")
+        raise HTTPException(status_code=400, detail="Total baru tidak boleh lebih kecil dari yang sudah dibayar "
+                                                    "(atau status booking berubah — muat ulang)")
     await refresh_payment_status(db, booking_id)
     from services.trips import sync_trip_revenue
     await sync_trip_revenue(db, g)
     await record(db, actor=user, action="adjust", entity_type="booking", entity_id=booking_id, after=adj,
                  summary=(f"Penyesuaian tagihan {g.get('code')}: {adj['label']} Rp {amount:,} → total "
                           f"Rp {money(g.get('total_amount')):,}").replace(",", "."))
-    return safe_doc(await db.bookings.find_one({"id": booking_id}, {"_id": 0}))
+    return await db.bookings.find_one({"id": booking_id}, {"_id": 0})
+
+
+async def _adjust_group_child(db, b: dict, amount: int, body, user) -> dict:
+    """L-18 (sisa): penyesuaian tagihan unit anak grup. Total/terbayar grup TURUNAN dari anak (INV-G5), jadi
+    cukup menyesuaikan anak — tetapi di bawah lease `active_op` grup (berurutan dgn penerimaan/alokasi/batal
+    unit yang menghitung sisa per unit), lalu invoice grup TERBUKA di-void & diterbitkan ulang dgn total baru
+    (nomor lama tersimpan; invoice lunas tak disentuh). Unit `hold` ditolak: DP grup dihitung dari total unit
+    dan gerbang DP serentak (INV-G7) tidak boleh berubah diam-diam — sesuaikan setelah DP grup terkonfirmasi."""
+    from services import booking_groups as grp
+    from services.group_docs import void_group_invoices
+    gid = b.get("group_id")
+    async with grp.group_op(db, gid, "adjust"):
+        g = await grp.group_or_404(db, gid)
+        grp.require_finance_group(g)
+        cur = await db.bookings.find_one({"id": b["id"]}, {"_id": 0, "status": 1, "code": 1})
+        if (cur or {}).get("status") == "hold":
+            raise HTTPException(status_code=409, detail=(
+                f"Unit {cur.get('code')} grup {g.get('code')} masih menunggu DP grup — DP dihitung dari total unit; "
+                "sesuaikan tagihan setelah DP grup terkonfirmasi"))
+        out = await _apply_adjustment(db, b["id"], amount, body, user, blocked=("cancelled", "pending", "hold"))
+        reissued = await void_group_invoices(db, g, f"Penyesuaian tagihan unit {out.get('code')}: {body.label.strip()}"[:200],
+                                             user=user)
+    res = safe_doc(out)
+    res["group_invoices_voided"] = reissued
+    return res
 
 
 # ----------------------------------------------------------------- kredit pelanggan (L-18 sisa)

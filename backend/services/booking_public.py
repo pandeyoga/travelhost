@@ -352,7 +352,7 @@ async def status_payload(db, booking: dict, flow: dict = None) -> dict:
     proofs = await db.payment_proofs.find(
         {"booking_id": booking["id"]}, {"_id": 0}).sort("created_at", -1).to_list(20)
     payments = await db.payments.find(
-        {"booking_id": booking["id"]}, {"_id": 0, "amount": 1, "type": 1, "paid_at": 1},
+        {"booking_id": booking["id"], "apply_state": {"$ne": "pending"}}, {"_id": 0, "amount": 1, "type": 1, "paid_at": 1},
     ).sort("paid_at", 1).to_list(50)
     total = money(booking.get("total_amount"))
     paid = money(booking.get("paid_amount"))

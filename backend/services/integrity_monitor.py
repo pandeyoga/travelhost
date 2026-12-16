@@ -11,7 +11,8 @@ Invarian (sinkron `memory/INVARIANTS.md` §Invarian domain):
   * INV-2a  `bookings.paid_amount == Σ payments.amount` (refund = pembayaran negatif)
   * INV-2b  `paid_amount ≤ total_amount` kecuali booking `cancelled` (uang tertahan/denda)
   * INV-27  tak ada invoice terbuka (draft/sent/partial, bukan denda, tidak diarsip) untuk booking batal
-  * INV-8   nomor bisnis unik: bookings.code, invoices.number, payments.receipt_no, quotations.number
+  * INV-8   nomor bisnis unik: bookings.code, invoices.number, payments.receipt_no, quotations.number,
+            subcharters.code; + L-29: indeks unik WAJIB terpasang (`missing_indexes`, REQUIRED_UNIQUE)
   * INV-G1..G16 (multi-unit, H-20) — services/group_integrity.compute: anak = unit_count, indeks unik,
     Σ baris + titipan = nominal, realokasi Σ=0, hold seragam, gerbang DP serentak, kas grup, paket,
     operasi macet/perlu ditinjau, + kepatuhan validator `$jsonSchema`. Disimpan terpisah (`group_counts`)
@@ -37,7 +38,19 @@ SAMPLE = 10
 KEEP_RUNS = 500
 OPEN_INVOICE = ("draft", "sent", "partial")  # sinkron services.documents.OPEN_STATUS
 NUMBER_FIELDS = (("bookings", "code"), ("invoices", "number"), ("payments", "receipt_no"),
-                 ("quotations", "number"))
+                 ("quotations", "number"), ("subcharters", "code"))
+# L-29: indeks unik WAJIB (satu field) — pagar DB yang dipercaya kode (CAS/upsert/idempotensi/penomoran).
+# Pembuatan indeks yang gagal saat start hanya tercatat di log ("INDEKS GAGAL"); pemantau ini membuatnya
+# TERLIHAT di ringkasan integritas & notifikasi ops. Bentuk {koleksi: field}.
+REQUIRED_UNIQUE = (
+    ("users", "email"), ("counters", "id"), ("settings", "key"), ("sessions", "token_hash"),
+    ("bookings", "code"), ("invoices", "number"), ("quotations", "number"), ("subcharters", "code"),
+    ("payments", "receipt_no"), ("payments", "idempotency_key"), ("payments", "reverses"),
+    ("booking_groups", "code"), ("group_payments", "idempotency_key"), ("group_payments", "receipt_no"),
+    ("customer_credits", "idempotency_key"), ("expenses", "payout_id"), ("trips", "booking_id"),
+    ("driver_fee_entries", "trip_id"), ("drivers", "user_id"),
+    ("geocode_cache", "q"), ("numbering_rules", "key"), ("user_onboarding", "user_id"),
+)
 LABELS = {
     "paid_mismatch": "paid_amount ≠ Σ pembayaran",
     "overpaid": "terbayar > total (bukan batal)",
@@ -56,7 +69,9 @@ def interval_minutes() -> int:
 async def compute(db, sample: int = SAMPLE) -> dict:
     """Hitung invarian uang utama. Return {"counts": {...}, "samples": {...}, "ok": bool}."""
     pay_sum = {}
-    async for r in db.payments.aggregate([{"$group": {"_id": "$booking_id", "t": {"$sum": "$amount"}}}]):
+    # Σ baris yang SUDAH berlaku (= definisi `finance.sum_payments`; baris `pending` L-72 belum uang).
+    async for r in db.payments.aggregate([{"$match": {"apply_state": {"$ne": "pending"}}},
+                                          {"$group": {"_id": "$booking_id", "t": {"$sum": "$amount"}}}]):
         pay_sum[r["_id"]] = r["t"]
     mismatch, overpaid, cancelled_ids = [], [], []
     checked = 0
@@ -97,6 +112,20 @@ async def compute(db, sample: int = SAMPLE) -> dict:
             "bookings_checked": checked, "ok": not any(counts.values())}
 
 
+async def missing_unique_indexes(db) -> list:
+    """L-29: daftar `koleksi.field` dari REQUIRED_UNIQUE yang TIDAK punya indeks unik (gagal dibuat saat start,
+    mis. karena data kembar, atau terhapus manual). BACA-SAJA."""
+    missing = []
+    for coll, field in REQUIRED_UNIQUE:
+        try:
+            info = await db[coll].index_information()
+        except Exception:  # noqa: BLE001 — koleksi tak terbaca = anggap hilang
+            info = {}
+        if not any(ix.get("unique") and [k for k, _ in ix.get("key", [])] == [field] for ix in info.values()):
+            missing.append(f"{coll}.{field}")
+    return missing
+
+
 def _signature(counts: dict) -> str:
     return hashlib.sha1(json.dumps(counts, sort_keys=True).encode()).hexdigest()[:12]
 
@@ -107,8 +136,10 @@ async def run(db, *, source: str = "scheduler") -> dict:
     started = now_iso()
     res = await compute(db)
     grp = await group_integrity.compute(db, sample=SAMPLE)
+    idx = await missing_unique_indexes(db)
     res = {**res, "group_counts": grp["counts"], "group_samples": grp["samples"],
-           "groups_checked": grp["groups_checked"], "ok": res["ok"] and grp["ok"]}
+           "groups_checked": grp["groups_checked"], "missing_indexes": idx,
+           "ok": res["ok"] and grp["ok"] and not idx}
     doc = {"id": new_id("irn"), "created_at": started, "finished_at": now_iso(), "source": source, **res}
     await db[RUNS].insert_one(dict(doc))
     await db.settings.update_one({"key": STATE_KEY},
@@ -121,15 +152,19 @@ async def run(db, *, source: str = "scheduler") -> dict:
         parts = [f"{LABELS[k]}: {n}" for k, n in res["counts"].items() if n]
         parts += [f"grup {'skema' if k == 'schema' else 'INV-' + k} ({group_integrity.LABELS[k]}): {n}"
                   for k, n in res["group_counts"].items() if n]
-        sig = _signature({**res["counts"], **{f"grp_{k}": n for k, n in res["group_counts"].items()}})
+        if idx:
+            parts.append(f"indeks unik wajib hilang ({len(idx)}): {', '.join(idx[:6])} — lihat log 'INDEKS GAGAL', "
+                         "rapikan data kembar lalu restart backend")
+        sig = _signature({**res["counts"], **{f"grp_{k}": n for k, n in res["group_counts"].items()},
+                          "missing_indexes": len(idx)})
         await create_task(db, f"integrity:{day}:{sig}", {
             "type": "integrity_alert", "title": "Pemeriksaan integritas data: ada selisih",
             "body": "; ".join(parts) + ". Tidak diperbaiki otomatis — tinjau di ringkasan integritas "
                     "(GET /api/integrity/summary) lalu koreksi lewat modul terkait.",
             "target_role": "manager", "ref_type": "integrity_run", "ref_id": doc["id"],
             "scheduled_at": started})
-        logger.error("INTEGRITAS: selisih data uang terdeteksi %s grup %s", res["counts"],
-                     {k: n for k, n in res["group_counts"].items() if n})
+        logger.error("INTEGRITAS: selisih data uang terdeteksi %s grup %s indeks hilang %s", res["counts"],
+                     {k: n for k, n in res["group_counts"].items() if n}, idx)
     old = await db[RUNS].find({}, {"_id": 0, "id": 1}).sort("created_at", -1).skip(KEEP_RUNS).to_list(1000)
     if old:
         await db[RUNS].delete_many({"id": {"$in": [o["id"] for o in old]}})
@@ -160,6 +195,7 @@ async def summary(db, history: int = 10) -> dict:
             "labels": LABELS, "group_labels": group_integrity.LABELS,
             "history": [{"id": r["id"], "created_at": r["created_at"], "ok": r.get("ok"),
                          "counts": r.get("counts"), "group_counts": r.get("group_counts"),
+                         "missing_indexes": r.get("missing_indexes") or [],
                          "source": r.get("source")} for r in runs]}
 
 

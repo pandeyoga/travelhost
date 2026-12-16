@@ -96,11 +96,9 @@ async def build(db, period=None) -> dict:
                     "t": {"$sum": {"$ifNull": ["$amount", 0]}}}},
     ]).to_list(1000)
     payroll_cost = money(sum(float(r["t"]) for r in payroll_cost_rows if r["_id"] == period))
-    rev_rows = await db.payments.aggregate([
-        {"$group": {"_id": wib_month_expr({"$ifNull": ["$paid_at", ""]}),
-                    "t": {"$sum": {"$ifNull": ["$amount", 0]}}}},
-    ]).to_list(1000)
-    revenue = money(sum(float(r["t"]) for r in rev_rows if r["_id"] == period))
+    # Pemasukan periode = definisi KAS yang sama dgn Keuangan → Laba-Rugi (satu sumber).
+    from services.finance import _agg_sum, cash_payments_match
+    revenue = money(await _agg_sum(db, "payments", cash_payments_match(month_range_wib(period))))
     ratio = round(payroll_cost / revenue * 100, 1) if revenue > 0 else 0.0
 
     return {

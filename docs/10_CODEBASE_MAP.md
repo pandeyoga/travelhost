@@ -443,3 +443,26 @@ INFRA        services/migrations.py (schema_migrations, L-79) · services/relati
 Enum payments.cash_effect = in | out | none (non-kas: PPh 23, realokasi grup; False = data lama).
 Tes: backend/tests/test_fix_{keuangan,operasional,keamanan,master,grup,infra}.py
 ```
+
+**Ronde 7 putaran 2 (2026-12-16) — sisa temuan (rinci `docs/audit/perbaikan/{keuangan2,grup2,keamanan2}.md`)**
+```
+KEUANGAN     services/payments_core.py      L-72: tulis baris pending → $inc sekali (applied_payments) →
+                                            applied; sweep_pending (scheduler) menyelesaikan/mengompensasi
+             services/customer_credits.py   kredit pelanggan dari lebih bayar (apply/refund) — L-18
+             services/booking_groups.reverse_group_payment   pembalik penerimaan grup (L-18)
+             services/driver_fee_ledger.py  pembalik/penyesuaian/transfer fee sopir (L-27)
+             services/documents.record_allocation   buku alokasi invoice append-only (L-32)
+             services/finance.CASH_PAYMENTS_BASE/CASH_DATE_EXPR   SATU definisi pemasukan kas utk
+                                            Ringkasan, Analitik, Payroll, Laba-Rugi, Arus kas
+             routers/finance._adjust_group_child   penyesuaian tagihan anak grup (L-18 sisa)
+             scripts/migrate_money_ints.py  uang float → integer (DRY-RUN bawaan, --apply)
+MULTI-UNIT   services/group_integrity.py    INV-G1..G16 + validator $jsonSchema (H-20)
+             scripts/guardrails/verify_group_writers.py   INV-GROUP-01: penulis koleksi grup satu pintu
+             booking_groups.extend_hold · possible_duplicates · reports.txn_vs_units
+KEAMANAN     services/mfa.py (TOTP owner, bawaan OFF) + frontend components/app/AccountMfaPanel.jsx
+             services/audit.py rantai hash + GET /api/audit-logs/verify (S-13)
+             services/ratelimit.allow_db (koleksi rate_limits, S-18) · http_guards.AccessLogRedactor (S-17)
+             GET/POST /api/bookings/{id}/public-link[/rotate] (S-12) · docker network data/wa (S-09)
+INFRA        services/migrations.m_unique_small_keys + integrity_monitor.REQUIRED_UNIQUE (L-29 sisa)
+Tes: backend/tests/test_fix_{keuangan2,grup2,keamanan2,merge_r2}.py
+```

@@ -281,9 +281,16 @@ async def compute(db, sample: int = 10) -> dict:
         psum = sum(money(ln.get("amount")) for ln in plan)
         amount, kind = money(p.get("amount")), p.get("kind")
         if kind == "receipt":
-            if psum + money(p.get("unapplied_amount")) + money(p.get("titipan_refunded")) != amount:
+            # titipan_reversed (L-18): titipan yang ikut dibalik oleh pembalik salah catat.
+            if (psum + money(p.get("unapplied_amount")) + money(p.get("titipan_refunded"))
+                    + money(p.get("titipan_reversed")) != amount):
                 found["G3"].append(f"{ref}: Σ baris {psum} + titipan {money(p.get('unapplied_amount'))} + "
-                                   f"dikembalikan {money(p.get('titipan_refunded'))} ≠ {amount}")
+                                   f"dikembalikan {money(p.get('titipan_refunded'))} + dibalik "
+                                   f"{money(p.get('titipan_reversed'))} ≠ {amount}")
+        elif kind == "reversal":  # L-18: nominal (negatif) = Σ baris negatif − titipan yang dibalik
+            if psum - money(p.get("titipan_reversed")) != amount:
+                found["G3"].append(f"{ref}: pembalik Σ baris {psum} − titipan {money(p.get('titipan_reversed'))} "
+                                   f"≠ {amount}")
         elif kind == "refund" and p.get("source") == "titipan":
             src = next((x for x in gps if x["id"] == p.get("source_id")), None)
             if not src or p["id"] not in (src.get("titipan_refunds") or []):
@@ -366,7 +373,7 @@ async def compute(db, sample: int = 10) -> dict:
         # G12 — kas grup = Σ baris ber-kas + titipan (hanya bila semua penerimaan sudah diterapkan).
         mine = gps_by.get(gid, [])
         if mine and all(p.get("state") == "applied" for p in mine):
-            cash = sum(money(p.get("amount")) for p in mine if p.get("kind") in ("receipt", "refund"))
+            cash = sum(money(p.get("amount")) for p in mine if p.get("kind") in ("receipt", "refund", "reversal"))
             ids = {p["id"] for p in mine}
             lines = sum(money(r.get("amount")) for r in rows
                         if r.get("group_payment_id") in ids and r.get("cash_effect") != "none")

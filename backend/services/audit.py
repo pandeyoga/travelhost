@@ -90,4 +90,7 @@ async def record(db, *, actor=None, action="", entity_type="", entity_id="",
         }
         await db.audit_logs.insert_one(doc)
     except Exception as exc:  # noqa: BLE001 — audit tak boleh menggagalkan bisnis
-        logger.warning("audit record skip: %s", exc)
+        # L-72/E-64: dulu ditelan sebagai WARNING tanpa konteks → jejak hilang tanpa alarm. Kini ERROR
+        # lengkap (aksi/entitas/ringkasan) agar tertangkap pemantau log.
+        logger.error("AUDIT GAGAL DICATAT %s %s %s: %s — %s", action, entity_type, entity_id,
+                     (summary or "")[:200], exc, exc_info=True)

@@ -3,7 +3,9 @@ import {
   ComposedChart, Bar, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, Legend,
 } from "recharts";
 import { Waves } from "lucide-react";
+import { toast } from "sonner";
 import apiClient from "@/services/apiClient";
+import { useAuth } from "@/context/AuthContext";
 import { LoadingState, ErrorState } from "@/components/shared/DataStates";
 import { formatCurrency } from "@/utils/formatters";
 
@@ -12,6 +14,8 @@ const mlabel = (k) => { try { return `${MONTHS_ID[Number(String(k).slice(5, 7)) 
 
 // FinanceCashflow — E5: arus kas bulanan (masuk vs keluar incl. maintenance) + proyeksi MA + saldo.
 export default function FinanceCashflow() {
+  const { user } = useAuth();
+  const [opening, setOpening] = useState({ open: false, amount: "", as_of: "" });
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -25,6 +29,19 @@ export default function FinanceCashflow() {
   }, []);
   useEffect(() => { load(); }, [load]);
 
+  // L-20: saldo kas+bank awal (owner) — tanpa ini kolom "saldo" hanya net kumulatif, bukan saldo bank.
+  const saveOpening = async () => {
+    if (!/^\d{4}-\d{2}$/.test(opening.as_of) || opening.amount === "") { toast.error("Isi saldo & bulan (YYYY-MM)"); return; }
+    try {
+      await apiClient.put("/finance/cash-opening", { amount: Number(opening.amount), as_of: opening.as_of });
+      toast.success("Saldo awal disimpan");
+      setOpening({ open: false, amount: "", as_of: "" });
+      load();
+    } catch (e) {
+      toast.error(e?.response?.data?.detail || "Gagal menyimpan saldo awal");
+    }
+  };
+
   if (loading) return <LoadingState rows={3} testId="cashflow-loading" />;
   if (error) return <ErrorState message={error} onRetry={load} />;
 
@@ -34,13 +51,34 @@ export default function FinanceCashflow() {
   if (months.length && proj.length) series[months.length - 1].Proyeksi = months[months.length - 1].balance;
   proj.forEach((p) => series.push({ month: `${mlabel(p.month)}*`, Masuk: null, Keluar: null, Saldo: null, Proyeksi: p.balance }));
   const hasData = months.some((m) => m.cash_in > 0 || m.cash_out > 0);
+  const realBalance = data?.balance_basis === "opening_balance";
+  const balLabel = realBalance ? "Saldo Kas Akhir" : "Net Kumulatif (6 bln)";
 
   return (
     <div className="space-y-3" data-testid="cashflow-panel">
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
         <Mini label="Kas Masuk (6 bln)" value={months.reduce((a, m) => a + m.cash_in, 0)} tone="#0058CC" testId="cf-in" />
         <Mini label="Kas Keluar (6 bln)" value={months.reduce((a, m) => a + m.cash_out, 0)} tone="#FF3B30" testId="cf-out" />
-        <Mini label="Saldo Akhir" value={data?.ending_balance} tone={(data?.ending_balance || 0) >= 0 ? "#127A36" : "#C0271E"} testId="cf-balance" />
+        <Mini label={balLabel} value={data?.ending_balance} tone={(data?.ending_balance || 0) >= 0 ? "#127A36" : "#C0271E"} testId="cf-balance" />
+      </div>
+      <div className="flex flex-wrap items-center gap-3 rounded-[12px] border border-[#EFF0F2] bg-white px-4 py-2.5 text-[12px] text-[#6B6B73]" data-testid="cf-basis">
+        <span>
+          {realBalance
+            ? `Saldo dihitung dari saldo awal ${formatCurrency(data.opening_balance.amount)} per ${data.opening_balance.as_of}.`
+            : "Bukan saldo bank: belum ada saldo kas awal, angka saldo = akumulasi net 6 bulan."}
+          {data?.pending_refunds?.count ? ` · ${data.pending_refunds.count} refund belum ditransfer (${formatCurrency(data.pending_refunds.amount)}).` : ""}
+        </span>
+        {user?.role === "owner" ? (
+          opening.open ? (
+            <span className="flex flex-wrap items-center gap-2">
+              <input className="h-8 w-36 rounded-[8px] border border-[#E5E5EA] px-2" type="number" placeholder="Saldo kas+bank" value={opening.amount} onChange={(e) => setOpening((o) => ({ ...o, amount: e.target.value }))} data-testid="cf-opening-amount" />
+              <input className="h-8 w-28 rounded-[8px] border border-[#E5E5EA] px-2" placeholder="YYYY-MM" value={opening.as_of} onChange={(e) => setOpening((o) => ({ ...o, as_of: e.target.value }))} data-testid="cf-opening-month" />
+              <button className="secondary-button" onClick={saveOpening} data-testid="cf-opening-save">Simpan</button>
+            </span>
+          ) : (
+            <button className="text-[12px] font-semibold text-[#007AFF]" onClick={() => setOpening((o) => ({ ...o, open: true }))} data-testid="cf-opening-open">Atur saldo awal</button>
+          )
+        ) : null}
       </div>
 
       <section className="section-card">
@@ -74,7 +112,7 @@ export default function FinanceCashflow() {
             <thead><tr className="border-b border-[#EFF0F2] text-left text-[10.5px] uppercase tracking-wide text-[#8E8E93]">
               <th className="px-4 py-2.5">Bulan</th><th className="px-3 py-2.5 text-right">Kas Masuk</th>
               <th className="px-3 py-2.5 text-right">Kas Keluar</th><th className="px-3 py-2.5 text-right">Net</th>
-              <th className="px-3 py-2.5 text-right">Saldo</th></tr></thead>
+              <th className="px-3 py-2.5 text-right">{realBalance ? "Saldo" : "Kumulatif"}</th></tr></thead>
             <tbody data-testid="cashflow-table">
               {months.map((m) => (
                 <tr key={m.month} className="border-b border-[#F6F6F8]" data-testid={`cf-row-${m.month}`}>

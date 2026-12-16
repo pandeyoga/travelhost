@@ -73,6 +73,13 @@ class AddOn(APIModel):
     label: str = Field(default="", max_length=120)
     amount: float = Field(default=0, ge=0)  # tak boleh negatif → cegah total_amount negatif (INV-1 tetap, tapi nilai jujur)
 
+    @field_validator("amount", mode="after")
+    @classmethod
+    def _rupiah(cls, v):
+        """L-70/B-16: add-on = rupiah bulat (dulu 250000.75 tersimpan → INV-1 selisih pecahan)."""
+        from core_utils import money
+        return money(v)
+
 
 class BookingCreate(APIModel):
     customer_id: str
@@ -316,6 +323,36 @@ class PaymentCreate(APIModel):
     method: Optional[str] = "transfer"
     note: Optional[str] = Field(default="", max_length=1000)
     idempotency_key: Optional[str] = None  # anti double-submit: retry/klik-ganda dgn key sama → 1 pembayaran
+    withholding_ref: Optional[str] = Field(default=None, max_length=80)  # L-23: nomor bukti potong (type=pph23)
+
+
+class PaymentReverse(APIModel):
+    """L-18: pembalik pembayaran salah catat (posting negatif berpasangan)."""
+    reason: str = Field(min_length=3, max_length=300)
+
+
+class BillAdjustmentCreate(APIModel):
+    """L-18: penyesuaian tagihan booking (biaya tambahan > 0 / potongan < 0) ber-audit."""
+    label: str = Field(min_length=2, max_length=120)
+    amount: float = Field(ge=-1_000_000_000, le=1_000_000_000)
+    reason: Optional[str] = Field(default="", max_length=300)
+
+
+class ArWriteOff(APIModel):
+    """L-17: hapus buku piutang macet (owner) — booking tetap ada, keluar dari daftar piutang."""
+    reason: str = Field(min_length=3, max_length=300)
+
+
+class FinanceControlsUpdate(APIModel):
+    sod_strict: Optional[bool] = None
+    require_idempotency_key: Optional[bool] = None
+    stamp_duty_threshold: Optional[float] = Field(default=None, ge=0, le=1_000_000_000)
+
+
+class CashOpeningUpdate(APIModel):
+    """L-20: saldo kas+bank pada awal bulan `as_of` (YYYY-MM)."""
+    amount: float = Field(ge=-1_000_000_000_000, le=1_000_000_000_000)
+    as_of: str = Field(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
 
 
 # === Phase 3: Public website + lead capture ===
@@ -790,7 +827,7 @@ class DriverCompUpdate(APIModel):
     """Konfigurasi kompensasi per driver (embedded drivers.comp)."""
     base_salary_monthly: Optional[float] = Field(default=None, ge=0)
     commission_per_trip: Optional[float] = Field(default=None, ge=0)
-    commission_pct_revenue: Optional[float] = Field(default=None, ge=0)  # persen
+    commission_pct_revenue: Optional[float] = Field(default=None, ge=0, le=100)  # persen (L-16: ≤ 100)
     allowance_per_km: Optional[float] = Field(default=None, ge=0)
     revenue_base: Optional[str] = None  # trip | booking
     enable_base: Optional[bool] = None

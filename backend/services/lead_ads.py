@@ -14,6 +14,7 @@ Tiga jalur iklan yang dipakai bisnis ini (keputusan user) ditutup di sini:
 import hashlib
 import hmac
 import logging
+from datetime import datetime, timedelta, timezone
 
 from core_utils import new_id, now_iso
 from services import ads_metrics
@@ -118,7 +119,11 @@ def parse_wa_referral(message) -> dict:
 
 
 async def already_ingested(db, leadgen_id: str) -> bool:
-    return bool(await db[COLL].find_one({"leadgen_id": str(leadgen_id)}, {"_id": 1}))
+    """Sudah DIPROSES tuntas (L-72/R4-17: dulu penanda dedupe = dokumen ada, ditulis SEBELUM lead CRM dibuat →
+    crash di tengah membuat redelivery dianggap duplikat dan lead iklan hilang). Dokumen lama tanpa
+    `status` dianggap selesai."""
+    doc = await db[COLL].find_one({"leadgen_id": str(leadgen_id)}, {"_id": 0, "status": 1})
+    return bool(doc) and doc.get("status", "processed") == "processed"
 
 
 async def ingest(db, notice: dict, *, fetch=None, provider: str = "meta") -> dict:
@@ -133,6 +138,16 @@ async def ingest(db, notice: dict, *, fetch=None, provider: str = "meta") -> dic
         return {"status": "ignored", "reason": "leadgen_id kosong"}
     if await already_ingested(db, leadgen_id):
         return {"status": "duplicate", "leadgen_id": leadgen_id}
+    # Pengiriman ulang atas proses yang TERPUTUS (klaim basi > 60 dtk) → lanjutkan, jangan dibuang sebagai
+    # duplikat. Klaim CAS mencegah dua pengiriman bersamaan sama-sama membuat lead.
+    stale = (datetime.now(timezone.utc) - timedelta(seconds=60)).isoformat()
+    pending = await db[COLL].find_one_and_update(
+        {"leadgen_id": leadgen_id, "status": "received", "claimed_at": {"$not": {"$gt": stale}}},
+        {"$set": {"claimed_at": now_iso()}}, projection={"_id": 0})
+    if pending:
+        return await _finish(db, pending, provider)
+    if await db[COLL].find_one({"leadgen_id": leadgen_id}, {"_id": 1}):
+        return {"status": "duplicate", "leadgen_id": leadgen_id}  # sedang diproses permintaan lain
 
     parsed, fetch_status, fetch_reason = {}, "skipped", ""
     if fetch is not None:
@@ -151,7 +166,7 @@ async def ingest(db, notice: dict, *, fetch=None, provider: str = "meta") -> dic
            "ad_id": notice.get("ad_id", ""), "adset_id": notice.get("adset_id", ""),
            "campaign_id": notice.get("campaign_id", ""),
            "fields": parsed, "fetch_status": fetch_status, "fetch_reason": fetch_reason,
-           "lead_id": None, "created_at": now_iso()}
+           "lead_id": None, "status": "received", "claimed_at": now_iso(), "created_at": now_iso()}
     try:
         await db[COLL].insert_one(dict(doc))
     except Exception as exc:  # noqa: BLE001  (unique index = pengiriman ganda webhook)
@@ -161,9 +176,18 @@ async def ingest(db, notice: dict, *, fetch=None, provider: str = "meta") -> dic
     await ads_metrics.record_touch(db, {
         "click_id": f"leadgen:{leadgen_id}", "provider": provider, "kind": "lead_form",
         "ad_id": doc["ad_id"], "adset_id": doc["adset_id"], "campaign_id": doc["campaign_id"]})
+    return await _finish(db, doc, provider)
 
-    lead_id = None
-    if parsed.get("phone") or parsed.get("email"):
+
+async def _finish(db, doc: dict, provider: str) -> dict:
+    """Buat lead CRM (idempoten via `platform_lead_id`) lalu tandai `processed`."""
+    leadgen_id, parsed = doc["leadgen_id"], doc.get("fields") or {}
+    fetch_status = doc.get("fetch_status")
+    lead_id = doc.get("lead_id")
+    if not lead_id:
+        existing = await db.leads.find_one({"platform_lead_id": doc["id"]}, {"_id": 0, "id": 1})
+        lead_id = (existing or {}).get("id")
+    if not lead_id and (parsed.get("phone") or parsed.get("email")):
         from services.ads import create_ad_lead
         created = await create_ad_lead(db, provider, {
             "name": parsed.get("name") or "Lead Iklan",
@@ -174,8 +198,8 @@ async def ingest(db, notice: dict, *, fetch=None, provider: str = "meta") -> dic
                    "ad_id": doc["ad_id"], "platform": provider,
                    "form_id": doc["form_id"], "platform_lead_id": doc["id"]})
         lead_id = created.get("id")
-        if lead_id:
-            await db[COLL].update_one({"leadgen_id": leadgen_id}, {"$set": {"lead_id": lead_id}})
+    await db[COLL].update_one({"leadgen_id": leadgen_id}, {"$set": {"lead_id": lead_id, "status": "processed",
+                                                                     "processed_at": now_iso()}})
     return {"status": "received", "leadgen_id": leadgen_id, "lead_id": lead_id,
             "platform_lead_id": doc["id"], "fetch_status": fetch_status,
             "has_fields": bool(parsed.get("phone") or parsed.get("email"))}

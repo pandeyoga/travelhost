@@ -81,6 +81,9 @@ async def post_cancellation(db, booking: dict, *, reason: str, cfee: float, refu
                 "note": f"Refund pembatalan: {reason}" if reason else "Refund pembatalan",
                 "recorded_by": (user or {}).get("id"),
                 "paid_at": ts,
+                # L-19: keputusan refund ≠ transfer. Kas keluar dibaca saat ditandai ditransfer (bukti
+                # wajib) lewat POST /finance/refunds/{id}/pay.
+                "refund_status": "pending",
             }
             await db.payments.insert_one(pay_doc)
         # R4-03/R1-01: paid_amount digerakkan `$inc` (satu semantik dgn pembayaran), bukan recompute Σ.

@@ -12,16 +12,36 @@ from pymongo.errors import DuplicateKeyError
 
 from core_utils import money, new_id, now_iso, safe_doc
 from services.audit import record
+from services.availability import named_lock
 from services.events import emit
-from services.finance import derive_payment_status, sum_payments
+from services.finance import derive_payment_status, refresh_payment_status, sum_payments
 from services.refs import PAYMENT_METHODS, PAYMENT_TYPES, must_be_choice
+
+# Jenis pembayaran yang BUKAN kas masuk (L-23): potongan PPh 23 oleh pelanggan badan menutup piutang
+# tetapi uangnya disetor pelanggan ke negara (bukti potong). Tidak dihitung kas masuk/kwitansi.
+NON_CASH_TYPES = ("pph23",)
 
 
 async def record_payment(db, body, user, *, idempotency_key: str = None, notify: bool = True,
                          promote: bool = True, extra: dict = None):
     """Catat satu pembayaran booking. `body` = PaymentCreate-like (booking_id, amount, type, method,
-    note, idempotency_key). `extra` = field tambahan di dokumen payment (group_id, group_payment_id,
-    line_no). Mengembalikan dokumen payment (replay idempoten mengembalikan yang lama)."""
+    note, idempotency_key[, withholding_ref]). `extra` = field tambahan di dokumen payment (group_id,
+    group_payment_id, line_no). Mengembalikan dokumen payment (replay idempoten mengembalikan yang lama).
+
+    L-11/R4-05: permintaan berkunci diserialkan per kunci (`named_lock`) — retry yang datang saat
+    permintaan pertama masih diproses menunggu lalu menerima replay (dulu keduanya menaikkan terbayar
+    lalu salah satunya dikompensasi)."""
+    idem = (getattr(body, "idempotency_key", None) or (idempotency_key if isinstance(idempotency_key, str) else "") or "").strip() or None
+    if not idem:
+        from services.finance_controls import get_controls
+        if (await get_controls(db))["require_idempotency_key"]:
+            raise HTTPException(status_code=428, detail="Header Idempotency-Key wajib untuk mencatat pembayaran")
+        return await _record(db, body, user, None, notify=notify, promote=promote, extra=extra)
+    async with named_lock(db, f"payment-idem:{idem}", "Pembayaran dengan kunci ini sedang diproses — coba lagi sebentar"):
+        return await _record(db, body, user, idem, notify=notify, promote=promote, extra=extra)
+
+
+async def _record(db, body, user, idem, *, notify: bool, promote: bool, extra: dict):
     booking = await db.bookings.find_one({"id": body.booking_id}, {"_id": 0})
     if not booking:
         raise HTTPException(status_code=400, detail="Booking tidak ditemukan")
@@ -37,6 +57,32 @@ async def record_payment(db, body, user, *, idempotency_key: str = None, notify:
         # A2-03: "refund" lewat endpoint ini dulu MENAMBAH terbayar & pendapatan. Pengembalian dana
         # dicatat lewat pembatalan booking (payment negatif idempoten, services.booking_cancel).
         raise HTTPException(status_code=400, detail="Pengembalian dana dicatat lewat Batalkan booking, bukan sebagai pembayaran masuk")
+    if ptype in NON_CASH_TYPES:
+        pmethod = "other"  # potongan pajak: bukan transfer/tunai
+    # IDEMPOTENCY (anti double-submit / retry jaringan / klik-ganda): pembayaran dgn kunci itu SUDAH ada →
+    # replay (kembalikan yg lama, TANPA menambah paid_amount). Dicek SEBELUM validasi keadaan booking agar
+    # retry pembayaran yang sudah melunasi tetap dibalas replay (bukan 400 "melebihi sisa").
+    # R4-05: kunci yang sama utk booking BERBEDA = 409 (konflik sumber daya); utk booking sama dengan
+    # isi berbeda (nominal/jenis/metode) = 422 (sidik permintaan beda — draf IETF Idempotency-Key).
+    if idem:
+        prior = await db.payments.find_one({"idempotency_key": idem}, {"_id": 0})
+        if prior:
+            if prior.get("booking_id") != body.booking_id:
+                raise HTTPException(status_code=409, detail="Kunci idempoten sudah dipakai untuk pembayaran lain")
+            if (money(prior.get("amount")) != amount or prior.get("type") != ptype
+                    or (prior.get("method") or "transfer") != pmethod):
+                raise HTTPException(status_code=422, detail="Kunci idempoten sama tetapi isi pembayaran berbeda")
+            await _repair_after_replay(db, prior, user, promote=promote)
+            return safe_doc(prior)
+    # L-05/E-07: `penalty` hanya utk SISA DENDA booking yang sudah dibatalkan. Dulu denda "positif" ke
+    # booking aktif menaikkan terbayar & bisa mempromosikan hold → confirmed tanpa DP. Biaya tambahan
+    # booking aktif dicatat lewat Penyesuaian tagihan (POST /finance/bookings/{id}/adjustments).
+    if ptype == "penalty" and booking.get("status") != "cancelled":
+        raise HTTPException(status_code=400, detail=(
+            "Denda hanya untuk sisa denda pembatalan — biaya tambahan booking aktif dicatat lewat Penyesuaian tagihan"))
+    withholding_ref = (getattr(body, "withholding_ref", None) or "").strip()
+    if ptype == "pph23" and not withholding_ref:
+        raise HTTPException(status_code=400, detail="Nomor bukti potong PPh 23 wajib diisi")
     # RC-05: booking batal hanya menerima pelunasan SISA DENDA pembatalan (E-08/B-12: dulu denda yang
     # kurang ditagihkan ke pelanggan lewat invoice denda tetapi pembayarannya tak bisa dicatat).
     fee_remaining = None
@@ -49,18 +95,6 @@ async def record_payment(db, body, user, *, idempotency_key: str = None, notify:
         fee_remaining = money(fee_inv.get("amount") or 0) - invoice_paid_portion(fee_inv, booking.get("paid_amount") or 0)
         if amount > fee_remaining:
             raise HTTPException(status_code=400, detail=f"Melebihi sisa denda (sisa Rp {max(fee_remaining, 0):,})".replace(",", "."))
-    # IDEMPOTENCY (anti double-submit / retry jaringan / klik-ganda): bila client mengirim
-    # idempotency_key & pembayaran dgn key itu SUDAH ada → replay (kembalikan yg lama, TANPA
-    # menambah paid_amount / membuat catatan ganda). Tanpa ini, retry menggandakan pembayaran.
-    # R4-05: header `Idempotency-Key` (draf IETF) diterima; kunci yang sama utk booking/nominal BERBEDA
-    # = konflik (dulu dibalas 200 dgn pembayaran booking lain → pembayaran baru hilang diam-diam).
-    idem = (getattr(body, "idempotency_key", None) or (idempotency_key if isinstance(idempotency_key, str) else "") or "").strip() or None
-    if idem:
-        prior = await db.payments.find_one({"idempotency_key": idem}, {"_id": 0})
-        if prior:
-            if prior.get("booking_id") != body.booking_id or money(prior.get("amount")) != amount:
-                raise HTTPException(status_code=409, detail="Kunci idempoten sudah dipakai untuk pembayaran lain")
-            return safe_doc(prior)
     # RC-01: cek-sisa + tambah paid_amount jadi SATU operasi ATOMIK (anti-TOCTOU/race).
     # find_one_and_update dgn guard $expr: paid_amount + amount <= total_amount (+toleransi).
     # MongoDB menjamin atomicity level-dokumen → request paralel di-serialize, tak bisa overpay.
@@ -91,6 +125,8 @@ async def record_payment(db, body, user, *, idempotency_key: str = None, notify:
         "note": body.note or "", "recorded_by": user.get("id"), "paid_at": now_iso(),
         "idempotency_key": idem, **(extra or {}),
     }
+    if ptype in NON_CASH_TYPES:  # L-23: menutup piutang, BUKAN kas masuk (bukti potong = dokumennya)
+        doc.update({"cash_effect": False, "withholding_ref": withholding_ref[:80]})
     try:
         await db.payments.insert_one(doc)
     except DuplicateKeyError:
@@ -127,7 +163,7 @@ async def record_payment(db, body, user, *, idempotency_key: str = None, notify:
             "amount": float(doc["amount"]), "type": doc["type"],
             # label manusiawi utk WA (dulu "(settlement)"/"(dp)" mentah) + sisa tagihan
             "type_label": {"dp": "DP", "settlement": "pelunasan", "penalty": "denda",
-                           "refund": "pengembalian"}.get(doc["type"], doc["type"]),
+                           "refund": "pengembalian", "pph23": "potongan PPh 23"}.get(doc["type"], doc["type"]),
             "outstanding": float(max(total - new_paid, 0)) if fee_remaining is None else float(fee_remaining - amount),
             "outstanding_note": (("Denda pembatalan sudah lunas." if fee_remaining - amount <= 0 else
                                   f"Sisa denda Rp {fee_remaining - amount:,}.".replace(",", "."))
@@ -136,24 +172,50 @@ async def record_payment(db, body, user, *, idempotency_key: str = None, notify:
                                  f"Sisa tagihan Rp {max(total - new_paid, 0):,}.".replace(",", ".")),
         }, source="payments", ref_type="booking", ref_id=body.booking_id,
             dedupe_key=f"payment.recorded:{doc['id']}")
-    # E18: DP-gate — bila booking 'hold' & DP tercukupi → promote ke 'confirmed' (idempotent via
-    # filter status:'hold') + emit booking.confirmed (WA konfirmasi + instruksi pelunasan).
-    if promote and guarded.get("status") == "hold":
-        dp_amount = money(guarded.get("dp_amount") or 0)
-        if dp_amount <= 0:
-            # E-35: DP 0% sah (pengaturan) — dulu `or 30` membaca 0% sebagai 30%.
-            pct = guarded.get("dp_percent")
-            dp_amount = money(total * float(30 if pct is None else pct) / 100.0)
-        if new_paid >= dp_amount:
-            promoted = await db.bookings.find_one_and_update(
-                {"id": body.booking_id, "status": "hold"},
-                {"$set": {"status": "confirmed", "dp_met_at": now_iso()}},
-                return_document=ReturnDocument.AFTER,
-            )
-            if promoted:
-                await record(db, actor=user, action="update", entity_type="booking",
-                             entity_id=body.booking_id,
-                             summary=f"DP tercukupi → booking {promoted.get('code')} dikonfirmasi (hold→confirmed)")
-                from services import booking_flow as bf
-                await bf.emit_booking_confirmed(db, promoted, source="payments")
+    if promote:
+        await promote_if_dp_met(db, body.booking_id, user)
     return safe_doc(doc)
+
+
+async def promote_if_dp_met(db, booking_id: str, user):
+    """E18: DP-gate — booking 'hold' & DP tercukupi → 'confirmed' (idempoten via filter status:'hold')
+    + emit booking.confirmed (WA konfirmasi + instruksi pelunasan). Dipanggil jalur catat bayar DAN replay
+    idempoten (R4-14/L-72: dulu crash setelah insert → retry hanya mengembalikan pembayaran lama, booking
+    tetap 'hold' selamanya)."""
+    b = await db.bookings.find_one({"id": booking_id}, {"_id": 0, "status": 1, "paid_amount": 1,
+                                                        "total_amount": 1, "dp_amount": 1, "dp_percent": 1})
+    if not b or b.get("status") != "hold":
+        return None
+    total, paid = money(b.get("total_amount", 0)), money(b.get("paid_amount", 0))
+    dp_amount = money(b.get("dp_amount") or 0)
+    if dp_amount <= 0:
+        # E-35: DP 0% sah (pengaturan) — dulu `or 30` membaca 0% sebagai 30%.
+        pct = b.get("dp_percent")
+        dp_amount = money(total * float(30 if pct is None else pct) / 100.0)
+    if paid < dp_amount:
+        return None
+    promoted = await db.bookings.find_one_and_update(
+        {"id": booking_id, "status": "hold"},
+        {"$set": {"status": "confirmed", "dp_met_at": now_iso()}},
+        return_document=ReturnDocument.AFTER,
+    )
+    if promoted:
+        await record(db, actor=user, action="update", entity_type="booking", entity_id=booking_id,
+                     summary=f"DP tercukupi → booking {promoted.get('code')} dikonfirmasi (hold→confirmed)")
+        from services import booking_flow as bf
+        await bf.emit_booking_confirmed(db, promoted, source="payments")
+    return promoted
+
+
+async def _repair_after_replay(db, prior: dict, user, *, promote: bool) -> None:
+    """L-72/R4-14: replay idempoten melengkapi langkah sesudah insert yang mungkin terputus (crash):
+    status bayar booking, status invoice, jejak audit, dan gerbang DP. Semua langkah idempoten."""
+    bid = prior.get("booking_id")
+    await refresh_payment_status(db, bid)
+    from services.documents import sync_invoice_status
+    await sync_invoice_status(db, bid)
+    if not await db.audit_logs.find_one({"entity_type": "payment", "entity_id": prior.get("id")}, {"_id": 1}):
+        await record(db, actor=user, action="create", entity_type="payment", entity_id=prior.get("id"), after=prior,
+                     summary=f"Catat pembayaran Rp {money(prior.get('amount')):,} (dilengkapi saat replay)".replace(",", "."))
+    if promote:
+        await promote_if_dp_met(db, bid, user)

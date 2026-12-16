@@ -47,7 +47,7 @@ def parse_range(days=None, start=None, end=None):
     prev_start = s - timedelta(days=length)
     return {
         "start": s.isoformat(), "end": e.isoformat(), "end_excl": end_excl.isoformat(),
-        "prev_start": prev_start.isoformat(), "prev_end_excl": s.isoformat(),
+        "prev_start": prev_start.isoformat(), "prev_end_excl": prev_end.isoformat(),
         "days": length,
         "label": f"{s.isoformat()} \u2192 {e.isoformat()}",
     }
@@ -265,9 +265,11 @@ async def channels_roi(db, rng, spend_map=None):
 
 # ----------------------------------------------------------------------------- fleet
 async def fleet_roi(db, rng):
-    match = _rmatch("created_at", rng["start"], rng["end_excl"])
+    # L-13/E-11: trip BATAL tidak dihitung (dulu ikut menggelembungkan pendapatan/utilisasi); pendapatan
+    # hanya dari trip SELESAI (satu definisi "pendapatan trip diakui"). L-21: tanpa potong 5000 baris.
+    match = {**_rmatch("created_at", rng["start"], rng["end_excl"]), "status": {"$ne": "cancelled"}}
     trips = await db.trips.find(match, {"_id": 0, "id": 1, "vehicle_id": 1, "revenue": 1,
-                                        "distance_km": 1, "status": 1}).to_list(5000)
+                                        "distance_km": 1, "status": 1}).to_list(None)
     trip_ids_by_veh = {}
     rev_by_veh = {}
     cnt_by_veh = {}
@@ -279,7 +281,8 @@ async def fleet_roi(db, rng):
             continue
         trip_ids_by_veh.setdefault(v, []).append(t["id"])
         all_trip_ids.append(t["id"])
-        rev_by_veh[v] = rev_by_veh.get(v, 0.0) + float(t.get("revenue", 0) or 0)
+        if t.get("status") == "completed":
+            rev_by_veh[v] = rev_by_veh.get(v, 0.0) + float(t.get("revenue", 0) or 0)
         cnt_by_veh[v] = cnt_by_veh.get(v, 0) + 1
         dist_by_veh[v] = dist_by_veh.get(v, 0.0) + float(t.get("distance_km", 0) or 0)
     exp_by_veh = {}
@@ -287,7 +290,7 @@ async def fleet_roi(db, rng):
         exp_rows = await db.expenses.aggregate([
             {"$match": {"trip_id": {"$in": all_trip_ids}}},
             {"$group": {"_id": "$trip_id", "amount": {"$sum": {"$ifNull": ["$amount", 0]}}}},
-        ]).to_list(5000)
+        ]).to_list(None)
         exp_by_trip = {r["_id"]: float(r["amount"]) for r in exp_rows}
         for v, tids in trip_ids_by_veh.items():
             exp_by_veh[v] = sum(exp_by_trip.get(t, 0.0) for t in tids)
@@ -312,13 +315,14 @@ async def fleet_roi(db, rng):
 
 # ----------------------------------------------------------------------------- drivers
 async def driver_performance(db, rng):
-    match = _rmatch("created_at", rng["start"], rng["end_excl"])
+    # L-13: trip batal tidak dihitung; pendapatan hanya trip selesai.
+    match = {**_rmatch("created_at", rng["start"], rng["end_excl"]), "status": {"$ne": "cancelled"}}
     rows = await db.trips.aggregate([
         {"$match": match},
         {"$group": {
             "_id": "$driver_id",
             "trips": {"$sum": 1},
-            "revenue": {"$sum": {"$ifNull": ["$revenue", 0]}},
+            "revenue": {"$sum": {"$cond": [{"$eq": ["$status", "completed"]}, {"$ifNull": ["$revenue", 0]}, 0]}},
             "distance_km": {"$sum": {"$ifNull": ["$distance_km", 0]}},
             "completed": {"$sum": {"$cond": [{"$eq": ["$status", "completed"]}, 1, 0]}},
         }},
@@ -364,7 +368,7 @@ async def ar_aging(db):
     today = _today()
     buckets = {b: {"bucket": b, "label": BUCKET_LABEL[b], "amount": 0.0, "count": 0} for b in BUCKET_ORDER}
     for item in ar["items"]:
-        sd = item.get("start_datetime") or ""
+        sd = item.get("due_at") or item.get("start_datetime") or ""  # L-17: usia dari jatuh tempo
         try:
             d = datetime.fromisoformat(sd.replace("Z", "+00:00")).date()
             age = (today - d).days

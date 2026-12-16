@@ -315,6 +315,14 @@ async def delete_maintenance(maintenance_id: str, user=Depends(MANAGER)):
     rec = await db.maintenance_records.find_one({"id": maintenance_id}, {"_id": 0})
     if not rec:
         raise HTTPException(status_code=404, detail="Catatan perawatan tidak ditemukan")
+    # L-30/E-13: catatan perawatan (berbiaya) tidak dihapus permanen — dipindah ke arsip lalu keluar dari
+    # laporan (dulu laporan bulan lalu berubah tanpa jejak selain audit terpotong).
+    from pymongo.errors import DuplicateKeyError
+    try:
+        await db.maintenance_archive.insert_one({**rec, "deleted_at": now_iso(), "deleted_by": user.get("id"),
+                                                 "deleted_by_name": user.get("name")})
+    except DuplicateKeyError:
+        pass
     await db.maintenance_records.delete_one({"id": maintenance_id})
     # Bila armada masih 'maintenance' & tak ada perawatan in_progress lain → available.
     await _restore_vehicle_if_free(db, rec["vehicle_id"], exclude_id=maintenance_id)

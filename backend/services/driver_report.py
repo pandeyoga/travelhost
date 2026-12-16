@@ -32,13 +32,14 @@ async def build(db, period=None) -> dict:
 
     pipeline = [
         {"$addFields": {"_eff": _EFF_MONTH}},
-        {"$match": {"_eff": period, "driver_id": {"$ne": None}}},
+        {"$match": {"_eff": period, "driver_id": {"$ne": None}, "status": {"$ne": "cancelled"}}},
         {"$group": {
             "_id": "$driver_id",
             "trips": {"$sum": 1},
             "completed": {"$sum": {"$cond": [{"$eq": ["$status", "completed"]}, 1, 0]}},
             "km": {"$sum": {"$ifNull": ["$distance_km", 0]}},
-            "revenue": {"$sum": {"$ifNull": ["$revenue", 0]}},
+            # L-13: pendapatan = trip SELESAI saja (dulu semua status, termasuk batal)
+            "revenue": {"$sum": {"$cond": [{"$eq": ["$status", "completed"]}, {"$ifNull": ["$revenue", 0]}, 0]}},
             "completed_revenue": {"$sum": {
                 "$cond": [{"$eq": ["$status", "completed"]}, {"$ifNull": ["$revenue", 0]}, 0]}},
         }},

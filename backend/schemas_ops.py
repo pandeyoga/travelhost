@@ -20,12 +20,21 @@ class AddonUpdate(APIModel):
 
 class WithdrawCreate(APIModel):
     amount: float = Field(gt=0)
-    bank_name: str = Field(min_length=1, max_length=60)
-    account_number: str = Field(min_length=3, max_length=40)
-    account_name: str = Field(min_length=1, max_length=80)
+    # S-11: rekening tujuan diambil dari data master sopir (drivers.bank_account). Diisi hanya bila master
+    # kosong (tercatat `account_source=request`) atau owner menimpa (tercatat `override`).
+    bank_name: Optional[str] = Field(default="", max_length=60)
+    account_number: Optional[str] = Field(default="", max_length=40)
+    account_name: Optional[str] = Field(default="", max_length=80)
     note: Optional[str] = Field(default="", max_length=300)
     # Hanya dihormati untuk owner/ops_admin (buat pengajuan atas nama driver).
     driver_id: Optional[str] = Field(default=None, max_length=64)
+
+
+class DriverBankAccount(APIModel):
+    """S-11: rekening master sopir (owner saja) — tujuan pencairan fee."""
+    bank_name: str = Field(min_length=1, max_length=60)
+    account_number: str = Field(min_length=3, max_length=40)
+    account_name: str = Field(min_length=1, max_length=80)
 
 
 class WithdrawReject(APIModel):

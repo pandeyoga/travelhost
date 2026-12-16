@@ -146,6 +146,8 @@ async def _create_invoice(db, body: InvoiceCreate, user):
     number = await nb.generate(db, docs.KIND_RULE[kind], {
         "booking_code": booking.get("code"), "customer_name": booking.get("customer_name"),
         "vehicle_code": vehicle.get("plate") or vehicle.get("plate_number")})
+    from services.finance_controls import get_controls, stamp_duty_required
+    stamp = stamp_duty_required(calc["amount"], (await get_controls(db))["stamp_duty_threshold"])
     doc = {
         "id": new_id("inv"), "number": number, "kind": kind, "kind_label": docs.KIND_LABEL[kind],
         "booking_id": body.booking_id, "booking_code": booking.get("code"),
@@ -153,6 +155,8 @@ async def _create_invoice(db, body: InvoiceCreate, user):
         "customer_phone": booking.get("customer_phone") or cust.get("phone"),
         **calc, "due_at": body.due_at or calc["due_at"], "status": "draft",
         "issued_at": now_iso(), "notes": body.notes or "", "terms": body.terms if body.terms is not None else calc["terms"],
+        # L-23: penanda meterai (nominal > ambang, UU 10/2020 — perlu dikonfirmasi ke konsultan)
+        "stamp_duty_required": stamp,
         "created_by": user.get("id"), "created_by_name": user.get("name"), "created_at": now_iso(),
     }
     await db.invoices.insert_one(dict(doc))
@@ -286,6 +290,16 @@ async def update_invoice(invoice_id: str, body: InvoiceStatusUpdate, user=Depend
             bk = await db.bookings.find_one({"id": inv.get("booking_id")}, {"_id": 0, "status": 1}) or {}
             if bk.get("status") == "cancelled":
                 raise HTTPException(status_code=400, detail="Booking sudah dibatalkan — invoice tidak bisa dibuka ulang")
+            if inv.get("archived"):
+                raise HTTPException(status_code=400, detail="Invoice terarsip tidak bisa dibuka ulang")
+            if body.amount is not None and money(body.amount) != money(inv.get("amount")):
+                raise HTTPException(status_code=400, detail="Nominal invoice lunas/batal tidak bisa diubah")
+            # L-31/E-41: buka ulang ditolak bila rentang tagihannya tumpang-tindih dengan invoice hidup lain
+            # (dulu: DP dibayar sebagian → void → invoice baru → buka ulang yang lama = 2 invoice lunas
+            # atas uang yang sama).
+            async with named_lock(db, f"invoice:{inv.get('booking_id')}", "Invoice booking ini sedang diproses, coba lagi sebentar"):
+                await _assert_no_overlap(db, inv)
+                return await _apply_update(db, inv, {"status": body.status}, body, user)
         updates["status"] = body.status
     if body.amount is not None and money(body.amount) != money(inv.get("amount")):
         if current in ("paid", "void") or updates.get("status") == "void":
@@ -298,6 +312,26 @@ async def update_invoice(invoice_id: str, body: InvoiceStatusUpdate, user=Depend
                 f"Nominal Rp {money(body.amount):,} melebihi sisa tagihan Rp {remaining:,}").replace(",", "."))
         updates["amount"] = money(body.amount)
         updates["outstanding_after"] = max(money(inv.get("subtotal") or 0) - money(inv.get("paid_before") or 0) - updates["amount"], 0)
+    return await _apply_update(db, inv, updates, body, user)
+
+
+async def _assert_no_overlap(db, inv: dict) -> None:
+    lo = money(inv.get("paid_before") or 0)
+    hi = lo + money(inv.get("amount") or 0)
+    others = await db.invoices.find({"booking_id": inv.get("booking_id"), "id": {"$ne": inv["id"]},
+                                     "status": {"$ne": "void"}, "type": {"$ne": "cancellation_fee"}},
+                                    {"_id": 0, "number": 1, "paid_before": 1, "amount": 1}).to_list(None)
+    for o in others:
+        olo = money(o.get("paid_before") or 0)
+        ohi = olo + money(o.get("amount") or 0)
+        if lo < ohi and olo < hi:
+            raise HTTPException(status_code=409, detail=(
+                f"Rentang tagihan invoice ini sudah ditagih invoice {o.get('number')} — buat invoice baru "
+                "untuk sisa tagihan, jangan membuka ulang invoice lama"))
+
+
+async def _apply_update(db, inv: dict, updates: dict, body, user):
+    invoice_id, current = inv["id"], inv.get("status")
     for f in ("due_at", "notes", "terms"):
         v = getattr(body, f)
         if v is not None:
@@ -309,7 +343,7 @@ async def update_invoice(invoice_id: str, body: InvoiceStatusUpdate, user=Depend
     if not res.matched_count:
         raise HTTPException(status_code=409, detail="Status invoice baru saja berubah — muat ulang")
     after = await db.invoices.find_one({"id": invoice_id}, {"_id": 0})
-    summary = (f"Ubah status invoice {inv.get('number')} → {body.status}" if updates.get("status")
+    summary = (f"Ubah status invoice {inv.get('number')} → {updates['status']}" if updates.get("status")
                else f"Ubah invoice {inv.get('number')}")
     await record(db, actor=user, action="update", entity_type="invoice", entity_id=invoice_id,
                  before=inv, after=after, summary=summary)
@@ -344,7 +378,8 @@ async def list_receipts(booking_id: str = Query(default=None), only_issued: bool
                         limit: int = Query(default=300, le=1000), user=Depends(FIN)):
     """Daftar pembayaran + status kwitansinya (receipt_no terisi = sudah terbit)."""
     db = get_db()
-    q = {"amount": {"$gt": 0}}  # refund (payment negatif) bukan penerimaan → tak berkwitansi
+    # refund/pembalik (payment negatif) & potongan PPh 23 (non-kas, L-23) bukan penerimaan → tak berkwitansi
+    q = {"amount": {"$gt": 0}, "cash_effect": {"$ne": False}}
     if booking_id:
         q["booking_id"] = booking_id
     if only_issued:
@@ -361,12 +396,18 @@ async def list_receipts(booking_id: str = Query(default=None), only_issued: bool
 async def _issue_receipt(db, pay: dict, user) -> dict:
     if pay.get("receipt_no"):
         return pay
-    if money(pay.get("amount")) <= 0 or pay.get("type") == "refund":
+    if money(pay.get("amount")) <= 0 or pay.get("type") in ("refund", "reversal"):
         # Dulu refund tercetak "Telah diterima dari … Rp -150.000, terbilang: nol rupiah".
         raise HTTPException(status_code=400, detail="Refund/pengembalian bukan penerimaan — tidak diterbitkan kwitansi")
+    if pay.get("cash_effect") is False:
+        raise HTTPException(status_code=400, detail="Potongan PPh 23 bukan penerimaan uang — dokumennya bukti potong, bukan kwitansi")
+    if pay.get("reversed_by"):
+        raise HTTPException(status_code=400, detail="Pembayaran ini sudah dibalik (salah catat) — kwitansi tidak diterbitkan")
     booking = await db.bookings.find_one({"id": pay.get("booking_id")}, {"_id": 0}) or {}
     number = await nb.generate(db, "receipt", {"booking_code": booking.get("code"), "customer_name": booking.get("customer_name")})
-    upd = {"receipt_no": number, "receipt_issued_at": now_iso(), "receipt_issued_by": user.get("id"), "receipt_issued_by_name": user.get("name")}
+    from services.finance_controls import get_controls, stamp_duty_required
+    upd = {"receipt_no": number, "receipt_issued_at": now_iso(), "receipt_issued_by": user.get("id"), "receipt_issued_by_name": user.get("name"),
+           "receipt_stamp_duty_required": stamp_duty_required(pay.get("amount"), (await get_controls(db))["stamp_duty_threshold"])}
     # CAS: dua klik/permintaan bersamaan tak menerbitkan dua nomor untuk satu pembayaran.
     res = await db.payments.update_one({"id": pay["id"], "receipt_no": {"$in": [None, ""]}}, {"$set": upd})
     if not res.modified_count:

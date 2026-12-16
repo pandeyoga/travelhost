@@ -10,7 +10,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import DestinationSelect from "@/components/app/DestinationSelect";
 
 const SRC = [["manual", "Manual"], ["whatsapp", "WhatsApp"], ["website", "Website"]];
-const EMPTY = { customer_name: "", phone: "", email: "", source: "manual", destination: "", trip_date: "", pax: "", value: "", message: "", assigned_to: "auto" };
+const EMPTY = { customer_name: "", phone: "", email: "", source: "manual", destination: "", trip_date: "", pax: "", value: "", message: "", assigned_to: "auto", marketing_consent: false };
 
 // Tambah (initial=null) atau Edit lead (initial=lead). Edit memakai PATCH /leads/{id}.
 export default function LeadFormDialog({ open, onOpenChange, agents, onSaved, initial = null }) {
@@ -24,6 +24,7 @@ export default function LeadFormDialog({ open, onOpenChange, agents, onSaved, in
       source: initial.source || "manual", destination: initial.destination || "",
       trip_date: (initial.trip_date || "").slice(0, 10), pax: initial.pax ?? "", value: initial.value ?? "",
       message: initial.message || "", assigned_to: initial.assigned_to || "auto",
+      marketing_consent: Boolean(initial.marketing_consent),
     } : EMPTY);
   }, [open, editing, initial]);
   const set = (k, v) => setForm((f) => ({ ...f, [k]: v }));
@@ -37,6 +38,7 @@ export default function LeadFormDialog({ open, onOpenChange, agents, onSaved, in
           customer_name: form.customer_name.trim(), phone: form.phone, email: form.email,
           destination: form.destination, trip_date: form.trip_date || null,
           pax: Number(form.pax) || 1, value: Number(form.value) || 0, message: form.message,
+          marketing_consent: Boolean(form.marketing_consent),
           ...(form.assigned_to !== "auto" ? { assigned_to: form.assigned_to } : {}),
         });
         toast.success("Lead diperbarui");
@@ -46,6 +48,7 @@ export default function LeadFormDialog({ open, onOpenChange, agents, onSaved, in
           source: form.source, destination: form.destination, trip_date: form.trip_date || null,
           pax: Number(form.pax) || 1, value: Number(form.value) || 0, message: form.message,
           assigned_to: form.assigned_to === "auto" ? null : form.assigned_to,
+          marketing_consent: Boolean(form.marketing_consent),
         });
         toast.success("Lead ditambahkan");
       }
@@ -81,6 +84,11 @@ export default function LeadFormDialog({ open, onOpenChange, agents, onSaved, in
               <SelectContent><SelectItem value="auto">{editing ? "— Tidak diubah —" : "Otomatis (round-robin)"}</SelectItem>{(agents || []).map((a) => <SelectItem key={a.id} value={a.id}>{a.name}</SelectItem>)}</SelectContent>
             </Select></div>
           <div className="space-y-1.5"><Label>Pesan</Label><Textarea value={form.message} onChange={(e) => set("message", e.target.value)} rows={2} data-testid="lf-message" /></div>
+          {/* S-14: siaran/kampanye WA hanya ke kontak yang persetujuannya tercatat. */}
+          <label className="flex items-start gap-2 rounded-[10px] border border-[#F2F2F5] px-3 py-2 text-[12.5px]">
+            <input type="checkbox" className="mt-0.5" checked={Boolean(form.marketing_consent)} onChange={(e) => set("marketing_consent", e.target.checked)} data-testid="lf-consent" />
+            <span>Kontak sudah menyetujui menerima info promosi (WhatsApp/email).</span>
+          </label>
         </div>
         <DialogFooter className="mt-2">
           <button className="secondary-button" onClick={() => onOpenChange(false)} data-testid="lf-cancel">Batal</button>

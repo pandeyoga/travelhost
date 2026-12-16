@@ -233,3 +233,39 @@ async def release(db, promo_id: str) -> None:
         return
     await db.promos.update_one({"id": promo_id, "used_count": {"$gt": 0}},
                               {"$inc": {"used_count": -1}})
+
+
+# ------------------------------------------------------------------ S-16: wewenang besaran promo
+# Default sementara — keputusan pemilik KP-18 (K-R3-1): admin non-owner (marketing/ops) hanya boleh
+# membuat/mengubah promo PERSEN sampai batas ini; di atasnya hanya owner. Batas bisa diubah owner
+# lewat PUT /api/governance/promo-policy (settings.key = "promo_policy").
+POLICY_KEY = "promo_policy"
+DEFAULT_MAX_PERCENT_NON_OWNER = 50
+
+
+async def get_policy(db) -> dict:
+    doc = await db.settings.find_one({"key": POLICY_KEY}, {"_id": 0}) or {}
+    val = doc.get("value") if isinstance(doc.get("value"), dict) else {}
+    try:
+        cap = float(val.get("max_percent_non_owner", DEFAULT_MAX_PERCENT_NON_OWNER))
+    except (TypeError, ValueError):
+        cap = DEFAULT_MAX_PERCENT_NON_OWNER
+    return {"max_percent_non_owner": max(0.0, min(cap, 100.0)),
+            "updated_at": val.get("updated_at"), "updated_by": val.get("updated_by")}
+
+
+async def assert_discount_allowed(db, promo: dict, user: dict) -> None:
+    """Tolak promo persen di atas batas bila pengubahnya bukan owner (dulu marketing bisa 100%)."""
+    if (user or {}).get("role") == "owner":
+        return
+    dtype = str((promo or {}).get("discount_type") or "amount").strip().lower()
+    if dtype != "percent":
+        return
+    try:
+        value = float((promo or {}).get("discount_value") or 0)
+    except (TypeError, ValueError):
+        return
+    cap = (await get_policy(db))["max_percent_non_owner"]
+    if value > cap:
+        raise PromoError(f"Diskon {value:g}% melebihi batas {cap:g}% untuk peran Anda — "
+                         f"promo di atas batas hanya bisa dibuat/diubah pemilik (owner).")

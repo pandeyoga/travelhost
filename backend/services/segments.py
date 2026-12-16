@@ -62,10 +62,16 @@ def build_query(criteria, audience):
     return q
 
 
-async def resolve(db, audience, criteria, limit=5000):
-    """Return (count, members[{target_id,name,phone}]). Hanya anggota ber-telepon utk WA."""
+async def resolve(db, audience, criteria, limit=5000, consent_only=False):
+    """Return (count, members[{target_id,name,phone}]). Hanya anggota ber-telepon utk WA.
+
+    `consent_only=True` (S-14, dipakai kampanye WA): hanya kontak ber-`marketing_consent` TERCATAT
+    True — kontak tanpa persetujuan tidak pernah dikirimi promosi (UU PDP, perlu dikonfirmasi ke konsultan).
+    """
     col = db.leads if audience == "lead" else db.customers
     q = build_query(criteria, audience)
+    if consent_only:
+        q["marketing_consent"] = True
     name_field = "customer_name" if audience == "lead" else "name"
     proj = {"_id": 0, "id": 1, "phone": 1, name_field: 1}
     docs = await col.find(q, proj).to_list(limit)
@@ -74,5 +80,6 @@ async def resolve(db, audience, criteria, limit=5000):
     return len(members), members
 
 
-async def resolve_segment(db, segment, limit=5000):
-    return await resolve(db, segment.get("audience", "customer"), segment.get("criteria") or {}, limit)
+async def resolve_segment(db, segment, limit=5000, consent_only=False):
+    return await resolve(db, segment.get("audience", "customer"), segment.get("criteria") or {}, limit,
+                         consent_only=consent_only)

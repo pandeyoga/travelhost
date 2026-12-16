@@ -158,6 +158,10 @@ async def create_lead(body: LeadCreate, user=Depends(CRM)):
         "value": val, "quotation_amount": val, "converted_customer_id": None,
         "linked_customer_id": linked["id"] if linked else None,
         "created_at": now_iso(), "last_activity_at": now_iso(),
+        # S-14: persetujuan promosi dicatat beserta bukti (waktu & pencatat) — tidak diasumsikan.
+        "marketing_consent": bool(body.marketing_consent),
+        "consent_at": now_iso() if body.marketing_consent else None,
+        "consent_source": f"admin:{user.get('email') or user.get('id')}" if body.marketing_consent else None,
     }
     await db.leads.insert_one(doc)
     await log_activity(db, doc["id"], user.get("id"), "created",
@@ -209,6 +213,12 @@ async def update_lead(lead_id: str, body: LeadUpdate, user=Depends(CRM)):
         raise HTTPException(status_code=400, detail="Agen tidak ditemukan")
     if "value" in updates:
         updates["value"] = float(updates["value"] or 0)
+    if "marketing_consent" in updates:  # S-14: catat bukti saat persetujuan berubah
+        if bool(updates["marketing_consent"]) == bool(lead.get("marketing_consent")):
+            updates.pop("marketing_consent")
+        else:
+            updates["consent_at"] = now_iso() if updates["marketing_consent"] else None
+            updates["consent_source"] = f"admin:{user.get('email') or user.get('id')}"
     if updates:
         updates["last_activity_at"] = now_iso()
         await db.leads.update_one({"id": lead_id}, {"$set": updates})

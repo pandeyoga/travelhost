@@ -12,7 +12,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import CitySelect from "@/components/app/CitySelect";
 
 const TYPES = [{ v: "individual", l: "Individu" }, { v: "corporate", l: "Korporat" }];
-const EMPTY = { name: "", phone: "", email: "", type: "individual", city: "", address: "", notes: "" };
+const EMPTY = { name: "", phone: "", email: "", type: "individual", city: "", address: "", notes: "", marketing_consent: false };
 
 export default function CustomerFormDialog({ open, onOpenChange, initial, onSaved }) {
   const editing = Boolean(initial && initial.id);
@@ -24,7 +24,7 @@ export default function CustomerFormDialog({ open, onOpenChange, initial, onSave
     setForm(editing ? {
       name: initial.name || "", phone: initial.phone || "", email: initial.email || "",
       type: initial.type || "individual", city: initial.city || "", address: initial.address || "",
-      notes: initial.notes || "",
+      notes: initial.notes || "", marketing_consent: Boolean(initial.marketing_consent),
     } : EMPTY);
   }, [open, editing, initial]);
 
@@ -39,6 +39,7 @@ export default function CustomerFormDialog({ open, onOpenChange, initial, onSave
     const payload = {
       name: form.name.trim(), phone: form.phone, email: form.email, type: form.type,
       city: form.city, address: form.address, notes: form.notes,
+      marketing_consent: Boolean(form.marketing_consent),
     };
     try {
       if (editing) await apiClient.patch(`/customers/${initial.id}`, payload);
@@ -96,6 +97,11 @@ export default function CustomerFormDialog({ open, onOpenChange, initial, onSave
             <Label>Catatan</Label>
             <Textarea value={form.notes} onChange={(e) => set("notes", e.target.value)} placeholder="Preferensi / catatan" data-testid="cf-notes" />
           </div>
+          {/* S-14: siaran/kampanye WA hanya ke kontak yang persetujuannya tercatat (tidak diasumsikan). */}
+          <label className="flex items-start gap-2 rounded-[10px] border border-[#F2F2F5] px-3 py-2 text-[12.5px]">
+            <input type="checkbox" className="mt-0.5" checked={Boolean(form.marketing_consent)} onChange={(e) => set("marketing_consent", e.target.checked)} data-testid="cf-consent" />
+            <span>Pelanggan sudah menyetujui menerima info promosi (WhatsApp/email). Centang hanya bila persetujuan benar-benar diberikan.</span>
+          </label>
         </div>
         <DialogFooter className="mt-2">
           <button className="secondary-button" onClick={() => onOpenChange(false)} data-testid="cf-cancel">Batal</button>

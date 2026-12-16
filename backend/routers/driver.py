@@ -28,7 +28,7 @@ from schemas import CheckinRequest
 from services.audit import record
 from services.geo import business_date
 from services.trips import (_ACTIVE_TRIP_STATUSES, TERMINAL_TRIP_STATUSES, apply_trip_status, assert_trip_open,
-                            assert_trip_state, compute_distance, mark_trip_arrived, save_pod)
+                            assert_trip_state, mark_trip_arrived, save_pod)
 
 router = APIRouter(prefix="/api", tags=["driver"])
 # RBAC-SECT-01: seluruh permukaan Ruang Kerja Driver lewat pintu section `driver-workspace`
@@ -270,7 +270,7 @@ async def upload_pod(trip_id: str, photo: UploadFile = File(default=None),
         ext = ALLOWED_IMG.get((photo.content_type or "").lower())
         if not ext:
             raise HTTPException(status_code=400, detail="Format foto harus JPG/PNG/WebP")
-        data = await photo.read()
+        data = await photo.read(MAX_POD_BYTES + 1)  # S-18: jangan muat berkas raksasa ke memori
         if len(data) > MAX_POD_BYTES:
             raise HTTPException(status_code=400, detail="Ukuran foto maksimal 6 MB")
         # R3-11: /api/uploads tersaji tanpa login → nama berkas tak boleh bisa ditebak (dulu trip_id+detik).

@@ -3,6 +3,12 @@ services:
     image: mongo:7
     restart: unless-stopped
     command: ["mongod", "--quiet", "--logpath", "/dev/null"]
+    # S-09 (opsional, TIDAK dipaksa): autentikasi Mongo. Kosong = tanpa autentikasi (perilaku lama).
+    # Hanya berlaku saat volume data MASIH KOSONG (instalasi baru: MONGO_AUTH=true bash deploy/install_vps.sh).
+    # Instalasi lama: buat user dulu secara manual — langkahnya di deploy/README.md §Keamanan.
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USER:-}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:-}
     volumes:
       - mongo_data:/data/db
     healthcheck:
@@ -21,8 +27,18 @@ services:
       mongo:
         condition: service_healthy
     environment:
-      MONGO_URL: mongodb://mongo:27017
+      # Dengan autentikasi Mongo: MONGO_URL=mongodb://USER:PASS@mongo:27017/?authSource=admin di deploy/.env
+      MONGO_URL: ${MONGO_URL:-mongodb://mongo:27017}
       DB_NAME: ${DB_NAME:-travel}
+      # S-09: kunci vault kredensial integrasi (Meta/Google/WhatsApp) — dibuat install_vps.sh/update.sh.
+      SETTINGS_ENCRYPTION_KEY_B64: ${SETTINGS_ENCRYPTION_KEY_B64:-}
+      # S-07: proxy tepercaya utk membaca X-Forwarded-For di aplikasi (kosong = pakai IP dari uvicorn,
+      # yang di Docker sudah diisi Caddy). Contoh: TRUSTED_PROXY=private bila ada proxy lain di depan.
+      TRUSTED_PROXY: ${TRUSTED_PROXY:-}
+      # S-18: batas ukuran body (byte); kosong = bawaan 10 MB (JSON) / 60 MB (unggahan multipart).
+      MAX_BODY_BYTES: ${MAX_BODY_BYTES:-}
+      MAX_UPLOAD_BODY_BYTES: ${MAX_UPLOAD_BODY_BYTES:-}
+      CORS_ALLOW_ANY: ${CORS_ALLOW_ANY:-}
       CORS_ORIGINS: ${CORS_ORIGINS:-*}
       PUBLIC_SITE_URL: ${PUBLIC_SITE_URL:-}
       UPLOAD_DIR: /app/backend/uploads

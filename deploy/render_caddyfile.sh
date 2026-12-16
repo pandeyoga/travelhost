@@ -17,12 +17,28 @@ PROXY_MODE="$(getv PROXY_MODE)"; PROXY_MODE="${PROXY_MODE:-own}"
 BEHIND=0; [ "$PROXY_MODE" = "behind" ] && BEHIND=1
 SCHEME="https"
 
-COMMON='	encode zstd gzip
+# S-17/S-18 (audit 2026-12-16): header keamanan dasar + batas ukuran body.
+# CSP sengaja MINIMAL (tidak membatasi sumber skrip/gambar agar Pixel/GTM/peta/YouTube tetap jalan):
+# cegah clickjacking (frame-ancestors; pratinjau Page Builder memakai iframe same-origin → 'self'),
+# cegah injeksi <base>, dan matikan plugin <object>/<embed>.
+COMMON=$(cat <<'EOT'
+	encode zstd gzip
+	request_body {
+		max_size 64MB
+	}
 	header {
 		X-Content-Type-Options nosniff
 		Referrer-Policy strict-origin-when-cross-origin
+		X-Frame-Options SAMEORIGIN
+		Content-Security-Policy "frame-ancestors 'self'; base-uri 'self'; object-src 'none'"
 		-Server
-	}'
+	}
+EOT
+)
+# Domain (HTTPS, sendiri atau lewat proxy depan): HSTS 1 tahun (tanpa includeSubDomains/preload agar
+# subdomain lain yang belum HTTPS tidak ikut terkunci).
+COMMON_TLS="$COMMON
+	header Strict-Transport-Security \"max-age=31536000\""
 
 if [ -z "$DOMAIN" ]; then
   cat > "$OUT" <<EOF
@@ -46,9 +62,14 @@ fi
 
 {
   if [ "$BEHIND" = 1 ]; then
+    # S-07: proxy depan (mis. Caddy SIPRO) di jaringan privat dipercaya → X-Forwarded-For klien asli
+    # dipertahankan (dulu semua pengunjung tampak ber-IP proxy → batas login/laju jadi global).
     cat <<EOF
 {
 	auto_https off
+	servers {
+		trusted_proxies static private_ranges
+	}
 }
 
 http://$DOMAIN {
@@ -63,7 +84,7 @@ $DOMAIN {
 EOF
   fi
   cat <<EOF
-$COMMON
+$COMMON_TLS
 	handle /api/* {
 		reverse_proxy backend:8001
 	}
@@ -92,7 +113,7 @@ EOF
     cat <<EOF
 
 $ERP_ADDR {
-$COMMON
+$COMMON_TLS
 	redir / /app/login
 	handle /api/* {
 		reverse_proxy backend:8001

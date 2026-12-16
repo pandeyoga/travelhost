@@ -8,8 +8,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-
-const BACKEND_URL = process.env.REACT_APP_BACKEND_URL || "";
+import { useAuthedObjectUrl } from "@/lib/authedMedia";
 
 // PodDialog — E3: unggah Bukti Layanan (Proof of Delivery) lokal: foto + nama penerima + catatan.
 export default function PodDialog({ open, onOpenChange, trip, onSaved }) {
@@ -19,13 +18,14 @@ export default function PodDialog({ open, onOpenChange, trip, onSaved }) {
   const [preview, setPreview] = useState(null);
   const [saving, setSaving] = useState(false);
   const fileRef = useRef(null);
+  const existingPhoto = useAuthedObjectUrl(open ? trip?.pod?.photo_url : null);
 
   useEffect(() => {
     if (!open) return;
     setRecipient(trip?.pod?.recipient_name || "");
     setNote(trip?.pod?.note || "");
     setFile(null);
-    setPreview(trip?.pod?.photo_url ? `${BACKEND_URL}${trip.pod.photo_url}` : null);
+    setPreview(null);
   }, [open, trip]);
 
   const onPick = (e) => {
@@ -69,7 +69,7 @@ export default function PodDialog({ open, onOpenChange, trip, onSaved }) {
             <button type="button" className="secondary-button w-full justify-center" onClick={() => fileRef.current?.click()} data-testid="pod-photo-btn">
               <Camera size={14} /> {file ? "Ganti foto" : "Pilih foto"}
             </button>
-            {preview ? <img src={preview} alt="POD" className="mt-2 h-36 w-full rounded-[10px] border border-[#EFF0F2] object-cover" data-testid="pod-preview" /> : null}
+            {(preview || existingPhoto) ? <img src={preview || existingPhoto} alt="POD" className="mt-2 h-36 w-full rounded-[10px] border border-[#EFF0F2] object-cover" data-testid="pod-preview" /> : null}
           </div>
           <div className="space-y-1.5">
             <Label>Nama penerima</Label>

@@ -569,3 +569,70 @@ async def verify_signed(db, media_id: str, exp: str, sig: str) -> bool:
     if exp_i < int(time.time()) or not sig:
         return False
     return hmac.compare_digest(_sig(await _sign_key(db), media_id, exp_i), str(sig))
+
+
+# ------------------------------------------------------------ S-04 sisa: PERAN aset dokumen
+# Gambar dokumen (source="documents") dulu SEMUANYA publik karena logo dipakai header situs
+# (/api/public/company). Akibatnya spesimen tanda tangan & cap perusahaan bisa diunduh siapa pun
+# yang tahu id-nya. Kini tiap aset dokumen punya peran (`doc_assets.role` + `media_assets.doc_role`):
+#   logo                          → publik (header situs, kop)
+#   letterhead/watermark/signature/stamp/other → privat: hanya lewat URL bertanda tangan (dibuat saat
+#                                   dibaca owner/finance di menu Dokumen) atau dibaca server saat render PDF.
+DOC_ROLES = ("logo", "letterhead", "watermark", "signature", "stamp", "other")
+PUBLIC_DOC_ROLES = ("logo",)
+_LAYOUT_ROLE_FIELDS = {"logo_file_id": "logo", "header_image_file_id": "letterhead",
+                       "footer_image_file_id": "letterhead", "watermark_file_id": "watermark"}
+
+
+def norm_doc_role(role) -> str:
+    r = str(role or "").strip().lower()
+    return r if r in DOC_ROLES else "other"
+
+
+def is_private_media(doc: dict) -> bool:
+    """Aset yang hanya boleh tersaji lewat URL bertanda tangan."""
+    src = (doc or {}).get("source")
+    if src in PRIVATE_SOURCES:
+        return True
+    if src == "documents":
+        return (doc or {}).get("doc_role") not in PUBLIC_DOC_ROLES
+    return False
+
+
+async def doc_asset_url(db, rec: dict) -> str:
+    """URL baca aset dokumen: logo apa adanya, peran lain ditandatangani (berlaku 6 jam)."""
+    url = (rec or {}).get("url") or ""
+    if norm_doc_role((rec or {}).get("role")) in PUBLIC_DOC_ROLES:
+        return url
+    return await signed_url(db, url)
+
+
+async def backfill_doc_roles(db) -> int:
+    """Isi peran aset dokumen lama dari pemakaiannya di layout (idempoten). Logo menang bila satu
+    berkas dipakai ganda (sudah tayang publik di header situs); tak dipakai = `other` (privat)."""
+    roles = {}
+    async for lay in db.document_layouts.find({}, {"_id": 0, "layout": 1}):
+        layout = lay.get("layout") or {}
+        brand = layout.get("brand") or {}
+        for field, role in _LAYOUT_ROLE_FIELDS.items():
+            fid = brand.get(field)
+            if fid and roles.get(fid) != "logo":
+                roles[fid] = role if role == "logo" else roles.get(fid, role)
+        for sig in layout.get("signatures") or []:
+            for field, role in (("sign_file_id", "signature"), ("stamp_file_id", "stamp")):
+                fid = (sig or {}).get(field)
+                if fid and fid not in roles:
+                    roles[fid] = role
+    n = 0
+    async for rec in db.doc_assets.find({"role": {"$exists": False}}, {"_id": 0, "id": 1, "media_id": 1}):
+        role = roles.get(rec["id"], "other")
+        await db.doc_assets.update_one({"id": rec["id"]}, {"$set": {"role": role}})
+        if rec.get("media_id"):
+            await db[MEDIA].update_one({"id": rec["media_id"]}, {"$set": {"doc_role": role}})
+        n += 1
+    # aset media `documents` tanpa doc_assets (mis. impor manual) → privat
+    await db[MEDIA].update_many({"source": "documents", "doc_role": {"$exists": False}},
+                                {"$set": {"doc_role": "other"}})
+    if n:
+        logger.info("doc_assets: peran %s aset lama diisi dari layout", n)
+    return n

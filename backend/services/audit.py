@@ -9,13 +9,18 @@ Skema (sinkron docs/03_DATA_MODEL.md §audit_logs):
   (+ actor_name, actor_role, summary untuk keterbacaan di UI).
 """
 import logging
+from contextvars import ContextVar
 
 from core_utils import new_id, now_iso
 
 logger = logging.getLogger("travel_fleet.audit")
 
+# S-13: IP klien per-request, diisi middleware services/http_guards dengan aturan proxy tepercaya
+# (services/ratelimit.client_ip) — BUKAN dari header X-Forwarded-For mentah kiriman klien.
+REQUEST_IP: ContextVar = ContextVar("audit_request_ip", default="")
+
 # Field yang tak relevan / sensitif untuk snapshot audit.
-_SKIP = {"_id", "password_hash", "updated_at"}
+_SKIP = {"_id", "password_hash", "updated_at", "chat_token", "token_hash", "public_token"}
 
 # Batas panjang teks audit (INV-CLEAN-01 / BUG-0127).
 # Kenapa: `summary` disusun dari nama entitas yang dikirim pengguna. Saat penjaga adversarial
@@ -80,6 +85,7 @@ async def record(db, *, actor=None, action="", entity_type="", entity_id="",
             "after": _clip(after, _VALUE_MAX),
             "summary": _clip(summary or f"{action} {entity_type} {entity_id}".strip(),
                              _SUMMARY_MAX),
+            "ip": REQUEST_IP.get() or None,
             "timestamp": now_iso(),
         }
         await db.audit_logs.insert_one(doc)

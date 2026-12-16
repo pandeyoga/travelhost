@@ -538,6 +538,21 @@ async def status_link(db, booking: dict) -> str:
     return f"{base}{path}" if base else ""
 
 
+# S-12 (audit 2026-12-16): token halaman status dulu berlaku SELAMANYA (tautan di WA lama = akses
+# permanen ke PII & nominal). Kini kedaluwarsa N hari setelah perjalanan berakhir; setelah itu
+# halaman status & unggah/batal publik ditolak (pelanggan menghubungi admin).
+TOKEN_TTL_DAYS_AFTER_END = 30
+
+
+def token_expired(booking: dict, now=None) -> bool:
+    ref = parse_iso((booking or {}).get("end_datetime")) or parse_iso((booking or {}).get("start_datetime"))
+    if not ref:
+        return False
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=timezone.utc)
+    return (now or datetime.now(timezone.utc)) > ref + timedelta(days=TOKEN_TTL_DAYS_AFTER_END)
+
+
 async def ensure_token(db, booking: dict) -> str:
     """Booking lama (dibuat sebelum fitur ini) belum punya token — buatkan sekali."""
     token = booking.get("public_token")

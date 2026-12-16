@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile
 from pydantic import Field, field_validator
 
 from schemas import APIModel
@@ -279,14 +279,18 @@ async def preview_layout(code: str, body: PreviewIn, user=Depends(FIN)):
 
 # ------------------------------------------------------------------ aset gambar (logo/kop/ttd)
 @router.post("/doc-assets")
-async def upload_asset(file: UploadFile = File(...), user=Depends(SET)):
+async def upload_asset(file: UploadFile = File(...), role: str = Form(default=""), user=Depends(SET)):
     """Gambar dokumen ditulis lewat services/media_store (validasi MIME, batas ukuran, anti
     path-traversal — INV-MEDIA-03) dan tercatat di Media Library (`source="documents"`).
-    Aset lama (`filename` di uploads/docs) tetap terbaca oleh services/doc_layout.images."""
+    Aset lama (`filename` di uploads/docs) tetap terbaca oleh services/doc_layout.images.
+
+    S-04: `role` = logo | letterhead | watermark | signature | stamp (kosong/lain = `other`, privat).
+    Hanya logo yang tersaji publik; TTD/cap & lainnya lewat URL bertanda tangan."""
+    role = ml.norm_doc_role(role)
     ext = (Path(file.filename or "").suffix or "").lower()
     if ext not in (".png", ".jpg", ".jpeg", ".webp"):
         raise HTTPException(status_code=400, detail="Hanya gambar PNG/JPG/WEBP.")
-    data = await file.read()
+    data = await file.read(3 * 1024 * 1024 + 1)  # S-18: baca terbatas
     if len(data) > 3 * 1024 * 1024:
         raise HTTPException(status_code=400, detail="Ukuran gambar maksimal 3 MB.")
     db = get_db()
@@ -299,19 +303,24 @@ async def upload_asset(file: UploadFile = File(...), user=Depends(SET)):
         ms.remove(meta.get("storage_path") or "")
         ms.remove(meta.get("thumb_path") or "")
         raise HTTPException(status_code=400, detail="Hanya gambar PNG/JPG/WEBP.")
-    asset = await ml.register_asset(db, meta, user, source="documents")
+    asset = await ml.register_asset(db, meta, user, source="documents", extra={"doc_role": role})
     rec = {"id": new_id("dimg"), "media_id": asset["id"], "storage_path": meta["storage_path"],
            "storage_backend": meta["storage_backend"], "original": file.filename, "size": meta["size"],
-           "url": ml.public_doc(asset)["url"], "uploaded_by": user.get("email"), "created_at": now_iso()}
+           "role": role, "url": ml.public_doc(asset)["url"], "uploaded_by": user.get("email"),
+           "created_at": now_iso()}
     await db.doc_assets.insert_one(dict(rec))
     rec.pop("storage_path")
-    return safe_doc(rec)
+    await record(db, actor=user, action="create", entity_type="doc_asset", entity_id=rec["id"],
+                 summary=f"Unggah gambar dokumen ({role})")
+    return safe_doc({**rec, "url": await ml.doc_asset_url(db, rec)})
 
 
 @router.get("/doc-assets")
 async def list_assets(user=Depends(FIN)):
-    return safe_doc(await get_db().doc_assets.find({}, {"_id": 0, "storage_path": 0})
-                    .sort("created_at", -1).to_list(200))
+    db = get_db()
+    rows = await db.doc_assets.find({}, {"_id": 0, "storage_path": 0}).sort("created_at", -1).to_list(200)
+    # S-04: TTD/cap dll. tersaji hanya lewat URL bertanda tangan (dibuat saat dibaca pihak berhak).
+    return safe_doc([{**r, "url": await ml.doc_asset_url(db, r)} for r in rows])
 
 
 # ------------------------------------------------------------------ penomoran

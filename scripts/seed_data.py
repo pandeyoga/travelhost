@@ -523,15 +523,17 @@ async def run():
             d.update(extra)
         return d
 
+    # S-14 (audit 2026-12-16): siaran/kampanye WA hanya ke kontak ber-persetujuan promosi TERCATAT.
+    _consent = {"marketing_consent": True, "consent_at": now_iso(), "consent_source": "seed:form_website"}
     leads = [
         _lead("Budi Santoso", "08150001111", "budi@mail.com", "website", "new", ops_id, "Bali", 20, 10,
-              "Mau sewa Hiace untuk wisata keluarga", 0),
+              "Mau sewa Hiace untuk wisata keluarga", 0, dict(_consent)),
         _lead("PT Sinar Event", "08151002222", "event@sinar.id", "manual", "contacted", ops_id, "Yogyakarta", 6, 25,
               "Gathering kantor 25 orang", 12000000, {"contacted_at": now_iso()}),
         _lead("Rina Wedding Organizer", "08152003333", "rina@wo.id", "whatsapp", "quoted", ops_id, "Gunung Bromo", 3, 14,
-              "Antar-jemput tamu acara", 8500000, {"contacted_at": now_iso()}),
+              "Antar-jemput tamu acara", 8500000, {"contacted_at": now_iso(), **_consent}),
         _lead("Komunitas Goes Bandung", "08153004444", "goes@komunitas.id", "website", "negotiation", owner_id, "Dataran Tinggi Dieng", 1, 30,
-              "Trip komunitas sepeda, butuh 2 unit", 15000000, {"contacted_at": now_iso()}),
+              "Trip komunitas sepeda, butuh 2 unit", 15000000, {"contacted_at": now_iso(), **_consent}),
         _lead("CV Sentosa Wisata", "08154005555", "sales@sentosa.id", "manual", "won", ops_id, "Bandung", 12, 19,
               "Repeat order rombongan", 20000000,
               {"contacted_at": now_iso(), "won_at": now_iso(),
@@ -552,7 +554,7 @@ async def run():
          "text": "Sudah dihubungi via WA, menunggu konfirmasi tanggal.", "from_stage": None, "to_stage": None, "created_at": now_iso()},
     ])
 
-    _quoted = sum(1 for x in leads if x["stage"] == "quoted")
+    _quoted = sum(1 for x in leads if x["stage"] == "quoted" and x.get("marketing_consent"))
     await db.broadcasts.insert_one({"id": new_id("brd"), "title": "Promo Akhir Pekan",
         "message": "Diskon 10% untuk sewa Hiace Premio akhir pekan ini. Balas YA untuk penawaran.",
         "segment": {"stage": "quoted", "source": None}, "scheduled_at": None, "status": "draft",

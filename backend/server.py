@@ -75,6 +75,7 @@ from routers import (  # noqa: E402
     payroll,
     partners,
     subcharters,
+    governance,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
@@ -183,20 +184,42 @@ app.include_router(whatsapp.router)
 app.include_router(growth.router)
 app.include_router(campaigns.router)
 app.include_router(public.router)
+app.include_router(governance.router)  # S-14/S-16: hak subjek data, retensi, batas promo
 app.include_router(seo.router)  # CMS-02 SEO Toolkit: /api/sitemap.xml + /api/robots.txt
 
-# E3: POD (Proof of Delivery) lokal — sajikan file unggahan via /api/uploads (mount sebelum CORS).
+# E3: berkas unggahan lama via /api/uploads (mount sebelum CORS).
+# S-15 (audit 2026-12-16): dulu SELURUH folder uploads tersaji tanpa login (foto POD penumpang,
+# berkas media privat, gambar dokumen lama). Kini hanya folder PUBLIK yang di-mount statis;
+# foto POD lewat rute ber-login `GET /api/uploads/pod/{nama}` (routers/uploads_private.py).
 from pathlib import Path as _Path  # noqa: E402
 from starlette.staticfiles import StaticFiles  # noqa: E402
 _UPLOAD_DIR = _Path(os.environ.get("UPLOAD_DIR", str(_Path(__file__).parent / "uploads")))
 (_UPLOAD_DIR / "pod").mkdir(parents=True, exist_ok=True)
-app.mount("/api/uploads", StaticFiles(directory=str(_UPLOAD_DIR)), name="uploads")
+from routers import uploads_private  # noqa: E402
+app.include_router(uploads_private.router)
+for _pub in uploads_private.PUBLIC_UPLOAD_DIRS:  # cms (konten situs lama), spin360 (tur 360 armada)
+    (_UPLOAD_DIR / _pub).mkdir(parents=True, exist_ok=True)
+    app.mount(f"/api/uploads/{_pub}", StaticFiles(directory=str(_UPLOAD_DIR / _pub)), name=f"uploads-{_pub}")
+
+# S-13/S-17/S-18: IP audit dari proxy tepercaya, batas ukuran body, header keamanan, jejak audit
+# ekspor/baca massal/buat-ubah booking. Didaftarkan SEBELUM CORS → CORS tetap lapisan terluar.
+from services.http_guards import GuardMiddleware  # noqa: E402
+app.add_middleware(GuardMiddleware)
 
 # RC-08: wildcard origin '*' + allow_credentials=True TIDAK sah menurut spec CORS (browser
 # menolak kredensial dgn '*'). App memakai Bearer header (bukan cookie) → matikan credentials
 # saat origin '*' agar konfigurasi spec-compliant & tidak menyesatkan. Set CORS_ORIGINS ke
 # origin spesifik utk mengaktifkan credentials (JANGAN ubah REACT_APP_BACKEND_URL/MONGO_URL).
 _cors_origins = [o.strip() for o in os.environ.get("CORS_ORIGINS", "*").split(",") if o.strip()]
+# S-17: '*' tidak dipakai bila PUBLIC_SITE_URL diset — frontend produksi same-origin (`/api`), jadi
+# CORS hanya relevan utk origin situs itu sendiri. Paksa wildcard (mis. integrasi pihak ketiga):
+# CORS_ALLOW_ANY=1.
+_site = (os.environ.get("PUBLIC_SITE_URL") or "").strip().rstrip("/")
+if "*" in _cors_origins and _site.startswith(("http://", "https://")) and \
+        (os.environ.get("CORS_ALLOW_ANY") or "").strip() not in ("1", "true", "yes"):
+    from urllib.parse import urlsplit as _urlsplit
+    _u = _urlsplit(_site)
+    _cors_origins = [f"{_u.scheme}://{_u.netloc}"]
 _cors_allow_credentials = "*" not in _cors_origins
 app.add_middleware(
     CORSMiddleware,
@@ -223,7 +246,8 @@ async def _startup():
     db = get_db()
     try:
         await _ix(db.users.create_index("email", unique=True), "users.create_index 'email'")
-        await _ix(db.sessions.create_index("token", unique=True), "sessions.create_index 'token'")
+        from services import security_setup as _secs  # audit 2026-12-16: hash sesi, vault WA, peran aset dokumen
+        await _ix(_secs.ensure_indexes(db), "security_setup.ensure_indexes")
         await _ix(db.sessions.create_index("user_id"), "sessions.create_index 'user_id'")
         # RC-09: TTL index — sesi kedaluwarsa dibersihkan otomatis Mongo (field Date `expires_dt`).
         await _ix(db.sessions.create_index("expires_dt", expireAfterSeconds=0), "sessions.create_index 'expires_dt'")
@@ -465,6 +489,13 @@ async def _scheduler_loop():
                 logger.info("scheduler: %d konten di tempat sampah dibuang permanen", purged)
         except Exception as exc:  # noqa: BLE001
             logger.warning("scheduler trash purge error: %s", exc)
+        # S-14 — retensi data pribadi (GPS/event/notifikasi). DEFAULT NONAKTIF: tanpa aksi owner
+        # fungsi ini langsung kembali; bila aktif paling sering sekali sehari.
+        try:
+            from services.privacy import run_retention
+            await run_retention(db)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("scheduler retensi error: %s", exc)
         # FASE F3 — pekerja outbox konversi: kirim yang pending + retry yang jatuh tempo.
         # Tanpa ini konversi yang gagal sekali akan hilang selamanya (rugi diam-diam).
         try:

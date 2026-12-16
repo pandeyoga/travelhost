@@ -69,6 +69,12 @@ if [ ! -f "$ENV_FILE" ]; then
     CORS_ORIGINS="*"
   fi
   COMPOSE_FILE="docker-compose.yml"; [ "$PROXY_MODE" = "own" ] && COMPOSE_FILE="docker-compose.yml:docker-compose.tls.yml"
+  # S-09 (opsional): MONGO_AUTH=true → MongoDB dengan autentikasi sejak awal (volume baru).
+  MONGO_ROOT_USER=""; MONGO_ROOT_PASSWORD=""; MONGO_URL_LINE=""
+  if [ "${MONGO_AUTH:-false}" = "true" ]; then
+    MONGO_ROOT_USER="travel_admin"; MONGO_ROOT_PASSWORD="$(openssl rand -hex 24)"
+    MONGO_URL_LINE="MONGO_URL=mongodb://$MONGO_ROOT_USER:$MONGO_ROOT_PASSWORD@mongo:27017/?authSource=admin"
+  fi
   WA_PROFILE="wa"; [ "${WA_ENABLED:-true}" = "true" ] || WA_PROFILE=""
 
   say "Membuat deploy/.env"
@@ -91,6 +97,11 @@ OWNER_PASSWORD=${OWNER_PASSWORD:-$(openssl rand -base64 12 | tr -d '/+=' | cut -
 OWNER_NAME=${OWNER_NAME:-Pemilik}
 GPS_WEBHOOK_SECRET=$(openssl rand -hex 24)
 LEAD_ADS_WEBHOOK_SECRET=$(openssl rand -hex 24)
+SETTINGS_ENCRYPTION_KEY_B64=$(openssl rand -base64 32)
+MONGO_ROOT_USER=$MONGO_ROOT_USER
+MONGO_ROOT_PASSWORD=$MONGO_ROOT_PASSWORD
+$MONGO_URL_LINE
+TRUSTED_PROXY=
 OPENWA_API_KEY=$(openssl rand -hex 24)
 OPENWA_EXTRA_ARGS=
 GOOGLE_MAPS_API_KEY=
@@ -100,6 +111,8 @@ MEDIA_BACKEND=local
 EOF
 else
   say "deploy/.env sudah ada — dipakai apa adanya"
+  # S-09: kunci vault ditambahkan bila belum ada (kunci lama tak pernah diganti).
+  grep -q '^SETTINGS_ENCRYPTION_KEY_B64=.\+' "$ENV_FILE" || echo "SETTINGS_ENCRYPTION_KEY_B64=$(openssl rand -base64 32)" >> "$ENV_FILE"
 fi
 
 say "Susun Caddyfile"

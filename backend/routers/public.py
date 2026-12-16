@@ -263,7 +263,8 @@ async def public_company():
         lay = await db.document_layouts.find_one({"code": "__default__"}, {"_id": 0}) or {}
         fid = ((lay.get("layout") or {}).get("brand") or {}).get("logo_file_id")
         rec = await db.doc_assets.find_one({"id": fid}, {"_id": 0}) if fid else None
-        if rec and rec.get("url"):
+        # S-04: hanya aset berperan LOGO yang boleh tampil publik (bukan TTD/cap yang salah dipilih).
+        if rec and rec.get("url") and rec.get("role") == "logo":
             out["logo_url"] = rec["url"]
     return out
 
@@ -656,9 +657,11 @@ async def public_media(media_id: str, request: Request, thumb: int = Query(defau
     doc = await get_db().media_assets.find_one({"id": media_id, "deleted": {"$ne": True}}, {"_id": 0})
     if not doc:
         raise HTTPException(status_code=404, detail="Media tidak ditemukan")
-    from services.media_lib import PRIVATE_SOURCES as _PRIV, verify_signed
-    if doc.get("source") in _PRIV and not await verify_signed(get_db(), media_id, exp, sig):
-        # S-04: bukti transfer/pencairan hanya lewat URL bertanda tangan (dibuat utk pihak berhak).
+    from services.media_lib import is_private_media, verify_signed
+    private = is_private_media(doc)
+    if private and not await verify_signed(get_db(), media_id, exp, sig):
+        # S-04: bukti transfer/pencairan & gambar dokumen non-logo (TTD/cap) hanya lewat URL bertanda
+        # tangan (dibuat utk pihak berhak) — tanpa tanda tangan = 404.
         raise HTTPException(status_code=404, detail="Media tidak ditemukan")
     version = int(doc.get("version") or 1)
     want_thumb = bool(thumb and doc.get("thumb_path"))
@@ -668,8 +671,7 @@ async def public_media(media_id: str, request: Request, thumb: int = Query(defau
     path = (doc.get("thumb_path") if want_thumb else doc.get("storage_path")) or ""
     fresh = str(v or "").strip() == str(version)
     cache = "public, max-age=31536000, immutable" if fresh else "public, max-age=60, must-revalidate"
-    from services.media_lib import PRIVATE_SOURCES
-    if doc.get("source") in PRIVATE_SOURCES:  # bukti transfer: jangan disimpan cache bersama (A1-02)
+    if private:  # bukti transfer / TTD: jangan disimpan cache bersama (A1-02, S-04)
         cache = "private, no-store"
     base_headers = {"Cache-Control": cache, "ETag": etag, "Accept-Ranges": "bytes"}
     ctype_hint = doc.get("content_type") or "application/octet-stream"

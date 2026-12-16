@@ -8,6 +8,8 @@ import {
 } from "@/components/ui/dialog";
 import { StatusPill, PaymentPill } from "@/components/shared/StatusPill";
 import { formatCurrency, formatDateTime, formatQty } from "@/utils/formatters";
+import { useAuth } from "@/context/AuthContext";
+import CustomerPrivacyActions from "@/components/app/CustomerPrivacyActions";
 
 const STATUS_TONE = { confirmed: "info", ongoing: "warning", completed: "success", cancelled: "danger", draft: "neutral" };
 const QUO_TONE = { draft: "neutral", sent: "info", accepted: "success", rejected: "danger", expired: "warning", converted: "purple" };
@@ -39,6 +41,7 @@ function Empty({ text, testId }) {
 }
 
 export default function CustomerDetailDialog({ open, onOpenChange, customerId }) {
+  const { user } = useAuth();
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [tab, setTab] = useState("timeline");
@@ -82,6 +85,10 @@ export default function CustomerDetailDialog({ open, onOpenChange, customerId })
               {data.email ? <span className="inline-flex items-center gap-1.5"><Mail size={13} className="text-[#8E8E93]" /> {data.email}</span> : null}
               {data.city ? <span className="inline-flex items-center gap-1.5"><MapPin size={13} className="text-[#8E8E93]" /> {data.city}</span> : null}
             </div>
+
+            {user?.role === "owner" ? (
+              <CustomerPrivacyActions customerId={customerId} onAnonymized={() => onOpenChange(false)} />
+            ) : null}
 
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
               <Stat label="Booking" value={formatQty(stats.bookings_count)} />

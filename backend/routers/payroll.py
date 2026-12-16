@@ -136,6 +136,7 @@ async def update_payout(payout_id: str, body: PayoutUpdate, user=Depends(FIN)):
         raise HTTPException(status_code=404, detail="Payout tidak ditemukan")
     if doc.get("status") != "draft":
         raise HTTPException(status_code=400, detail="Hanya payout berstatus draft yang bisa diubah")
+    before = {k: doc.get(k) for k in ("bonuses", "deductions", "notes", "total")}
     updates = body.model_dump(exclude_unset=True)
     if "bonuses" in updates and updates["bonuses"] is not None:
         doc["bonuses"] = [{"label": b.get("label", ""), "amount": float(b.get("amount") or 0)} for b in updates["bonuses"]]
@@ -150,6 +151,11 @@ async def update_payout(payout_id: str, body: PayoutUpdate, user=Depends(FIN)):
         "gross": doc["gross"], "bonus_total": doc["bonus_total"],
         "deduction_total": doc["deduction_total"], "total": doc["total"], "updated_at": doc["updated_at"],
     }})
+    # S-13: ubah bonus/potongan payout (uang sopir) dulu tanpa jejak audit.
+    await record(db, actor=user, action="update", entity_type="driver_payout", entity_id=payout_id,
+                 before=before, after={k: doc.get(k) for k in ("bonuses", "deductions", "notes", "total")},
+                 summary=f"Ubah payout {payout_id}: total Rp {int(before.get('total') or 0):,} → "
+                         f"Rp {int(doc.get('total') or 0):,}")
     return safe_doc(doc)
 
 

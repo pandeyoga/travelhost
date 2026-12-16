@@ -36,8 +36,15 @@ DEFAULT_CONFIG = {
     "auto_reply_cooldown_hours": 12,
     "auto_reply_text": "Halo! Terima kasih telah menghubungi {company}. Pesan Anda kami terima dan akan segera dibalas tim kami. 🙏",
     "away_reply_text": "Terima kasih telah menghubungi {company}. Saat ini di luar jam operasional ({open}–{close}). Tim kami akan membalas pada jam kerja.",
-    "meta": {"phone_number_id": "", "access_token": "", "verify_token": "rahaza-wa-verify", "app_secret": "", "api_version": "v21.0"},
+    # S-17: tanpa verify_token bawaan di kode (dulu konstanta publik "rahaza-wa-verify" diterima selama
+    # pemilik belum menggantinya). Kosong = verifikasi webhook DITOLAK; dibuat acak saat Meta dipilih.
+    "meta": {"phone_number_id": "", "access_token": "", "verify_token": "", "app_secret": "", "api_version": "v21.0"},
 }
+
+# S-09: rahasia Meta Cloud disimpan TERENKRIPSI lewat services/secrets_vault (field `<nama>_enc`),
+# bukan plaintext di `settings.wa_config` (INV-SEC-01). Nilai plaintext hanya ada di memori.
+META_SECRET_FIELDS = ("access_token", "app_secret")
+LEGACY_VERIFY_TOKEN = "rahaza-wa-verify"  # nilai bawaan lama (publik di repo) — diganti saat startup
 
 DEFAULT_TEMPLATES = {
     "lead_ack": {"name": "Sambutan Lead", "language": "id", "category": "marketing",
@@ -305,15 +312,53 @@ def _parse_meta_envelope(payload):
 # ---------------------------------------------------------------------------
 # Config / templates
 # ---------------------------------------------------------------------------
-async def get_config(db):
+async def get_stored_config(db) -> dict:
+    """Nilai `settings.wa_config` APA ADANYA (rahasia tetap terenkripsi) — dipakai saat MENULIS."""
     s = await db.settings.find_one({"key": "wa_config"}, {"_id": 0})
+    return dict(s["value"]) if s and isinstance(s.get("value"), dict) else {}
+
+
+async def get_config(db):
+    """Konfigurasi siap pakai (rahasia didekripsi di memori). JANGAN ditulis balik ke DB."""
+    from services import secrets_vault as vault
+    stored = await get_stored_config(db)
     cfg = dict(DEFAULT_CONFIG)
-    if s and isinstance(s.get("value"), dict):
-        cfg.update(s["value"])
-        merged_meta = dict(DEFAULT_CONFIG["meta"])
-        merged_meta.update(s["value"].get("meta") or {})
-        cfg["meta"] = merged_meta
+    cfg.update(stored)
+    merged_meta = dict(DEFAULT_CONFIG["meta"])
+    raw_meta = dict(stored.get("meta") or {})
+    merged_meta.update({k: v for k, v in raw_meta.items() if not k.endswith(vault.ENC_SUFFIX)})
+    for f in META_SECRET_FIELDS:
+        if raw_meta.get(f + vault.ENC_SUFFIX):
+            merged_meta[f] = vault.read_secret(raw_meta, f)
+    cfg["meta"] = merged_meta
     return cfg
+
+
+async def migrate_meta_secrets(db) -> bool:
+    """S-09: pindahkan token/app_secret Meta plaintext lama ke vault (sekali, idempoten).
+    Tanpa kunci vault (`SETTINGS_ENCRYPTION_KEY_B64`) dibiarkan apa adanya (tetap berfungsi) +
+    peringatan di log — tidak pernah menghapus rahasia yang belum berhasil dienkripsi."""
+    from services import secrets_vault as vault
+    stored = await get_stored_config(db)
+    meta = dict(stored.get("meta") or {})
+    if meta.get("verify_token") == LEGACY_VERIFY_TOKEN:
+        # S-17: PATCH lama menyalin token bawaan publik ke DB — ganti dgn token acak (tampil di UI).
+        import secrets as _secrets
+        meta["verify_token"] = _secrets.token_urlsafe(18)
+        stored["meta"] = meta
+        await db.settings.update_one({"key": "wa_config"}, {"$set": {"value": stored}})
+        logger.info("wa_config: verify_token bawaan diganti token acak")
+    plain = {f: str(meta.get(f) or "").strip() for f in META_SECRET_FIELDS if str(meta.get(f) or "").strip()}
+    if not plain:
+        return False
+    if not vault.vault_ready():
+        logger.warning("wa_config: token Meta masih plaintext — set SETTINGS_ENCRYPTION_KEY_B64 agar "
+                       "dienkripsi otomatis (deploy/update.sh membuatnya bila belum ada)")
+        return False
+    stored["meta"] = vault.store_secrets(meta, plain, META_SECRET_FIELDS)
+    await db.settings.update_one({"key": "wa_config"}, {"$set": {"value": stored}})
+    logger.info("wa_config: %s rahasia Meta dipindah ke vault", len(plain))
+    return True
 
 
 async def get_templates(db):
@@ -589,7 +634,8 @@ async def handle_inbound(db, from_phone, text, *, name=None, provider_msg_id=Non
             lead_doc.update({
                 "source": "ads", "channel": "meta_ads", "ad_platform": "meta",
                 "ad_id": ad_ref.get("ad_id", ""), "ctwa_clid": ad_ref.get("ctwa_clid", ""),
-                "marketing_consent": True, "consent_at": now_iso(),
+                # S-14: mengirim pesan ke bisnis ≠ setuju dikirimi promosi (dulu diasumsikan True).
+                "marketing_consent": False, "consent_at": None,
                 "attribution": {"channel": "meta_ads",
                                 "first_touch": {"utm_source": "meta", "utm_medium": "paid",
                                                 "utm_content": ad_ref.get("ad_id", ""),
@@ -669,9 +715,9 @@ async def handle_inbound(db, from_phone, text, *, name=None, provider_msg_id=Non
 
 
 def verify_signature(app_secret, body_bytes, signature_header):
-    """Verifikasi X-Hub-Signature-256 (Meta). True bila cocok / tak ada secret (mock)."""
+    """Verifikasi X-Hub-Signature-256 (Meta). S-17: tanpa app_secret = DITOLAK (dulu diterima)."""
     if not app_secret:
-        return True
+        return False
     if not signature_header:
         return False
     expected = "sha256=" + hmac.new(app_secret.encode(), body_bytes, hashlib.sha256).hexdigest()

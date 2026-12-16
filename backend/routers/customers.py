@@ -48,6 +48,10 @@ async def create_customer(body: CustomerCreate, user=Depends(CUST)):
         "city": await city_or_400(db, body.city, field_label="Kota pelanggan"),
         "address": body.address or "", "total_trips": 0, "lifetime_value": 0.0,
         "notes": body.notes or "", "created_at": now_iso(),
+        # S-14: persetujuan promosi dicatat beserta waktu & sumber (bukti), tidak diasumsikan.
+        "marketing_consent": bool(body.marketing_consent),
+        "consent_at": now_iso() if body.marketing_consent else None,
+        "consent_source": f"admin:{user.get('email') or user.get('id')}" if body.marketing_consent else None,
     }
     try:
         await db.customers.insert_one(doc)
@@ -144,6 +148,13 @@ async def update_customer(customer_id: str, body: CustomerUpdate, user=Depends(C
                                          default=before.get("type"))
     if "city" in updates:
         updates["city"] = await city_or_400(db, updates["city"], field_label="Kota pelanggan")
+    if "marketing_consent" in updates:
+        if bool(updates["marketing_consent"]) == bool(before.get("marketing_consent")):
+            updates.pop("marketing_consent")  # tak berubah → bukti persetujuan lama dipertahankan
+        else:
+            on = bool(updates["marketing_consent"])
+            updates["consent_at"] = now_iso() if on else None
+            updates["consent_source"] = f"admin:{user.get('email') or user.get('id')}"
     if updates:
         try:
             await db.customers.update_one({"id": customer_id}, {"$set": updates})

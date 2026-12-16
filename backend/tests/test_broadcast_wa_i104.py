@@ -65,6 +65,8 @@ def test_lead(owner):
     r = owner.post(f"{API}/leads", json={
         "customer_name": "Penjaga INV-BC Lead", "phone": TEST_PHONE,
         "source": SEG_SOURCE, "stage": SEG_STAGE, "message": "Penjaga INV-BC",
+        # S-14 (audit 2026-12-16): siaran hanya ke kontak ber-persetujuan promosi tercatat.
+        "marketing_consent": True,
     }, timeout=30)
     assert r.status_code in (200, 201), f"buat lead gagal: {r.status_code} {r.text[:300]}"
     lead = r.json()

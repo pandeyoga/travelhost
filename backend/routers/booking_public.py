@@ -226,15 +226,30 @@ async def booking_submit(body: PublicBookingSubmit, request: Request):
     return {"status": "received", **result}
 
 
+# S-12: batas percobaan GAGAL per kode booking (lintas IP, persisten) — dulu hanya 12/menit per IP,
+# sehingga nomor WA pemilik satu kode bisa ditebak dari banyak IP.
+LOOKUP_CODE_FAIL_LIMIT = 10
+LOOKUP_CODE_FAIL_WINDOW = 3600.0
+
+
 @router.post("/lookup")
 async def booking_lookup(body: BookingLookupRequest, request: Request):
     """Tanpa akun: kode booking + nomor WhatsApp → tautan status ber-token."""
+    from services import ratelimit
     _guard(request, "booking-lookup", 12)
     db = get_db()
+    code_key = f"lookup-code:{str(body.code or '').strip().upper()[:20]}"
+    if await ratelimit.failure_count_db(db, code_key, LOOKUP_CODE_FAIL_WINDOW) >= LOOKUP_CODE_FAIL_LIMIT:
+        raise HTTPException(status_code=429, detail="Terlalu banyak percobaan untuk kode booking ini. "
+                                                    "Coba lagi nanti atau hubungi admin kami.")
     booking = await bp.find_by_code_phone(db, body.code, body.phone)
     if not booking:
+        await ratelimit.note_failure_db(db, code_key, LOOKUP_CODE_FAIL_WINDOW)
         raise HTTPException(status_code=404,
                             detail="Pesanan tidak ditemukan. Periksa kode booking & nomor WhatsApp.")
+    if bp.token_expired(booking):
+        raise HTTPException(status_code=404, detail="Masa akses online pesanan ini sudah berakhir — "
+                                                    "hubungi admin kami untuk salinan dokumen.")
     token = await bp.ensure_token(db, booking)
     return {"code": booking.get("code"), "token": token,
             "status": await bp.status_payload(db, booking)}
@@ -249,6 +264,8 @@ async def _booking_by_token(db, code: str, token: str) -> dict:
     expected = str((booking or {}).get("public_token") or "")
     if not booking or not expected or not hmac.compare_digest(tok.encode(), expected.encode()):
         raise HTTPException(status_code=404, detail="Tautan status pesanan tidak valid")
+    if bp.token_expired(booking):  # S-12: tautan status kedaluwarsa 30 hari setelah perjalanan
+        raise HTTPException(status_code=404, detail="Tautan status pesanan sudah kedaluwarsa")
     return booking
 
 
@@ -275,7 +292,9 @@ async def booking_proof(code: str, request: Request, token: str = Form(default="
         raise _400("Pesanan sudah dibatalkan — bukti pembayaran tidak bisa diunggah")
     if booking.get("status") == "pending":  # unit belum dikunci → belum ada yang perlu dibayar
         raise _400("Pesanan masih menunggu persetujuan tim kami — transfer DP setelah pesanan disetujui")
-    data = await image.read()
+    from services.http_guards import read_limited  # S-18: unggah publik dibaca terbatas
+    from services.media_store import MAX_IMAGE_BYTES
+    data = await read_limited(image, MAX_IMAGE_BYTES)
     try:
         proof = await bp.attach_proof(
             db, booking, data=data, content_type=image.content_type or "",

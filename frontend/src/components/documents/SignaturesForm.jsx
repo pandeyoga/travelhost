@@ -23,8 +23,8 @@ export default function SignaturesForm({ signatures, onChange }) {
               <div className="flex items-center justify-between rounded-[10px] border border-[#F2F2F5] px-3 py-2"><span className="text-[12.5px]">Nama dari penerbit dokumen</span><Switch checked={Boolean(s.auto_from_issuer)} onCheckedChange={(v) => set(i, { auto_from_issuer: v })} data-testid={`sig-auto-${i}`} /></div>
               <div className="flex items-center justify-between rounded-[10px] border border-[#F2F2F5] px-3 py-2"><span className="text-[12.5px]">Tampilkan cap perusahaan</span><Switch checked={Boolean(s.show_stamp)} onCheckedChange={(v) => set(i, { show_stamp: v })} data-testid={`sig-stamp-${i}`} /></div>
             </div>
-            <ImagePicker label="Spesimen tanda tangan" fileId={s.sign_file_id} onChange={(v) => set(i, { sign_file_id: v })} testId={`sig-sign-img-${i}`} />
-            <ImagePicker label="Gambar cap / stempel" fileId={s.stamp_file_id} onChange={(v) => set(i, { stamp_file_id: v })} testId={`sig-stamp-img-${i}`} />
+            <ImagePicker label="Spesimen tanda tangan" role="signature" fileId={s.sign_file_id} onChange={(v) => set(i, { sign_file_id: v })} testId={`sig-sign-img-${i}`} />
+            <ImagePicker label="Gambar cap / stempel" role="stamp" fileId={s.stamp_file_id} onChange={(v) => set(i, { stamp_file_id: v })} testId={`sig-stamp-img-${i}`} />
             <div className="sm:col-span-2 flex justify-end"><button className="secondary-button !h-8 !text-[#FF3B30]" onClick={() => onChange(list.filter((_, idx) => idx !== i))} data-testid={`sig-remove-${i}`}><Trash2 size={13} /> Hapus kolom</button></div>
           </div>
         ))}

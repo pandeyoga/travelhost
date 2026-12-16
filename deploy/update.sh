@@ -17,6 +17,12 @@ grep -q '^COMPOSE_PROJECT_NAME=' "$ENV_FILE" || printf '\nCOMPOSE_PROJECT_NAME=t
 grep -q '^OPENWA_API_KEY=.\+' "$ENV_FILE" || { echo "OPENWA_API_KEY=$(openssl rand -hex 24)" >> "$ENV_FILE"; }
 # R3-04: webhook Lead Ads publik wajib shared secret (tanpa secret → endpoint menolak 401).
 grep -q '^LEAD_ADS_WEBHOOK_SECRET=.\+' "$ENV_FILE" || { echo "LEAD_ADS_WEBHOOK_SECRET=$(openssl rand -hex 24)" >> "$ENV_FILE"; }
+# S-09: kunci vault kredensial integrasi. Hanya DITAMBAHKAN bila belum ada — kunci yang sudah ada TIDAK
+# pernah diganti (mengganti kunci = semua kredensial terenkripsi lama tak terbaca lagi).
+if ! grep -q '^SETTINGS_ENCRYPTION_KEY_B64=.\+' "$ENV_FILE"; then
+  echo "SETTINGS_ENCRYPTION_KEY_B64=$(openssl rand -base64 32)" >> "$ENV_FILE"
+  echo "Kunci vault SETTINGS_ENCRYPTION_KEY_B64 dibuat di deploy/.env — SIMPAN salinannya di tempat aman (tanpa kunci ini kredensial terenkripsi tidak bisa dipulihkan dari backup)."
+fi
 
 if [ "${1:-}" != "--no-pull" ]; then
   say "Backup cepat sebelum update"

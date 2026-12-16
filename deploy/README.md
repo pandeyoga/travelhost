@@ -102,3 +102,26 @@ Matikan WA: set `COMPOSE_PROFILES=` (kosong) di `.env` lalu `docker compose up -
     pemisahan situs publik vs subdomain ERP (Host header diteruskan apa adanya).
 - Port internal (8001, 8033, 27017) tidak dipublikasikan ke host → tidak bentrok dengan Mongo/backend SIPRO.
 - Paksa mode: `PROXY_MODE=own` (Caddy kita pegang 80/443) atau `PROXY_MODE=behind HTTP_PORT=8081`.
+
+## Keamanan (audit 2026-12-16)
+- **Kunci vault** `SETTINGS_ENCRYPTION_KEY_B64` (kredensial Meta/Google/WhatsApp terenkripsi) dibuat otomatis
+  oleh `install_vps.sh` / `update.sh` bila belum ada — kunci lama **tidak pernah** diganti. Simpan salinannya di
+  tempat aman: tanpa kunci ini kredensial terenkripsi di backup tidak bisa dipulihkan. Token WA Meta lama yang
+  masih polos dipindah ke vault otomatis saat backend start.
+- **Autentikasi MongoDB (opsional, tidak dipaksa).** Instalasi baru: `MONGO_AUTH=true bash deploy/install_vps.sh`
+  (user root acak + `MONGO_URL` ber-kredensial di `deploy/.env`). Instalasi lama (volume sudah berisi data):
+  1. `bash deploy/backup.sh`
+  2. `docker compose exec mongo mongosh admin --eval 'db.createUser({user:"travel_admin",pwd:"<sandi-acak>",roles:["root"]})'`
+  3. Tambahkan ke `deploy/.env`: `MONGO_ROOT_USER=travel_admin`, `MONGO_ROOT_PASSWORD=<sandi-acak>`,
+     `MONGO_URL=mongodb://travel_admin:<sandi-acak>@mongo:27017/?authSource=admin`
+  4. `docker compose up -d --force-recreate mongo backend` (mongod kini berjalan dengan `--auth`; `backup.sh`
+     otomatis memakai kredensial itu).
+- **IP klien.** Aplikasi tidak lagi mempercayai `X-Forwarded-For` kiriman klien. Di mode `own` IP diisi Caddy.
+  Di mode `behind` Caddy kita mempercayai proxy depan di jaringan privat (`trusted_proxies private_ranges`).
+  Bila ada proxy/CDN lain langsung di depan backend, set `TRUSTED_PROXY=<IP/CIDR,...>` (atau `private`).
+- **CORS.** Bila `PUBLIC_SITE_URL` diset, `CORS_ORIGINS=*` dipersempit ke origin situs itu (frontend produksi
+  same-origin). Paksa wildcard: `CORS_ALLOW_ANY=1`.
+- **Batas ukuran body**: Caddy 64 MB; aplikasi 10 MB (JSON) / 60 MB (unggahan) — `MAX_BODY_BYTES`,
+  `MAX_UPLOAD_BODY_BYTES`. Header keamanan (CSP dasar, `X-Frame-Options`, HSTS untuk domain) dipasang Caddy.
+- **Webhook WhatsApp Meta** wajib App Secret (tanda tangan `X-Hub-Signature-256`); verify token acak dibuat
+  otomatis saat provider Meta dipilih (lihat ERP › Integrasi API).

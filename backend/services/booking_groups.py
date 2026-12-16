@@ -524,7 +524,7 @@ async def list_groups(db, *, q: str = "", status: str = "", limit: int = 100, sk
     kids = await db.bookings.find({"group_id": {"$in": ids}}, {"_id": 0}).to_list(5000)
     pays = await db.group_payments.find({"group_id": {"$in": ids}, "kind": "receipt"},
                                         {"_id": 0, "group_id": 1, "kind": 1, "unapplied_amount": 1,
-                                         "withholding": 1}).to_list(5000)
+                                         "withholding": 1, "reversed_by_id": 1}).to_list(5000)
     by, pby = {}, {}
     for k in kids:
         by.setdefault(k["group_id"], []).append(k)

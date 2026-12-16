@@ -84,7 +84,9 @@ Berubah:
 `services/finance_automation.py`, `services/finance.py`, `services/availability.py`, `services/driver_fee_ledger.py`,
 `services/booking_cancel.py` (1 baris), `services/notifications.py` (1 kueri), `services/analytics.py`,
 `services/reports.py`, `services/subcharter.py`, `services/driver_report.py`, `services/payroll_report.py`,
-`services/trips.py` (2 baris). Baru: `services/customer_credits.py`, `scripts/migrate_money_ints.py`,
+`services/trips.py` (2 baris), FE `features/app/BookingGroupDetail.jsx` (tombol "Balik (salah catat)" + label/penanda
+pembalik; lint 0 warning). Kredit pelanggan, pembalik/penyesuaian fee, dan koreksi sopir booking selesai baru tersedia
+lewat API (UI menyusul). Baru: `services/customer_credits.py`, `scripts/migrate_money_ints.py`,
 `backend/tests/test_fix_keuangan2.py`. Tes lama diubah: `tests/test_flow_fixes.py::test_unpaid_cancellation_fee_is_not_marked_paid`
 (1 asersi: invoice denda belum dibayar kini `draft` + `issued_at`, bukan `sent` — perilaku yang diminta L-32).
 

@@ -21,7 +21,7 @@ import { formatCurrency, formatDateTime } from "@/utils/formatters";
 
 const METHODS = [{ v: "transfer", l: "Transfer" }, { v: "cash", l: "Tunai" }, { v: "qris", l: "QRIS" }];
 const LINE_TYPE = { dp: "DP", settlement: "pelunasan", realokasi: "realokasi", refund: "refund" };
-const KIND_LABEL = { receipt: "Penerimaan", refund: "Pengembalian", reallocation: "Realokasi antar-unit" };
+const KIND_LABEL = { receipt: "Penerimaan", refund: "Pengembalian", reallocation: "Realokasi antar-unit", reversal: "Pembalik salah catat" };
 const INV_KIND = [{ v: "dp", l: "DP grup" }, { v: "settlement", l: "Pelunasan" }, { v: "full", l: "Tagihan penuh" }];
 const newKey = () => (crypto?.randomUUID?.() || `grp-${Date.now()}-${Math.random()}`);
 const err = (e, fb) => toast.error(e?.response?.data?.detail || fb);
@@ -343,12 +343,19 @@ function PaymentRow({ g, p, reload }) {
     act(() => apiClient.post(`/booking-groups/${g.id}/unapplied/refund`, { group_payment_id: p.id, amount: Number(v), idempotency_key: newKey() }),
       "Titipan dikembalikan");
   };
+  // L-18: pembalik penerimaan salah catat (owner) — baris negatif berpasangan per unit + titipan.
+  const reverse = () => {
+    const reason = window.prompt("Alasan membalik penerimaan ini (salah catat). Semua alokasi unit & titipan dibalik:", "");
+    if (!reason || reason.trim().length < 3) return;
+    act(() => apiClient.post(`/booking-groups/${g.id}/payments/${p.id}/reverse`, { reason: reason.trim() }), "Penerimaan dibalik");
+  };
   return (
     <details className="px-3 py-2" data-testid={`group-payment-${p.id}`}>
       <summary className="flex cursor-pointer flex-wrap items-center justify-between gap-2 text-[12.5px]">
         <span>{formatDateTime(p.paid_at)} · {KIND_LABEL[p.kind] || p.kind} · {p.method}{p.note ? ` · ${p.note}` : ""}
           {p.state !== "applied" ? <span className="ml-1 status-pill tone-warning">{p.state === "needs_review" ? "perlu ditinjau" : p.state}</span> : null}
           {p.receipt_no ? <span className="ml-1 text-[#6B6B73]">· {p.receipt_no}</span> : null}
+          {p.reversed_by_id ? <span className="ml-1 status-pill tone-danger" title={p.reversal_reason || ""}>dibalik</span> : null}
           {p.stamp_duty_required ? <span className="ml-1 status-pill tone-warning" title="Perlu dikonfirmasi ke konsultan">wajib meterai</span> : null}
           {titip > 0 ? <span className="ml-1 status-pill tone-info">titipan {formatCurrency(titip)}</span> : null}
           {p.withholding ? <span className="ml-1 status-pill tone-neutral">PPh 23 {formatCurrency(p.withholding.amount)} ({p.withholding.status})</span> : null}
@@ -362,7 +369,7 @@ function PaymentRow({ g, p, reload }) {
           </div>
         ))}
       </div>
-      {p.kind === "receipt" && p.state === "applied" ? (
+      {p.kind === "receipt" && p.state === "applied" && !p.reversed_by_id ? (
         <div className="mt-2 flex flex-wrap gap-2 pl-3">
           <button className="secondary-button !h-7 !text-[12px]" onClick={() => openPdf(`/booking-groups/${g.id}/payments/${p.id}/receipt/pdf`)}
             data-testid={`gp-receipt-${p.id}`}><Receipt size={12} /> Kwitansi</button>
@@ -384,6 +391,8 @@ function PaymentRow({ g, p, reload }) {
                 { amount: p.withholding.amount, bukti_potong_no: no, status: "received" }), "Bukti potong dicatat");
             }}>Bukti potong diterima</button>
           ) : null}
+          <button className="secondary-button !h-7 !text-[12px]" onClick={reverse} data-testid={`gp-reverse-${p.id}`}
+            title="Owner: balik penerimaan yang salah catat">Balik (salah catat)</button>
         </div>
       ) : null}
     </details>

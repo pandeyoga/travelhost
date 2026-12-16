@@ -370,3 +370,12 @@ frontend components/documents/layoutDiff.js · docErrors.js  BARU — simpan lay
 frontend Inbox.jsx           status "Gagal" + tombol "Kirim ulang"
 tests/test_wa_docs_fixes_r3.py BARU — 21 test regresi ronde ini
 ```
+
+**Ronde 6 (2026-12-16) — kalender multi-hari**
+```
+services/schedule_share.py   overlap_filter() — SSOT "booking memakai unit di periode" (kalender, ekspor, share-link)
+routers/bookings.py          _period_query memakai overlap_filter
+frontend calendarCore.js     spanDayKeys, bucketByDay, segPrefix/segTitle, overlapsRange
+frontend CalendarMonthGrid · DayListPanel · DepartureCalendar · PublicSchedule   chip per hari + grup harian
+tests/test_calendar_multiday_r6.py BARU
+```

@@ -67,6 +67,61 @@ export const timeOfIso = (iso) => {
 export const startOfDay = (d) => { const x = new Date(d); x.setHours(0, 0, 0, 0); return x; };
 export const startOfWeek = (d) => { const x = startOfDay(d); const off = (x.getDay() + 6) % 7; x.setDate(x.getDate() - off); return x; };
 
+// --- Rentang multi-hari ------------------------------------------------------
+// Booking 20–23 Des tampil di SETIAP tanggal pemakaian (dulu hanya tanggal berangkat). Selesai tepat
+// 00.00 tidak menghitung hari itu. Dibatasi MAX_SPAN_DAYS agar data rusak tak membanjiri kalender.
+export const MAX_SPAN_DAYS = 62;
+export function spanDayKeys(startIso, endIso) {
+  const s = new Date(startIso);
+  if (Number.isNaN(s.getTime())) return [];
+  let e = new Date(endIso);
+  if (Number.isNaN(e.getTime()) || e <= s) e = s;
+  else if (e.getHours() === 0 && e.getMinutes() === 0 && e.getSeconds() === 0) e = new Date(e.getTime() - 1);
+  const out = [];
+  const cur = startOfDay(s);
+  const last = startOfDay(e).getTime();
+  while (cur.getTime() <= last && out.length < MAX_SPAN_DAYS) { out.push(dayKey(cur)); cur.setDate(cur.getDate() + 1); }
+  return out;
+}
+
+// Posisi hari dalam rentang: single (1 hari) | start (berangkat) | middle (sedang jalan) | end (kembali).
+const SEG_ORDER = { single: 0, start: 0, middle: 1, end: 2 };
+export function bucketByDay(events) {
+  const m = {};
+  events.forEach((e) => {
+    const keys = spanDayKeys(e.start_datetime, e.end_datetime);
+    keys.forEach((k, i) => {
+      const pos = keys.length === 1 ? "single" : i === 0 ? "start" : i === keys.length - 1 ? "end" : "middle";
+      (m[k] = m[k] || []).push({ ...e, _seg: { pos, day: i + 1, days: keys.length } });
+    });
+  });
+  Object.values(m).forEach((list) => list.sort((a, b) => (SEG_ORDER[a._seg.pos] - SEG_ORDER[b._seg.pos])
+    || (a.start_datetime || "").localeCompare(b.start_datetime || "")));
+  return m;
+}
+export const isDeparture = (e) => !e._seg || e._seg.pos === "single" || e._seg.pos === "start";
+// Teks pendek di depan nama pada chip kalender.
+export function segPrefix(e, lang = "id") {
+  const seg = e._seg || { pos: "single" };
+  if (seg.pos === "middle") return `${lang === "en" ? "D" : "H"}${seg.day}/${seg.days}`;
+  if (seg.pos === "end") return `${lang === "en" ? "to" : "s/d"} ${timeOfIso(e.end_datetime)}`;
+  return timeOfIso(e.start_datetime);
+}
+export function segTitle(e) {
+  const seg = e._seg || { pos: "single" };
+  if (seg.pos === "single") return "Berangkat";
+  if (seg.pos === "start") return `Berangkat · hari 1 dari ${seg.days}`;
+  if (seg.pos === "end") return `Kembali · hari ${seg.day} dari ${seg.days}`;
+  return `Sedang berjalan · hari ${seg.day} dari ${seg.days}`;
+}
+// Booking yang memakai unit di rentang [start, endExclusive) (Date) — untuk hitungan di header.
+export const overlapsRange = (e, start, endExcl) => {
+  const s = new Date(e.start_datetime).getTime();
+  const en = new Date(e.end_datetime).getTime();
+  if (Number.isNaN(s)) return false;
+  return s < endExcl.getTime() && (Number.isNaN(en) ? s : en) > start.getTime();
+};
+
 export function buildGrid(viewDate) {
   const first = new Date(viewDate.getFullYear(), viewDate.getMonth(), 1);
   const offset = (first.getDay() + 6) % 7;

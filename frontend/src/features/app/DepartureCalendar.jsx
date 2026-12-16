@@ -32,7 +32,7 @@ import DepartureDetailPanel from "@/components/app/calendar/DepartureDetailPanel
 import ScheduleShareDialog from "@/components/app/calendar/ScheduleShareDialog";
 import {
   STATUS_TONE, TONE_DOT, STATUS_LEGEND, VEHICLE_PALETTE, MONTHS, STATUS_FILTERS,
-  buildGrid, dayKey, dayKeyOfIso, packLanes, startOfDay, startOfWeek, weekLabelOf, ymOf,
+  buildGrid, bucketByDay, dayKey, overlapsRange, packLanes, startOfDay, startOfWeek, weekLabelOf, ymOf,
 } from "@/components/app/calendar/calendarCore";
 
 function Dot({ color }) {
@@ -192,19 +192,20 @@ export default function DepartureCalendar() {
     return true;
   }), [events, statusFilter, vehicleFilter, query, riskFilter, riskMap]);
 
-  const byDay = useMemo(() => {
-    const m = {};
-    filtered.forEach((e) => { const k = dayKeyOfIso(e.start_datetime); if (!k) return; (m[k] = m[k] || []).push(e); });
-    Object.values(m).forEach((list) => list.sort((a, b) => (a.start_datetime || "").localeCompare(b.start_datetime || "")));
-    return m;
-  }, [filtered]);
+  // Booking multi-hari muncul di SETIAP tanggal pemakaian unit (berangkat → sedang jalan → kembali).
+  const byDay = useMemo(() => bucketByDay(filtered), [filtered]);
 
   const cells = useMemo(() => buildGrid(viewDate), [viewDate]);
   const weekDays = useMemo(() => Array.from({ length: 7 }, (_, i) => {
     const d = new Date(range.start); d.setDate(range.start.getDate() + i); return d;
   }), [range.start]);
   const todayKey = dayKey(new Date());
-  const monthTotal = filtered.length;
+  // Hitungan header: booking unik yang memakai unit di bulan/minggu yang tampil (bukan per hari).
+  const monthTotal = useMemo(() => {
+    const s = view === "week" ? startOfDay(range.start) : new Date(viewDate.getFullYear(), viewDate.getMonth(), 1);
+    const e = view === "week" ? new Date(startOfDay(range.end).getTime() + 86400000) : new Date(viewDate.getFullYear(), viewDate.getMonth() + 1, 1);
+    return filtered.filter((ev) => overlapsRange(ev, s, e)).length;
+  }, [filtered, view, viewDate, range.start, range.end]);
 
   const week = useMemo(() => {
     if (view !== "week") return null;
@@ -341,7 +342,7 @@ export default function DepartureCalendar() {
           <button className="secondary-button" onClick={gotoToday} data-testid="dc-today">Hari ini</button>
           <Segmented value={view} onChange={(v) => { setView(v); backToDay(); }} testId="dc-view"
             options={[{ v: "month", l: "Bulan", icon: LayoutGrid }, { v: "week", l: "Minggu", icon: Columns3 }]} />
-          <span className="ml-1 hidden text-[12px] tabular-nums text-[#8E8E93] sm:inline" data-testid="dc-month-total">{monthTotal} keberangkatan</span>
+          <span className="ml-1 hidden text-[12px] tabular-nums text-[#8E8E93] sm:inline" data-testid="dc-month-total">{monthTotal} jadwal</span>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <CalendarExportPanel

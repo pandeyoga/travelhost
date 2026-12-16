@@ -2,8 +2,11 @@
 import { CalendarRange } from "lucide-react";
 import { RiskIcon } from "./RiskIndicators";
 import {
-  WEEKDAYS, dayKey, timeOfIso, severityStyleOf, CONFLICT_TYPES,
+  WEEKDAYS, dayKey, severityStyleOf, CONFLICT_TYPES, isDeparture, segPrefix, segTitle,
 } from "./calendarCore";
+
+// Sudut chip mengikuti posisi hari: sisi yang "bersambung" ke hari lain dibuat lurus.
+const SEG_RADIUS = { single: "rounded-md", start: "rounded-l-md rounded-r-none", middle: "rounded-none", end: "rounded-r-md rounded-l-none" };
 
 function Dot({ color }) {
   return <span className="inline-block h-2 w-2 shrink-0 rounded-full" style={{ background: color }} aria-hidden="true" />;
@@ -11,7 +14,7 @@ function Dot({ color }) {
 
 export default function CalendarMonthGrid({
   cells, viewDate, byDay, selectedDay, todayKey, colorMode, colorOf, riskOf,
-  onSelectDay, onOpenEvent, loading, total, riskHint = true,
+  onSelectDay, onOpenEvent, loading, total, riskHint = true, lang = "id",
 }) {
   if (loading) {
     return (
@@ -43,6 +46,7 @@ export default function CalendarMonthGrid({
           const isSel = dk === selectedDay;
           const list = byDay[dk] || [];
           const dayRisk = list.some((e) => riskOf(e));
+          const departing = list.filter(isDeparture).length;
           return (
             <button key={dk} type="button" onClick={() => onSelectDay(dk)} data-testid={`dc-cell-${dk}`}
               className={`flex min-h-[104px] flex-col rounded-xl border p-1.5 text-left transition ${isSel ? "border-[#007AFF] ring-1 ring-[#007AFF]" : "border-[#EFF0F2] hover:border-[#C7D6F5]"} ${inMonth ? "bg-white" : "bg-[#FAFAFB]"}`}>
@@ -50,7 +54,11 @@ export default function CalendarMonthGrid({
                 <span className={`grid h-6 min-w-6 place-items-center rounded-full px-1 text-[12px] font-semibold ${isToday ? "bg-[#007AFF] text-white" : inMonth ? "text-[#1C1C1E]" : "text-[#C7C7CC]"}`}>{cell.getDate()}</span>
                 <span className="flex items-center gap-1">
                   {dayRisk ? <span className="h-1.5 w-1.5 rounded-full bg-[#FF9500]" title="Ada jadwal yang perlu perhatian" /> : null}
-                  {list.length ? <span className="rounded-full bg-[#F1F2F6] px-1.5 text-[10px] font-bold tabular-nums text-[#6B6B73]">{list.length}</span> : null}
+                  {list.length ? (
+                    <span className="rounded-full bg-[#F1F2F6] px-1.5 text-[10px] font-bold tabular-nums text-[#6B6B73]"
+                      title={`${list.length} unit terpakai · ${departing} berangkat · ${list.length - departing} sedang jalan/kembali`}
+                      data-testid={`dc-cell-count-${dk}`}>{list.length}</span>
+                  ) : null}
                 </span>
               </div>
               <div className="flex flex-1 flex-col gap-1 overflow-hidden">
@@ -58,23 +66,24 @@ export default function CalendarMonthGrid({
                   const risk = riskOf(e);
                   const sv = risk ? severityStyleOf(risk.severity) : null;
                   const isConflict = Boolean(risk && risk.risk_types.some((t) => CONFLICT_TYPES.includes(t)));
+                  const pos = (e._seg && e._seg.pos) || "single";
                   return (
-                    <span key={e.id} role="button" tabIndex={0}
+                    <span key={e.id} role="button" tabIndex={0} data-seg={pos}
                       onClick={(ev) => { ev.stopPropagation(); onOpenEvent(dk, e.id); }}
                       onKeyDown={(ev) => { if (ev.key === "Enter") { ev.stopPropagation(); onOpenEvent(dk, e.id); } }}
                       data-testid={`dc-event-${e.id}`}
                       data-risk={risk ? risk.risk_types.join(",") : undefined}
                       data-severity={risk ? risk.severity : undefined}
                       data-conflict={isConflict ? "1" : undefined}
-                      title={`${e.code} · ${e.customer_name || ""} · ${e.vehicle_name || ""}${risk ? ` · ⚠ ${risk.risks.map((r) => r.label).join(", ")}` : ""}`}
-                      className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium text-[#1C1C1E] transition hover:brightness-95"
+                      title={`${e.code} · ${segTitle(e)} · ${e.customer_name || ""} · ${e.vehicle_name || ""}${risk ? ` · ⚠ ${risk.risks.map((r) => r.label).join(", ")}` : ""}`}
+                      className={`flex items-center gap-1 ${SEG_RADIUS[pos] || "rounded-md"} px-1.5 py-0.5 text-[10.5px] font-medium text-[#1C1C1E] transition hover:brightness-95`}
                       style={{
-                        background: sv ? sv.bg : "rgba(60,60,67,0.05)",
-                        borderLeft: `3px solid ${colorOf(e)}`,
+                        background: sv ? sv.bg : (pos === "middle" || pos === "end" ? "rgba(60,60,67,0.09)" : "rgba(60,60,67,0.05)"),
+                        borderLeft: pos === "middle" || pos === "end" ? `3px dashed ${colorOf(e)}` : `3px solid ${colorOf(e)}`,
                         boxShadow: sv ? `inset 0 0 0 1.5px ${sv.ring}` : undefined,
                       }}>
                       {risk ? <RiskIcon type={risk.risk_types[0]} size={9} color={sv.fg} /> : null}
-                      <span className="tabular-nums text-[#6B6B73]">{timeOfIso(e.start_datetime)}</span>
+                      <span className="shrink-0 tabular-nums text-[#6B6B73]">{segPrefix(e, lang)}</span>
                       <span className="truncate">{colorMode === "vehicle" ? (e.vehicle_name || e.customer_name) : (e.customer_name || e.code)}</span>
                     </span>
                   );
@@ -91,8 +100,13 @@ export default function CalendarMonthGrid({
           <p className="text-[12.5px] text-[#8E8E93]">Tidak ada keberangkatan pada periode / saringan ini.</p>
         </div>
       ) : null}
+      <p className="mt-2 text-center text-[11px] text-[#8E8E93]" data-testid="dc-seg-legend">
+        {lang === "en"
+          ? <>Multi-day trips appear on every date: <span className="font-semibold">time</span> = departure · <span className="font-semibold">D2/4</span> = day 2 of 4 · <span className="font-semibold">to time</span> = return day.</>
+          : <>Booking beberapa hari tampil di setiap tanggal: <span className="font-semibold">jam</span> = berangkat · <span className="font-semibold">H2/4</span> = hari ke-2 dari 4 (sedang jalan) · <span className="font-semibold">s/d jam</span> = hari kembali.</>}
+      </p>
       {riskHint ? (
-        <p className="mt-2 flex items-center justify-center gap-1.5 text-[11px] text-[#8E8E93]">
+        <p className="mt-1 flex items-center justify-center gap-1.5 text-[11px] text-[#8E8E93]">
           <Dot color="#FF9500" /> Titik jingga pada tanggal = ada jadwal yang perlu perhatian.
         </p>
       ) : null}

@@ -83,9 +83,10 @@ async def list_bookings(status: str = Query(default=None), vehicle_id: str = Que
 
 
 def _period_query(month=None, start=None, end=None) -> dict:
-    """Filter bulan/rentang menurut hari WIB (SSOT schedule_share.period_bounds). Dulu regex atas
-    string UTC: berangkat 1 Des 00.00–06.59 WIB (= 30 Nov UTC) masuk kalender November."""
-    from services.schedule_share import period_bounds
+    """Booking yang MEMAKAI unit di bulan/rentang (hari WIB, SSOT schedule_share.period_bounds):
+    mulai sebelum akhir periode DAN selesai setelah awal periode. Dulu hanya yang BERANGKAT di periode
+    — sewa 28 Nov–3 Des hilang dari kalender & ekspor Desember (permintaan klien 16-12-2026)."""
+    from services.schedule_share import overlap_filter, period_bounds
     if start and end:
         scope = {"type": "range", "start": start[:10], "end": end[:10]}
     elif month:
@@ -96,7 +97,7 @@ def _period_query(month=None, start=None, end=None) -> dict:
         lo, hi = period_bounds(scope)
     except ValueError:
         raise HTTPException(status_code=400, detail="Periode tidak valid (bulan YYYY-MM / tanggal YYYY-MM-DD)")
-    return {"start_datetime": {"$gte": lo.isoformat(), "$lt": hi.isoformat()}}
+    return overlap_filter(lo, hi)
 
 
 @router.get("/bookings/calendar")

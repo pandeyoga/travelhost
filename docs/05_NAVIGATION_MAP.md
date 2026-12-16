@@ -51,6 +51,10 @@
                        (ikut bulan kalender · klik tanggal = saring · opsi "Semua periode"; layar
                        < 640px = kartu). Klik baris/kartu/chip → dialog detail TANPA tombol aksi.
                        Tanpa tag pihak-3 (GTM/PostHog) & meta robots noindex.
+                       2026-12-16: booking multi-hari tampil di SETIAP tanggal pemakaian (chip: jam =
+                       berangkat · H2/4 = hari ke-2 dari 4 · "s/d jam" = kembali), sama dengan kalender ERP
+                       (`calendarCore.bucketByDay`); klik tanggal → daftar dikelompokkan Berangkat / Sedang
+                       dalam perjalanan / Kembali (testid dc-daylist-group-{dep|mid|ret}).
                        testid: public-schedule-page/info/title/period/total/search/vehicle ·
                        public-schedule-calendar/prev/next/today/month · dc-cell-{YYYY-MM-DD} ·
                        public-schedule-table-section/table-label · public-schedule-scope-{month|all} ·

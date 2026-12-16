@@ -645,3 +645,15 @@ POST/PATCH /api/quotations               item boleh negatif (diskon) asal total 
 POST /api/quotations/{id}/convert        item penawaran → booking.price_breakdown (invoice per item)
 # Semua tanggal dokumen (invoice/kwitansi/kalender/CSV hold) = WIB; penanda tangan = penerbit dokumen.
 ```
+
+## 12. KALENDER MULTI-HARI (2026-12-16, permintaan klien)
+```
+GET /api/bookings/calendar?month=YYYY-MM     booking yang MEMAKAI unit di bulan itu (beririsan: mulai < akhir
+GET /api/bookings/calendar/export ...         bulan WIB DAN selesai > awal bulan WIB), bukan hanya yang berangkat
+GET /api/public/schedule/{token}             di bulan itu. SSOT filter: services/schedule_share.overlap_filter
+                                             (booking tanpa jam selesai dinilai dari jam mulai). Sewa 28 Nov–3 Des
+                                             tampil di kalender/ekspor/share-link Desember; "jadwal mendatang"
+                                             memuat trip yang masih berjalan.
+Frontend: calendarCore.spanDayKeys/bucketByDay — chip di setiap tanggal (pos single|start|middle|end);
+selesai tepat 00.00 tidak menghitung hari itu; batas 62 hari per booking.
+```

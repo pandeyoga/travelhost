@@ -34,7 +34,7 @@ export default function Bookings() {
   const [completeBooking, setCompleteBooking] = useState(null);
   const [rejectBooking, setRejectBooking] = useState(null);
   const [busyId, setBusyId] = useState(null);
-  const [srcFilter, setSrcFilter] = useState("all"); // all | online | manual
+  const [srcFilter, setSrcFilter] = useState("all"); // all | online | manual | group
   const rows = Array.isArray(data) ? data : [];
   const canManage = user && (user.role === "owner" || user.role === "ops_admin");
   // Pesanan website (wizard + permintaan khusus) yang menunggu keputusan → panel inbox di atas
@@ -44,7 +44,8 @@ export default function Bookings() {
   const tableRows = rows
     .filter((r) => !(canManage && isOnlinePending(r)))
     .filter((r) => srcFilter === "all" ? true
-      : srcFilter === "online" ? isWebSource(r.source) : !isWebSource(r.source));
+      : srcFilter === "group" ? Boolean(r.group_id)
+        : srcFilter === "online" ? isWebSource(r.source) : !isWebSource(r.source));
 
   const sendInvoiceWa = async (r) => {
     setBusyId(r.id);
@@ -74,14 +75,14 @@ export default function Bookings() {
   // Header membungkus (flex-wrap) — di layar 390px tombol "Buat Booking" dulu terdorong ke x=395.
   const createBtn = canManage ? (
     <div className="flex flex-wrap gap-2">
-      <button className="secondary-button" onClick={() => setGroupOpen(true)} data-testid="booking-group-open"><Users size={14} /> Buat Rombongan</button>
+      <button className="secondary-button" onClick={() => setGroupOpen(true)} data-testid="booking-group-open"><Users size={14} /> Booking Multi-Unit</button>
       <button className="primary-button" onClick={() => setCreateOpen(true)} data-testid="booking-create-open"><Plus size={14} /> Buat Booking</button>
     </div>
   ) : null;
 
   const filterChips = (
     <div className="flex flex-wrap items-center gap-1.5" data-testid="booking-source-filter">
-      {[["all", "Semua"], ["online", "Online"], ["manual", "Manual"]].map(([k, l]) => (
+      {[["all", "Semua"], ["online", "Online"], ["manual", "Manual"], ["group", "Multi-unit"]].map(([k, l]) => (
         <button key={k} onClick={() => setSrcFilter(k)}
           className={`rounded-full border px-3 py-1 text-[12px] font-semibold transition-colors ${srcFilter === k ? "border-[#007AFF] bg-[#EAF2FF] text-[#0058CC]" : "border-[#E2E3E7] bg-white text-[#6B6B73] hover:border-[#B9D5FF]"}`}
           data-testid={`booking-filter-${k}`}>{l}</button>
@@ -109,12 +110,12 @@ export default function Bookings() {
       ) : tableRows.length === 0 ? (
         <div className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">{filterChips}{createBtn}</div>
-          <EmptyState title="Tidak ada booking pada filter ini" description="Ubah filter sumber (Semua / Online / Manual) untuk melihat booking lain." testId="bookings-filter-empty" />
+          <EmptyState title="Tidak ada booking pada filter ini" description="Ubah filter (Semua / Online / Manual / Multi-unit) untuk melihat booking lain." testId="bookings-filter-empty" />
         </div>
       ) : (
         <DataTable title="Booking & Trip" icon={CalendarRange} columns={columns} rows={tableRows}
           headClassName="flex-wrap" actions={toolbar} cardBreakpoint="wide"
-          renderCard={(r) => <BookingCard row={r} actions={canManage && hasRowActions(r) ? renderActions(r, false) : null} />}
+          renderCard={(r) => <BookingCard row={r} canManage={canManage} actions={canManage && hasRowActions(r) ? renderActions(r, false) : null} />}
           footer={`${formatQty(tableRows.length)} booking`} testId="bookings-table" />
       )}
       <BookingFormDialog open={createOpen} onOpenChange={setCreateOpen} onCreated={reload} />

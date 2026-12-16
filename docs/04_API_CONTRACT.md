@@ -691,3 +691,30 @@ GET /api/public/schedule/{token}             di bulan itu. SSOT filter: services
 Frontend: calendarCore.spanDayKeys/bucketByDay — chip di setiap tanggal (pos single|start|middle|end);
 selesai tepat 00.00 tidak menghitung hari itu; batas 62 hari per booking.
 ```
+
+## 13. BOOKING MULTI-UNIT SATU TRANSAKSI (2026-12-16, permintaan klien; desain audit R5)
+```
+POST /api/booking-groups                {customer_id, require_dp, note, idempotency_key, units[2..30]:
+                                         {vehicle_id, driver_id?, origin, destination, start_datetime,
+                                          end_datetime, base_price? (0 = tarif otomatis), add_ons?}}
+                                        → grup GRP-xxxx + N booking anak (hold bila require_dp; SATU
+                                          hold_expires_at). Saga semua-atau-tidak di bawah kunci armada lalu
+                                          sopir. Kunci sama → replay (200, grup yang sama); isi beda → 409.
+                                          Armada/sopir sama beririsan di dalam grup → 400. Satu WA per grup.
+POST /api/booking-groups/availability   {start_datetime, end_datetime} → {days, dp_percent, vehicles[]:
+                                          {vehicle_id, name, available, conflicts[], maintenance[], est_price, est_dp}}
+GET  /api/booking-groups?q&status       daftar + summary turunan
+GET  /api/booking-groups/{id}           grup + summary {status, total_amount, paid_amount, outstanding,
+                                          dp_required, dp_outstanding, …} + bookings[] + payments[]
+POST /api/booking-groups/{id}/payments/preview  {amount} → {lines[], unplaced}
+POST /api/booking-groups/{id}/payments  {amount, method, note, idempotency_key} → rencana DISIMPAN lalu
+                                          diterapkan (DP unit hold dulu, lalu unit berangkat paling awal);
+                                          melebihi sisa → 400; kunci sama → replay; gerbang DP GRUP:
+                                          semua unit hold dikonfirmasi serentak saat DP tiap unit terpenuhi.
+POST /api/booking-groups/{id}/cancel    {reason} → batal seluruh unit — hanya bila belum ada uang masuk
+                                          (grup berbayar: batal per unit dgn denda/refund)
+POST /api/bookings/group                (kompatibel E20) → memanggil create_group; + group_code
+POST /api/payments                      booking anak ber-group_code (belum batal) → 409 (bayar di grup)
+Akses: owner/ops_admin (marketing & sopir 403). Penyapu hold: grup yang sudah menerima uang dipertahankan
+utuh (tugas ops); grup tanpa uang dibatalkan seluruhnya dengan satu notifikasi/WA.
+```

@@ -7,7 +7,6 @@ Urutan rute: literal (/calendar, /availability) sebelum /{booking_id}.
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 
-from contextlib import AsyncExitStack
 from io import BytesIO
 from typing import Optional
 
@@ -256,116 +255,14 @@ async def create_booking(body: BookingCreate, user=Depends(MANAGER)):
 
 @router.post("/bookings/group")
 async def create_group_booking(body: GroupBookingCreate, user=Depends(MANAGER)):
-    """E20: buat booking ROMBONGAN — banyak unit serentak dan/atau beberapa leg/rute.
-    Tiap unit divalidasi ketersediaan (INV-4/INV-21/RC-07) + anti-bentrok ANTAR-unit dalam grup,
-    lalu jadi 1 booking anak (group_id sama). Semua-atau-tidak: validasi dulu, insert kemudian."""
-    db = get_db()
-    if not body.units:
-        raise HTTPException(status_code=400, detail="Minimal 1 unit/leg untuk rombongan")
-    customer = await db.customers.find_one({"id": body.customer_id}, {"_id": 0})
-    if not customer:
-        raise HTTPException(status_code=400, detail="Customer tidak ditemukan")
-    prepared = []
-    for idx, u in enumerate(body.units):
-        vehicle = await db.vehicles.find_one({"id": u.vehicle_id}, {"_id": 0})
-        if not vehicle:
-            raise HTTPException(status_code=400, detail=f"Unit #{idx + 1}: armada tidak ditemukan")
-        assert_vehicle_bookable(vehicle)  # R2-06
-        driver = None
-        if u.driver_id:
-            driver = await db.drivers.find_one({"id": u.driver_id}, {"_id": 0})
-            if not driver:
-                raise HTTPException(status_code=400, detail=f"Unit #{idx + 1}: driver tidak ditemukan")
-        s_dt, e_dt = parse_iso(u.start_datetime), parse_iso(u.end_datetime)
-        if not s_dt or not e_dt:
-            raise HTTPException(status_code=400, detail=f"Unit #{idx + 1}: format tanggal tidak valid")
-        if e_dt <= s_dt:
-            raise HTTPException(status_code=400, detail=f"Unit #{idx + 1}: tanggal selesai harus setelah mulai")
-        s_iso, e_iso = s_dt.isoformat(), e_dt.isoformat()
-        u_destination = await destination_or_400(db, u.destination,
-                                                 field_label=f"Unit #{idx + 1}: destinasi")
-        u_origin = await origin_or_400(db, u.origin, field_label=f"Unit #{idx + 1}: titik jemput")
-        conflicts = await find_conflicts(db, u.vehicle_id, s_iso, e_iso)
-        if conflicts:
-            codes = ", ".join(c.get("code", c.get("id")) for c in conflicts)
-            raise HTTPException(status_code=400, detail=f"Unit #{idx + 1} ({vehicle.get('name')}): bentrok booking aktif {codes}")
-        maint = await find_maintenance_conflicts(db, u.vehicle_id, s_iso, e_iso)
-        if maint:
-            titles = ", ".join((m.get("title") or m.get("type") or "perawatan") for m in maint)
-            raise HTTPException(status_code=400, detail=f"Unit #{idx + 1} ({vehicle.get('name')}): masa perawatan {titles}")
-        if u.driver_id:
-            dconf = await find_driver_conflicts(db, u.driver_id, s_iso, e_iso)
-            if dconf:
-                raise HTTPException(status_code=400, detail=f"Unit #{idx + 1}: driver bentrok {dconf[0].get('code')}")
-        add_ons = [a.model_dump() if hasattr(a, "model_dump") else dict(a) for a in (u.add_ons or [])]
-        base = money(u.base_price)
-        if base <= 0:
-            rules = await get_pricing_rules(db)
-            op = await db.settings.find_one({"key": "operational"}, {"_id": 0})
-            holidays = (op.get("value") or {}).get("holidays", []) if op else []
-            quote = compute_quote(rules, vehicle_type=vehicle.get("type"),
-                                  days=span_days(s_iso, e_iso),
-                                  when=s_iso, holidays=holidays, include_travel=True,
-                                  day_rate=vehicle.get("day_rate"))
-            base = money(quote["total"])
-        total = money(base + sum(float(a.get("amount", 0) or 0) for a in add_ons))
-        prepared.append({"u": u, "vehicle": vehicle, "driver": driver, "s_iso": s_iso, "e_iso": e_iso,
-                         "s_dt": s_dt, "e_dt": e_dt, "add_ons": add_ons, "base": base, "total": total,
-                         "destination": u_destination, "origin": u_origin})
-    # Anti-bentrok ANTAR-unit dalam grup (armada sama + waktu overlap) — belum ter-insert ke DB.
-    for i in range(len(prepared)):
-        for j in range(i + 1, len(prepared)):
-            a, b = prepared[i], prepared[j]
-            if a["u"].vehicle_id == b["u"].vehicle_id and a["s_dt"] < b["e_dt"] and b["s_dt"] < a["e_dt"]:
-                raise HTTPException(status_code=400, detail=f"Unit #{i + 1} & #{j + 1} memakai armada sama dgn waktu tumpang tindih")
-    group_id = new_id("grp")
-    n = len(prepared)
-    created, grand_total = [], 0
-    # RC-16 (anti-TOCTOU): kunci SEMUA armada berbeda dalam grup (urut → hindari deadlock),
-    # re-cek ketersediaan otoritatif DI DALAM kunci, lalu insert semua unit (all-or-nothing).
-    async with AsyncExitStack() as _locks:
-        for _vid in sorted({p["u"].vehicle_id for p in prepared}):
-            await _locks.enter_async_context(vehicle_lock(db, _vid))
-        for idx, p in enumerate(prepared):
-            conf = await find_conflicts(db, p["u"].vehicle_id, p["s_iso"], p["e_iso"])
-            if conf:
-                codes = ", ".join(c.get("code", c.get("id")) for c in conf)
-                raise HTTPException(status_code=400,
-                                    detail=f"Unit #{idx + 1} ({p['vehicle'].get('name')}): bentrok booking aktif {codes}")
-        for idx, p in enumerate(prepared):
-            status, hold_fields = "confirmed", {}
-            if body.require_dp:
-                status = "hold"
-                hold_fields = bf.hold_fields(total=p["total"], dp_percent=await get_dp_percent(db),
-                                             hold_hours=(await bf.get_flow(db)).get("approval_hold_hours") or 24,
-                                             rounding=(await get_pricing_rules(db)).get("rounding"))
-            doc = {
-                "id": new_id("bk"), "code": await _next_code(db),
-                "customer_id": body.customer_id, "vehicle_id": p["u"].vehicle_id, "driver_id": p["u"].driver_id,
-                "origin": p["origin"], "destination": p["destination"],
-                "start_datetime": p["s_iso"], "end_datetime": p["e_iso"],
-                "base_price": p["base"], "add_ons": p["add_ons"], "total_amount": p["total"], "paid_amount": 0,
-                "payment_status": "belum_bayar", "status": status,
-                "customer_name": customer.get("name"), "vehicle_name": p["vehicle"].get("name"),
-                "driver_name": p["driver"].get("name") if p["driver"] else None,
-                "notes": body.note or "", "created_at": now_iso(),
-                "group_id": group_id, "group_size": n, "group_index": idx + 1, **hold_fields,
-            }
-            await db.bookings.insert_one(doc)
-            created.append(safe_doc(doc))
-            grand_total += p["total"]
-    await record(db, actor=user, action="create", entity_type="booking", entity_id=group_id,
-                 summary=f"Buat rombongan {n} unit ({customer.get('name')}) — total Rp {grand_total:,}".replace(",", "."))
-    # Satu WA konfirmasi grup (lead child) bila bukan mode DP (hindari N pesan).
-    if not body.require_dp and created:
-        lead = created[0]
-        cust = await db.customers.find_one({"id": body.customer_id}, {"_id": 0, "phone": 1}) or {}
-        await bf.emit_booking_confirmed(db, lead, overrides={
-            "customer_name": customer.get("name"), "phone": cust.get("phone"),
-            "total_amount": float(grand_total), "vehicle_name": f"{n} unit (rombongan)"},
-            dedupe_key=f"booking.confirmed:group:{group_id}")
-    return {"group_id": group_id, "count": n, "grand_total": grand_total,
-            "require_dp": bool(body.require_dp), "bookings": created}
+    """E20 (kompatibel): kini memanggil SSOT services.booking_groups.create_group — grup GRP-xxxx,
+    idempoten, saga semua-atau-tidak, cek sopir dobel antar-unit, DP & batas hold bersama.
+    Bentuk respons lama dipertahankan (group_id, count, grand_total, require_dp, bookings)."""
+    from services.booking_groups import create_group
+    g = await create_group(get_db(), body, user)
+    return {"group_id": g["id"], "group_code": g["code"], "count": len(g["bookings"]),
+            "grand_total": g["summary"]["total_amount"], "require_dp": bool(g.get("require_dp")),
+            "bookings": g["bookings"], "group": g}
 
 
 @router.get("/bookings/destination-options")

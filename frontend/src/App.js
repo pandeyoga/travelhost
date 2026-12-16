@@ -8,6 +8,7 @@ import AppShell from "@/components/app/AppShell";
 import Login from "@/features/app/Login";
 import Dashboard from "@/features/app/Dashboard";
 import Bookings from "@/features/app/Bookings";
+import BookingGroupDetail from "@/features/app/BookingGroupDetail";
 import DepartureCalendar from "@/features/app/DepartureCalendar";
 import Dispatch from "@/features/app/Dispatch";
 import DriverWorkspace from "@/features/app/DriverWorkspace";
@@ -99,6 +100,8 @@ function App() {
               <Route index element={<Navigate to="/app/dashboard" replace />} />
               <Route path="dashboard" element={<Dashboard />} />
               <Route path="bookings" element={<RoleGuard section="bookings"><Bookings /></RoleGuard>} />
+              {/* Multi-unit (grup GRP-xxxx) — kelola uang/status grup = manajer (section finance). */}
+              <Route path="bookings/groups/:groupId" element={<RoleGuard section="finance"><BookingGroupDetail /></RoleGuard>} />
               <Route path="calendar" element={<RoleGuard section="calendar"><DepartureCalendar /></RoleGuard>} />
               <Route path="dispatch" element={<RoleGuard section="dispatch"><Dispatch /></RoleGuard>} />
               <Route path="driver-workspace" element={<RoleGuard section="driver-workspace"><DriverWorkspace /></RoleGuard>} />

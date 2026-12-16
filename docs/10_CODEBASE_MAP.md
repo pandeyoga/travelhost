@@ -396,3 +396,20 @@ services/trips.py            sync_trip_revenue() (R4-28); MAX_TRIP_KM (R4-22)
 services/xlsx_safe.py BARU   defuse_formulas(wb) — dipanggil sebelum setiap wb.save() ekspor (R4-30)
 services/campaigns.py · conversions.py   klaim atomik sebelum kirim (R4-20)
 ```
+
+**Ronde 6c (2026-12-16) — booking multi-unit satu transaksi (permintaan klien, desain audit R5)**
+```
+services/booking_groups.py BARU  create_group (saga + idempotensi + kunci armada→sopir), derive_group,
+                                 plan_allocation (DP dulu → berangkat paling awal), record_group_payment
+                                 (rencana disimpan → diterapkan via payments_core), evaluate_dp_gate (serentak),
+                                 cancel_group, availability_matrix, sweep (scheduler), groups_with_money
+services/payments_core.py BARU   record_payment(notify, promote, extra) — inti POST /payments dipindah ke sini
+routers/booking_groups.py BARU   /api/booking-groups[...]
+routers/bookings.py              POST /bookings/group = pembungkus create_group
+routers/payments.py              anak grup → 409
+services/notifications.py        penyapu hold sadar grup (grup ber-uang utuh; satu notifikasi/WA per grup)
+frontend GroupBookingDialog (tulis ulang) · features/app/BookingGroupDetail.jsx BARU · App.js rute
+         bookings/groups/:groupId · BookingListParts (GroupPill tertaut) · Bookings (filter Multi-unit)
+         · lib/bookingRules.canPay (anak grup → tidak)
+tests/test_booking_groups_r6.py BARU
+```

@@ -255,7 +255,21 @@ async def scan(db):
     # menunggu. Sumber kebenaran = koleksi payment_proofs.
     proof_waiting = set(await db.payment_proofs.distinct(
         "booking_id", {"booking_id": {"$in": [b["id"] for b in holds]}, "status": "pending"})) if holds else set()
+    # Multi-unit: grup = satu transaksi. Bila SALAH SATU unit grup sudah menerima uang, SEMUA unit hold grup
+    # dipertahankan (dulu unit tanpa uang disapu sendiri-sendiri → grup terpecah, R5-02).
+    from services.booking_groups import groups_with_money
+    paid_groups = await groups_with_money(db, [b.get("group_id") for b in holds if b.get("group_code")])
     for bk in holds:
+        if bk.get("group_code") and bk.get("group_id") in paid_groups:
+            created += await _upsert(db, f"hold-partial-dp-group:{bk['group_id']}", {
+                "type": "booking_hold_partial_dp",
+                "title": f"DP grup kurang & batas hold lewat: {bk.get('group_code')}",
+                "body": (f"{bk.get('customer_name')} — sebagian DP grup sudah masuk. Grup TIDAK dibatalkan "
+                         "otomatis: tagih sisa DP atau batalkan unit dengan refund/denda di halaman grup."),
+                "ref_type": "booking_group", "ref_id": bk["group_id"], "booking_id": bk["id"],
+                "scheduled_at": now_iso(), "target_role": "manager",
+            })
+            continue
         dp_amount = float(bk.get("dp_amount") or 0)
         if dp_amount <= 0:
             dp_amount = float(bk.get("total_amount", 0) or 0) * float(bk.get("dp_percent", 30) or 30) / 100.0
@@ -306,16 +320,22 @@ async def scan(db):
         from services.trips import release_booking_resources
         await release_booking_resources(db, bk)
         await apply_cancel_effects(db, bk, reason="Hold DP kedaluwarsa")
-        created += await _upsert(db, f"hold-expired:{bk['id']}", {
+        # Multi-unit: satu notifikasi & satu WA per GRUP (K-21), bukan per unit.
+        gkey = f"group:{bk['group_id']}" if bk.get("group_code") else bk["id"]
+        created += await _upsert(db, f"hold-expired:{gkey}", {
             "type": "booking_hold_expired",
-            "title": f"Hold kedaluwarsa: {bk.get('code')}",
-            "body": f"{bk.get('customer_name')} — DP tak masuk sebelum batas waktu; booking dibatalkan.",
+            "title": f"Hold kedaluwarsa: {bk.get('group_code') or bk.get('code')}",
+            "body": f"{bk.get('customer_name')} — DP tak masuk sebelum batas waktu; "
+                    + ("semua unit grup dibatalkan." if bk.get("group_code") else "booking dibatalkan."),
             "ref_type": "booking", "ref_id": bk["id"], "booking_id": bk["id"],
             "scheduled_at": now_iso(), "target_role": "manager",
         })
         await emit(db, "booking.hold_expired", {
-            "booking_id": bk["id"], "code": bk.get("code"), "customer_name": bk.get("customer_name"),
-            "phone": cust_phone.get(bk.get("customer_id")), "vehicle_name": bk.get("vehicle_name"),
+            "booking_id": bk["id"], "code": bk.get("group_code") or bk.get("code"),
+            "customer_name": bk.get("customer_name"),
+            "phone": cust_phone.get(bk.get("customer_id")),
+            "vehicle_name": (f"{bk.get('group_size')} unit ({bk.get('group_code')})" if bk.get("group_code")
+                             else bk.get("vehicle_name")),
         }, source="scheduler", ref_type="booking", ref_id=bk["id"],
-            dedupe_key=f"evt-hold-expired:{bk['id']}")
+            dedupe_key=f"evt-hold-expired:{gkey}")
     return created

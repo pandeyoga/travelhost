@@ -28,6 +28,7 @@ from routers import (  # noqa: E402
     automation,
     bookings,
     booking_admin,
+    booking_groups,
     booking_lifecycle,
     booking_public,
     pickup_points,
@@ -134,6 +135,7 @@ app.include_router(customers.router)
 app.include_router(booking_lifecycle.router)  # setujui / tolak / selesai + pratinjau harga
 app.include_router(booking_admin.router)    # verifikasi bukti DP + ACC permintaan web (ops)
 app.include_router(bookings.router)
+app.include_router(booking_groups.router)  # multi-unit satu transaksi (GRP-xxxx)
 app.include_router(pickup_points.router)    # master titik jemput (INV-REF-02 batch 2)
 app.include_router(booking_public.router)   # pemesanan online publik (cari > pesan > bayar DP)
 app.include_router(transfer_routes.router)  # rute antar-jemput bandara + tarif flat
@@ -300,6 +302,9 @@ async def _startup():
         # Pemesanan online publik: token halaman status + idempotensi submit + antrean bukti bayar.
         from services import booking_public as _bpub
         await _ix(_bpub.ensure_indexes(db), '_bpub.ensure_indexes db')
+        # Booking multi-unit (grup GRP-xxxx): kode/idempotensi unik, (group_id, group_index) unik.
+        from services import booking_groups as _bgrp
+        await _ix(_bgrp.ensure_indexes(db), '_bgrp.ensure_indexes db')
         # CMS-05/07/08 — siklus terbit konten, funnel ulasan, statistik konten.
         from services import content_publish as _cp
         from services import content_stats as _cst
@@ -408,8 +413,10 @@ async def _scheduler_loop():
                 logger.info("scheduler: %d notifikasi baru", created)
         except Exception as exc:  # jangan biarkan loop mati
             logger.warning("scheduler scan error: %s", exc)
+        from services.booking_groups import sweep as group_sweep
         for name, fn in (("sla", scan_sla), ("rfm", scan_rfm),
-                         ("sequences", seq_process), ("campaigns", cmp_process)):
+                         ("sequences", seq_process), ("campaigns", cmp_process),
+                         ("booking_groups", group_sweep)):
             try:
                 await fn(db)
             except Exception as exc:  # noqa: BLE001

@@ -136,7 +136,31 @@ class GroupBookingCreate(APIModel):
     customer_id: str = Field(min_length=1)
     note: Optional[str] = Field(default="", max_length=1000)
     require_dp: Optional[bool] = False
-    units: List[GroupUnit] = Field(min_length=1)
+    units: List[GroupUnit] = Field(min_length=1, max_length=30)
+    # Multi-unit (services.booking_groups): kunci idempoten dari formulir (dibuat saat dialog dibuka) →
+    # klik ganda / ulang jaringan = satu grup.
+    idempotency_key: Optional[str] = Field(default=None, max_length=64)
+
+
+class GroupPaymentCreate(APIModel):
+    """Satu transfer pelanggan untuk grup → dialokasikan DP-dulu ke unit (services.booking_groups)."""
+    amount: float = Field(gt=0, le=10_000_000_000)
+    method: Optional[str] = Field(default="transfer", max_length=20)
+    note: Optional[str] = Field(default="", max_length=400)
+    idempotency_key: Optional[str] = Field(default=None, max_length=64)
+
+
+class GroupPaymentPreview(APIModel):
+    amount: float = Field(gt=0, le=10_000_000_000)
+
+
+class GroupCancel(APIModel):
+    reason: Optional[str] = Field(default="", max_length=400)
+
+
+class GroupAvailabilityRequest(APIModel):
+    start_datetime: str = Field(min_length=10, max_length=40)
+    end_datetime: str = Field(min_length=10, max_length=40)
 
 
 class CancelBooking(APIModel):

@@ -32,16 +32,23 @@ ALLOW = {
     "driver.checkin": "pakai armada yang SUDAH ter-assign ke booking/trip; ownership-guarded; tak assign armada baru",
 }
 
+# Layanan yang menulis reservasi di luar router (dipindai utk REGISTRY; kunci `svc.<modul>.<fungsi>`).
+SERVICE_FILES = ("booking_groups",)
+
 # Jalur reservasi yang DIKETAHUI \u2014 harus tetap memegang lock ini (anchor anti-regresi).
+# Nilai boleh tuple: SEMUA lock di dalamnya wajib ada.
 REGISTRY = {
     "bookings.create_booking": "vehicle_lock",
-    "bookings.create_group_booking": "vehicle_lock",
+    # Multi-unit (2026-12-16): POST /bookings/group & /booking-groups \u2192 services.booking_groups.create_group
+    # (kunci armada LALU sopir, urut id; cek otoritatif di dalam kunci).
+    "svc.booking_groups.create_group": ("vehicle_lock", "driver_lock"),
     "bookings.confirm_booking": "vehicle_lock",
     "bookings.reschedule_booking": "vehicle_lock",
     "booking_lifecycle.approve_booking": "vehicle_lock",
     "bookings.update_booking": "driver_lock",
     "dispatch.assign_trip": "vehicle_lock",
-    "quotations.convert_quotation": "vehicle_lock",
+    # P1-2: convert dibungkus named_lock(quotation) \u2192 cek+tulis armada di _convert_quotation.
+    "quotations._convert_quotation": "vehicle_lock",
     "subcharters.create_subcharter": "vehicle_lock",
     "subcharters.update_subcharter": "vehicle_lock",
 }
@@ -93,6 +100,9 @@ def main() -> int:
                       f"Bungkus cek-final + tulis dgn `async with vehicle_lock(db, vehicle_id):`.")
             elif uses_dfinder and not has_anylock:
                 g.add(f"{key}: cek konflik driver TANPA lock \u2192 TOCTOU. Bungkus dgn vehicle_lock/driver_lock.")
+    for mod in SERVICE_FILES:
+        for name, _method, src in funcs(f"services/{mod}.py"):
+            seen[f"svc.{mod}.{name}"] = src
     # Registry regression
     for key, need in REGISTRY.items():
         g.bump()
@@ -100,8 +110,10 @@ def main() -> int:
         if src is None:
             g.add(f"REGISTRY: jalur reservasi '{key}' tak ditemukan (di-rename/dihapus?). "
                   f"Perbarui REGISTRY & pastikan penguncian tetap ada.")
-        elif (need + "(") not in src:
-            g.add(f"REGISTRY: '{key}' kehilangan `{need}` (REGRESI penguncian!). Kembalikan `{need}`.")
+            continue
+        for lock in (need if isinstance(need, tuple) else (need,)):
+            if (lock + "(") not in src:
+                g.add(f"REGISTRY: '{key}' kehilangan `{lock}` (REGRESI penguncian!). Kembalikan `{lock}`.")
     return g.finish()
 
 

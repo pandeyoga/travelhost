@@ -29,8 +29,8 @@ async def partner_ap(db, partner_id):
     ap_total = await _agg(db, "subcharters",
                           {"partner_id": partner_id, "status": {"$in": list(LIABLE_STATUSES)}}, "cost")
     ap_paid = await _agg(db, "partner_settlements", {"partner_id": partner_id}, "amount")
-    return {"ap_total": round(ap_total, 2), "ap_paid": round(ap_paid, 2),
-            "ap_outstanding": round(ap_total - ap_paid, 2)}
+    return {"ap_total": money(ap_total), "ap_paid": money(ap_paid),
+            "ap_outstanding": money(ap_total - ap_paid)}
 
 
 async def enrich_partner(db, partner):

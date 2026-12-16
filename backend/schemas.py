@@ -406,11 +406,47 @@ class PaymentCreate(APIModel):
     note: Optional[str] = Field(default="", max_length=1000)
     idempotency_key: Optional[str] = None  # anti double-submit: retry/klik-ganda dgn key sama → 1 pembayaran
     withholding_ref: Optional[str] = Field(default=None, max_length=80)  # L-23: nomor bukti potong (type=pph23)
+    # L-18 (sisa): lebih bayar → kelebihan dicatat sebagai KREDIT pelanggan (wajib eksplisit; tanpa ini tetap 400)
+    accept_overpay: Optional[bool] = False
 
 
 class PaymentReverse(APIModel):
     """L-18: pembalik pembayaran salah catat (posting negatif berpasangan)."""
     reason: str = Field(min_length=3, max_length=300)
+
+
+class CustomerCreditApply(APIModel):
+    """L-18: pakai kredit pelanggan (lebih bayar) untuk booking lain pelanggan yang sama."""
+    booking_id: str = Field(min_length=1, max_length=40)
+    amount: Optional[float] = Field(default=None, ge=0, le=10_000_000_000)  # kosong = sebanyak mungkin
+    idempotency_key: Optional[str] = Field(default=None, max_length=64)
+
+
+class CustomerCreditRefund(APIModel):
+    amount: Optional[float] = Field(default=None, ge=0, le=10_000_000_000)  # kosong = seluruh sisa
+    method: Optional[str] = Field(default="transfer", max_length=20)
+    note: Optional[str] = Field(default="", max_length=300)
+    idempotency_key: Optional[str] = Field(default=None, max_length=64)
+
+
+class DriverFeeAdjustment(APIModel):
+    """L-27: penyesuaian fee sopir (owner, alasan wajib). Positif = tambahan, negatif = potongan."""
+    driver_id: str = Field(min_length=1, max_length=40)
+    amount: float = Field(ge=-1_000_000_000, le=1_000_000_000)
+    reason: str = Field(min_length=3, max_length=300)
+    allow_negative: Optional[bool] = False  # potongan melebihi saldo tersedia (sopir berutang) — eksplisit
+
+
+class DriverFeeReverse(APIModel):
+    reason: str = Field(min_length=3, max_length=300)
+    allow_settled: Optional[bool] = False  # fee sudah dicairkan → saldo sopir minus (penyesuaian eksplisit)
+
+
+class CompletedDriverCorrection(APIModel):
+    """L-27: koreksi sopir booking yang SUDAH SELESAI — fee dipindah (balik sopir lama + entri sopir baru)."""
+    driver_id: str = Field(min_length=1, max_length=40)
+    reason: str = Field(min_length=3, max_length=300)
+    allow_settled: Optional[bool] = False
 
 
 class BillAdjustmentCreate(APIModel):

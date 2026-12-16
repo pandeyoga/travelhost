@@ -7,6 +7,8 @@ Agregasi read-only dari koleksi driver_payouts + expenses (gaji_driver) + paymen
 Export PDF (reportlab) + Excel (openpyxl).
 """
 from xml.sax.saxutils import escape
+
+from core_utils import money
 from io import BytesIO
 
 from reportlab.lib import colors
@@ -77,15 +79,15 @@ async def build(db, period=None) -> dict:
                 "driver_id": r["_id"], "driver_name": drv.get("name") or "(sopir terhapus)",
                 "trips": 0, "km": 0.0, "gross": 0.0, "bonus": 0.0, "deduction": 0.0,
                 "total": 0.0, "statuses": [], "ytd": 0.0})
-        row["fee"] = round(float(r["t"]), 2)
+        row["fee"] = money(float(r["t"]))
     for row in per_driver.values():
         row.setdefault("fee", 0.0)
-        row["total_sdm"] = round(row["total"] + row["fee"], 2)
+        row["total_sdm"] = money(row["total"] + row["fee"])
     driver_rows = sorted(per_driver.values(), key=lambda r: r["total_sdm"], reverse=True)
     for r in driver_rows:
         r["km"] = round(r["km"], 1)
         for k in ("gross", "bonus", "deduction", "total", "ytd"):
-            r[k] = round(r[k], 2)
+            r[k] = money(r[k])
 
     # Biaya SDM vs revenue (periode)
     payroll_cost_rows = await db.expenses.aggregate([
@@ -93,23 +95,23 @@ async def build(db, period=None) -> dict:
         {"$group": {"_id": wib_month_expr({"$ifNull": ["$created_at", ""]}),
                     "t": {"$sum": {"$ifNull": ["$amount", 0]}}}},
     ]).to_list(1000)
-    payroll_cost = round(sum(float(r["t"]) for r in payroll_cost_rows if r["_id"] == period), 2)
+    payroll_cost = money(sum(float(r["t"]) for r in payroll_cost_rows if r["_id"] == period))
     rev_rows = await db.payments.aggregate([
         {"$group": {"_id": wib_month_expr({"$ifNull": ["$paid_at", ""]}),
                     "t": {"$sum": {"$ifNull": ["$amount", 0]}}}},
     ]).to_list(1000)
-    revenue = round(sum(float(r["t"]) for r in rev_rows if r["_id"] == period), 2)
+    revenue = money(sum(float(r["t"]) for r in rev_rows if r["_id"] == period))
     ratio = round(payroll_cost / revenue * 100, 1) if revenue > 0 else 0.0
 
     return {
         "period": period,
         "count": len(in_period),
         "by_status": by_status,
-        "total_gross": round(tot_gross, 2),
-        "total_bonus": round(tot_bonus, 2),
-        "total_deduction": round(tot_ded, 2),
-        "total_net": round(tot_net, 2),
-        "total_fee": round(sum(r["fee"] for r in driver_rows), 2),
+        "total_gross": money(tot_gross),
+        "total_bonus": money(tot_bonus),
+        "total_deduction": money(tot_ded),
+        "total_net": money(tot_net),
+        "total_fee": money(sum(r["fee"] for r in driver_rows)),
         "per_driver": driver_rows,
         "sdm_vs_revenue": {"payroll_cost": payroll_cost, "revenue": revenue, "ratio_pct": ratio},
     }

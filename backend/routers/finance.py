@@ -15,7 +15,8 @@ from pymongo.errors import DuplicateKeyError
 from core_utils import money, new_id, now_iso, safe_doc
 from db import get_db
 from dependencies import require_role, require_section
-from schemas import ArWriteOff, BillAdjustmentCreate, CashOpeningUpdate, FinanceControlsUpdate, PaymentReverse
+from schemas import (ArWriteOff, BillAdjustmentCreate, CashOpeningUpdate, CustomerCreditApply, CustomerCreditRefund,
+                     FinanceControlsUpdate, PaymentReverse)
 from services.audit import record
 from services.finance import accounts_receivable, profit_loss, refresh_payment_status
 from services import finance_automation as fa
@@ -240,20 +241,34 @@ async def reverse_payment(payment_id: str, body: PaymentReverse, user=Depends(OW
         raise HTTPException(status_code=400, detail="Hanya pembayaran masuk yang bisa dibalik")
     if pay.get("reversed_by"):
         raise HTTPException(status_code=409, detail="Pembayaran ini sudah dibalik")
+    if pay.get("apply_state") == "pending":
+        raise HTTPException(status_code=409, detail="Pembayaran ini belum selesai dicatat — muat ulang sebentar lagi")
     if pay.get("group_payment_id"):
-        raise HTTPException(status_code=409, detail="Pembayaran grup tidak bisa dibalik per unit — hubungi owner/teknis")
+        raise HTTPException(status_code=409, detail=(  # L-18: pembalik grup = per PENERIMAAN (semua baris unit + titipan)
+            "Pembayaran grup tidak dibalik per unit — balik penerimaannya di halaman grup (Balik penerimaan)"))
+    if money(pay.get("credit_amount")) > 0:
+        raise HTTPException(status_code=409, detail=(
+            "Pembayaran ini membawa kredit pelanggan (lebih bayar) — kembalikan kreditnya dulu lewat Kredit pelanggan"))
     ts = now_iso()
     rev = {"id": new_id("pay"), "booking_id": pay["booking_id"], "amount": -amount, "type": "reversal",
            "method": pay.get("method"), "reverses": payment_id, "note": f"Pembalik: {body.reason.strip()}",
-           "recorded_by": user.get("id"), "paid_at": ts}
+           "recorded_by": user.get("id"), "paid_at": ts, "created_at": ts}
     if pay.get("cash_effect") in (False, "none"):
         rev["cash_effect"] = "none"
     try:
         await db.payments.insert_one(dict(rev))
     except DuplicateKeyError:
-        raise HTTPException(status_code=409, detail="Pembayaran ini sudah dibalik") from None
-    g = await db.bookings.find_one_and_update({"id": pay["booking_id"], "paid_amount": {"$gte": amount}},
-                                              {"$inc": {"paid_amount": -amount}}, return_document=ReturnDocument.AFTER)
+        # L-72: pembalik yang terputus (baris ada, terbayar belum dikurangi) dilanjutkan; selain itu sudah dibalik.
+        rev = await db.payments.find_one({"reverses": payment_id}, {"_id": 0}) or rev
+        if (await db.payments.find_one({"id": payment_id}, {"_id": 0, "reversed_by": 1}) or {}).get("reversed_by"):
+            raise HTTPException(status_code=409, detail="Pembayaran ini sudah dibalik") from None
+        ts = rev.get("paid_at") or ts
+    # L-72: terbayar dikurangi SEKALI (penanda `applied_payments`) — ulang setelah crash tidak mengurangi dua kali.
+    g = await db.bookings.find_one_and_update(
+        {"id": pay["booking_id"], "paid_amount": {"$gte": amount}, "applied_payments": {"$ne": rev["id"]}},
+        {"$inc": {"paid_amount": -amount}, "$push": {"applied_payments": rev["id"]}}, return_document=ReturnDocument.AFTER)
+    if not g:
+        g = await db.bookings.find_one({"id": pay["booking_id"], "applied_payments": rev["id"]}, {"_id": 0})
     if not g:
         await db.payments.delete_one({"id": rev["id"]})
         raise HTTPException(status_code=409, detail="Terbayar booking lebih kecil dari nominal ini (sudah direfund?) — tidak bisa dibalik")
@@ -261,7 +276,7 @@ async def reverse_payment(payment_id: str, body: PaymentReverse, user=Depends(OW
         "reversed_by": rev["id"], "reversed_at": ts, "reversal_reason": body.reason.strip()}})
     await refresh_payment_status(db, pay["booking_id"])
     from services.documents import sync_invoice_status
-    await sync_invoice_status(db, pay["booking_id"], keep_paid=False)
+    await sync_invoice_status(db, pay["booking_id"], keep_paid=False, payment_id=rev["id"])
     await record(db, actor=user, action="reverse", entity_type="payment", entity_id=payment_id, after=rev,
                  summary=f"Balik pembayaran Rp {amount:,} booking {g.get('code')}: {body.reason.strip()[:80]}".replace(",", "."))
     return safe_doc(rev)
@@ -302,6 +317,33 @@ async def add_bill_adjustment(booking_id: str, body: BillAdjustmentCreate, user=
                  summary=(f"Penyesuaian tagihan {g.get('code')}: {adj['label']} Rp {amount:,} → total "
                           f"Rp {money(g.get('total_amount')):,}").replace(",", "."))
     return safe_doc(await db.bookings.find_one({"id": booking_id}, {"_id": 0}))
+
+
+# ----------------------------------------------------------------- kredit pelanggan (L-18 sisa)
+@router.get("/finance/customer-credits")
+async def list_customer_credits(customer_id: str = Query(default=None, max_length=40), open: bool = Query(default=False),
+                                user=Depends(FIN)):
+    """Kredit pelanggan dari lebih bayar booking tunggal (+ riwayat pakai/kembali)."""
+    from services import customer_credits as cc
+    return await cc.list_credits(get_db(), customer_id=customer_id, open_only=open)
+
+
+@router.post("/finance/customer-credits/{credit_id}/apply")
+async def apply_customer_credit(credit_id: str, body: CustomerCreditApply, user=Depends(FIN)):
+    from services import customer_credits as cc
+    return await cc.apply_credit(get_db(), credit_id, body, user)
+
+
+@router.post("/finance/customer-credits/{credit_id}/refund")
+async def refund_customer_credit(credit_id: str, body: CustomerCreditRefund, user=Depends(FIN)):
+    """Kembalikan kredit (kas keluar). S-11: yang mengembalikan ≠ pencatat lebih bayar (kecuali owner)."""
+    from services import customer_credits as cc
+    db = get_db()
+    cr = await db.customer_credits.find_one({"id": credit_id, "kind": "overpay"}, {"_id": 0, "recorded_by": 1})
+    if not cr:
+        raise HTTPException(status_code=404, detail="Kredit pelanggan tidak ditemukan")
+    await fc.assert_segregation(db, user, cr.get("recorded_by"), "pengembalian kredit pelanggan")
+    return await cc.refund_credit(db, credit_id, body, user)
 
 
 @router.get("/finance/export")

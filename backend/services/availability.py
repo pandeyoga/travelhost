@@ -144,8 +144,18 @@ def overlaps(a_start, a_end, b_start, b_end) -> bool:
     return a_s < b_e and b_s < a_e
 
 
-async def find_conflicts(db, vehicle_id: str, start, end, exclude_id: Optional[str] = None) -> List[dict]:
-    """Kembalikan daftar booking aktif yang bentrok dengan rentang [start,end]."""
+SUBCHARTER_ACTIVE = ("requested", "confirmed")  # sinkron services.subcharter.ACTIVE_STATUSES
+
+
+async def find_conflicts(db, vehicle_id: str, start, end, exclude_id: Optional[str] = None,
+                         include_subcharters: bool = True) -> List[dict]:
+    """Kembalikan daftar booking aktif yang bentrok dengan rentang [start,end].
+
+    L-12/R2-05 (dua buku reservasi): unit MITRA juga direservasi lewat sub-charter (`subcharters.vehicle_id`).
+    Sub-charter aktif yang beririsan ikut dikembalikan (`conflict_kind="subcharter"`, `code` = SC-xxxx) — kecuali
+    sub-charter milik booking yang sedang dicek (`exclude_id`): itu reservasi yang sama (unit mitra yang
+    melayani booking itu). Semua penulis booking memanggil fungsi ini DI DALAM `vehicle_lock` — penulis
+    sub-charter memegang kunci yang sama, jadi kedua buku diserialkan per unit."""
     if not vehicle_id:
         return []
     query = {"vehicle_id": vehicle_id, "status": {"$in": list(ACTIVE_BOOKING_STATUSES)}}
@@ -158,6 +168,14 @@ async def find_conflicts(db, vehicle_id: str, start, end, exclude_id: Optional[s
             start, end, b["start_datetime"], b["end_datetime"]
         ):
             conflicts.append(b)
+    if include_subcharters:
+        sq = {"vehicle_id": vehicle_id, "status": {"$in": list(SUBCHARTER_ACTIVE)}}
+        if exclude_id:
+            sq["booking_id"] = {"$ne": exclude_id}
+        async for sc in db.subcharters.find(sq, {"_id": 0}):
+            if sc.get("start_datetime") and sc.get("end_datetime") and overlaps(
+                    start, end, sc["start_datetime"], sc["end_datetime"]):
+                conflicts.append({**sc, "conflict_kind": "subcharter"})
     return conflicts
 
 

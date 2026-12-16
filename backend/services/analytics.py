@@ -106,10 +106,10 @@ async def _kpis_for(db, s, e_excl):
     units = int(bk_rows[0]["units"]) if bk_rows else 0
     leads = await _count(db, "leads", _rmatch("created_at", s, e_excl))
     won = await _count(db, "leads", {**_rmatch("created_at", s, e_excl), "stage": "won"})
-    profit = round(revenue - expenses, 2)
+    profit = money(revenue - expenses)
     return {
-        "revenue": round(revenue, 2),
-        "expenses": round(expenses, 2),
+        "revenue": money(revenue),
+        "expenses": money(expenses),
         "profit": profit,
         "margin": round((profit / revenue * 100), 1) if revenue > 0 else 0.0,
         "bookings": bookings,
@@ -117,7 +117,7 @@ async def _kpis_for(db, s, e_excl):
         "leads": leads,
         "won": won,
         "conversion_rate": round((won / leads * 100), 1) if leads > 0 else 0.0,
-        "avg_booking_value": round((revenue / bookings), 2) if bookings > 0 else 0.0,
+        "avg_booking_value": money((revenue / bookings)) if bookings > 0 else 0.0,
     }
 
 
@@ -231,15 +231,15 @@ async def channels_roi(db, rng, spend_map=None):
     for ch in channels:
         r = by_src.get(ch, {"leads": 0, "won": 0, "estimated": 0.0, "revenue": 0, "paid": 0, "orders": set()})
         leads_n, won, orders = int(r["leads"]), int(r["won"]), len(r["orders"])
-        revenue = round(float(r["revenue"]), 2)
-        spend = round(float(spend_map.get(ch, 0) or 0), 2)
+        revenue = money(float(r["revenue"]))
+        spend = money(float(spend_map.get(ch, 0) or 0))
         out.append({
             "channel": ch, "label": _channel_label(ch),
             "leads": leads_n, "won": won, "orders": orders,
-            "revenue": revenue, "revenue_paid": round(float(r["paid"]), 2),
-            "estimated_value": round(float(r["estimated"]), 2), "spend": spend,
-            "cpl": round(spend / leads_n, 2) if (spend > 0 and leads_n > 0) else None,
-            "cac": round(spend / won, 2) if (spend > 0 and won > 0) else None,
+            "revenue": revenue, "revenue_paid": money(float(r["paid"])),
+            "estimated_value": money(float(r["estimated"])), "spend": spend,
+            "cpl": money(spend / leads_n) if (spend > 0 and leads_n > 0) else None,
+            "cac": money(spend / won) if (spend > 0 and won > 0) else None,
             "roas": round(revenue / spend, 2) if spend > 0 else None,
         })
         tot["leads"] += leads_n
@@ -252,10 +252,10 @@ async def channels_roi(db, rng, spend_map=None):
     out.sort(key=lambda x: (-x["leads"], x["channel"]))
     totals = {
         "leads": tot["leads"], "won": tot["won"], "orders": tot["orders"],
-        "revenue": round(tot["revenue"], 2), "revenue_paid": round(tot["paid"], 2),
-        "estimated_value": round(tot["estimated"], 2), "spend": round(tot["spend"], 2),
-        "cpl": round(tot["spend"] / tot["leads"], 2) if (tot["spend"] > 0 and tot["leads"] > 0) else None,
-        "cac": round(tot["spend"] / tot["won"], 2) if (tot["spend"] > 0 and tot["won"] > 0) else None,
+        "revenue": money(tot["revenue"]), "revenue_paid": money(tot["paid"]),
+        "estimated_value": money(tot["estimated"]), "spend": money(tot["spend"]),
+        "cpl": money(tot["spend"] / tot["leads"]) if (tot["spend"] > 0 and tot["leads"] > 0) else None,
+        "cac": money(tot["spend"] / tot["won"]) if (tot["spend"] > 0 and tot["won"] > 0) else None,
         "roas": round(tot["revenue"] / tot["spend"], 2) if tot["spend"] > 0 else None,
     }
     return {"range": rng, "channels": out, "totals": totals,
@@ -298,9 +298,9 @@ async def fleet_roi(db, rng):
     out = []
     for v in vehicles:
         vid = v["id"]
-        revenue = round(rev_by_veh.get(vid, 0.0), 2)
-        expenses = round(exp_by_veh.get(vid, 0.0), 2)
-        profit = round(revenue - expenses, 2)
+        revenue = money(rev_by_veh.get(vid, 0.0))
+        expenses = money(exp_by_veh.get(vid, 0.0))
+        profit = money(revenue - expenses)
         out.append({
             "vehicle_id": vid, "vehicle_name": v.get("name") or v.get("code"),
             "trips": cnt_by_veh.get(vid, 0), "distance_km": round(dist_by_veh.get(vid, 0.0), 1),
@@ -338,7 +338,7 @@ async def driver_performance(db, rng):
             "driver_id": d["id"], "driver_name": d.get("name"), "phone": d.get("phone"),
             "trips": trips, "completed": completed,
             "completion_rate": round((completed / trips * 100), 1) if trips > 0 else 0.0,
-            "revenue": round(float(r.get("revenue", 0) or 0), 2),
+            "revenue": money(float(r.get("revenue", 0) or 0)),
             "distance_km": round(float(r.get("distance_km", 0) or 0), 1),
         })
     out.sort(key=lambda x: (-x["trips"], -x["revenue"]))
@@ -375,7 +375,7 @@ async def ar_aging(db):
         except Exception:
             age = 0
         b = _age_bucket(age)
-        buckets[b]["amount"] = round(buckets[b]["amount"] + float(item.get("outstanding", 0) or 0), 2)
+        buckets[b]["amount"] = money(buckets[b]["amount"] + float(item.get("outstanding", 0) or 0))
         buckets[b]["count"] += 1
     rows = [buckets[b] for b in BUCKET_ORDER]
     return {"total_outstanding": ar["total_outstanding"], "count": ar["count"], "buckets": rows}
@@ -450,7 +450,8 @@ async def forecast(db, months_back=6, horizon=3, metric="revenue"):
             {"$group": {"_id": "$_id.m", "t": {"$sum": 1}}},
         ]).to_list(1000)
         by_m = {r["_id"]: float(r["t"]) for r in rows}
-    history = [{"month": k, "value": round(by_m.get(k, 0.0), 2)} for k in months]
+    rnd = money if metric == "revenue" else (lambda v: round(v, 2))  # L-70: uang = rupiah bulat
+    history = [{"month": k, "value": rnd(by_m.get(k, 0.0))} for k in months]
     series = [h["value"] for h in history]
     window = min(3, len([v for v in series if v > 0]) or 1)
     fc_keys = _next_months(months[-1], horizon)
@@ -458,7 +459,7 @@ async def forecast(db, months_back=6, horizon=3, metric="revenue"):
     work = list(series)
     for k in fc_keys:
         tail = [v for v in work[-window:]] if window > 0 else work[-1:]
-        pred = round(sum(tail) / len(tail), 2) if tail else 0.0
+        pred = rnd(sum(tail) / len(tail)) if tail else 0
         fc.append({"month": k, "value": pred})
         work.append(pred)
     return {"metric": metric, "method": "moving_average", "window": window,
@@ -500,7 +501,7 @@ async def set_marketing_spend(db, items, note=""):
         ch = (i.get("channel") or "").strip()
         if not ch:
             continue
-        clean.append({"channel": ch, "amount": round(float(i.get("amount", 0) or 0), 2)})
+        clean.append({"channel": ch, "amount": money(float(i.get("amount", 0) or 0))})
     value = {"items": clean, "note": note or "", "updated_at": now_iso()}
     await db.settings.update_one({"key": SPEND_KEY}, {"$set": {"key": SPEND_KEY, "value": value}}, upsert=True)
     return await get_marketing_spend(db)

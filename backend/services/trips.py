@@ -55,7 +55,7 @@ async def _recent(db, trips, limit=25):
             "origin": bk.get("origin"), "destination": bk.get("destination") or t.get("dest_name"),
             "status": t.get("status"), "start_at": t.get("start_at"), "end_at": t.get("end_at"),
             "distance_km": round(float(t.get("distance_km") or 0), 1), "distance_basis": t.get("distance_basis"),
-            "revenue": round(float(t.get("revenue") or 0), 2),
+            "revenue": money(float(t.get("revenue") or 0)),
             "vehicle_id": t.get("vehicle_id"), "vehicle_name": veh.get(t.get("vehicle_id")),
             "driver_id": t.get("driver_id"), "driver_name": drv.get(t.get("driver_id")),
         })
@@ -69,7 +69,7 @@ def _totals(trips):
         "total_trips": total, "completed": completed,
         "completion_rate": round(completed / total * 100, 1) if total else 0.0,
         "total_km": round(sum(float(t.get("distance_km") or 0) for t in trips), 1),
-        "total_revenue": round(sum(float(t.get("revenue") or 0) for t in trips), 2),
+        "total_revenue": money(sum(float(t.get("revenue") or 0) for t in trips)),
     }
 
 

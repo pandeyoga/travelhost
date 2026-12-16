@@ -22,6 +22,7 @@ import re
 from core_utils import money, new_id, now_iso, safe_doc
 from db import get_db
 from dependencies import require_role, require_section
+from schemas import DriverFeeAdjustment, DriverFeeReverse
 from schemas_ops import DriverBankAccount, WithdrawCreate, WithdrawReject
 from services import media_lib as ml
 from services import media_store as ms
@@ -156,6 +157,22 @@ async def _reserve_withdrawal(db, drv, body, amount, user):
     await record(db, actor=user, action="create", entity_type="driver_withdrawal", entity_id=doc["id"],
                  after=doc, summary=f"Pengajuan pencairan fee {drv.get('name')} Rp {int(amount):,}{note}".replace(",", "."))
     return safe_doc(doc)
+
+
+# ----------------------------------------------------------------- koreksi fee (L-27)
+@router.post("/driver/fees/adjustments")
+async def adjust_driver_fee(body: DriverFeeAdjustment, user=Depends(OWNER)):
+    """L-27: penyesuaian fee sopir (+ tambahan / − potongan) ber-alasan — entri baru, bukan edit DB."""
+    from services.driver_fee_ledger import adjust
+    return safe_doc(await adjust(get_db(), body, user))
+
+
+@router.post("/driver/fees/entries/{entry_id}/reverse")
+async def reverse_driver_fee(entry_id: str, body: DriverFeeReverse, user=Depends(OWNER)):
+    """L-27: pembalik entri fee (negatif berpasangan, unik per entri). Fee yang sudah dicairkan → 409 kecuali
+    `allow_settled` (saldo sopir minus, dipotong dari fee berikutnya)."""
+    from services.driver_fee_ledger import reverse_entry
+    return safe_doc(await reverse_entry(get_db(), entry_id, body, user))
 
 
 # ----------------------------------------------------------------- sisi FINANCE

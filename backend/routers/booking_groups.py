@@ -7,6 +7,7 @@
   POST /{id}/payments/preview · POST /{id}/payments         alokasi satu transfer (DP dulu; sisa → titipan)
   POST /{id}/unapplied/apply · /unapplied/refund            alokasikan / kembalikan titipan (H-04)
   PUT  /{id}/payments/{gpid}/withholding                    data potongan PPh 23 (H-05)
+  POST /{id}/payments/{gpid}/reverse                        pembalik penerimaan salah catat (owner, L-18)
   POST /{id}/payments/{gpid}/receipt (+ GET …/pdf, POST …/send-wa)  kwitansi per penerimaan (H-06)
   POST /{id}/invoices                                       invoice grup (H-07; PDF/kirim WA lewat /api/invoices/{id}/…)
   POST /{id}/cancel-units/preview · /cancel-units           batal sebagian: denda → realokasi → refund (H-10)
@@ -22,7 +23,7 @@ from fastapi.responses import Response
 
 from db import get_db
 from dependencies import require_role
-from schemas import (GroupAvailabilityRequest, GroupBookingCreate, GroupCancel, GroupCancelUnits, GroupInvoiceCreate,
+from schemas import (PaymentReverse, GroupAvailabilityRequest, GroupBookingCreate, GroupCancel, GroupCancelUnits, GroupInvoiceCreate,
                      GroupPaymentCreate, GroupPaymentPreview, GroupProofReject, GroupProofVerify, GroupReschedule,
                      GroupUnappliedApply, GroupUnappliedRefund, GroupWithholding)
 from services import booking_groups as grp
@@ -32,6 +33,7 @@ from services import group_public as gpub
 
 router = APIRouter(prefix="/api", tags=["booking-groups"])
 MANAGER = require_role("owner", "ops_admin")
+OWNER = require_role("owner")
 
 
 @router.post("/booking-groups")
@@ -85,6 +87,12 @@ async def refund_group_unapplied(group_id: str, body: GroupUnappliedRefund, user
 async def set_group_withholding(group_id: str, gpid: str, body: GroupWithholding, user=Depends(MANAGER)):
     from types import SimpleNamespace
     return await grp.update_withholding(get_db(), group_id, gpid, SimpleNamespace(withholding=body), user)
+
+
+@router.post("/booking-groups/{group_id}/payments/{gpid}/reverse")
+async def reverse_group_payment(group_id: str, gpid: str, body: PaymentReverse, user=Depends(OWNER)):
+    """L-18 (sisa): pembalik penerimaan grup salah catat — baris negatif berpasangan per unit + titipan."""
+    return await grp.reverse_group_payment(get_db(), group_id, gpid, body, user)
 
 
 @router.post("/booking-groups/{group_id}/payments/{gpid}/receipt")

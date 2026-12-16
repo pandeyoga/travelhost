@@ -463,7 +463,7 @@ def derive_group(group: dict, children: list, payments: list = None) -> dict:
     starts = [c.get("start_datetime") for c in active if c.get("start_datetime")]
     ends = [c.get("end_datetime") for c in active if c.get("end_datetime")]
     receipts = [p for p in payments or [] if p.get("kind", "receipt") == "receipt"]
-    wh = [p.get("withholding") or {} for p in receipts]
+    wh = [p.get("withholding") or {} for p in receipts if not p.get("reversed_by_id")]  # L-18: dibalik = tak ada
     return {
         "status": status, "status_counts": counts, "unit_count": len(children), "active_units": len(active),
         "total_amount": total, "paid_amount": paid_active, "retained_cancelled": retained,
@@ -770,6 +770,8 @@ async def apply_unapplied(db, gid: str, body, user) -> dict:
         gp = await _receipt_or_404(db, gid, body.group_payment_id)
         if any(a.get("key") == key for a in gp.get("applications") or []):
             return await group_detail(db, gid)
+        if gp.get("reversed_by_id"):
+            raise GroupError("Penerimaan ini sudah dibalik (salah catat)", status_code=409)
         if gp.get("state") != "applied":
             raise GroupError("Penerimaan ini belum selesai diterapkan — muat ulang", status_code=409)
         avail = money(gp.get("unapplied_amount"))
@@ -814,6 +816,8 @@ async def refund_unapplied(db, gid: str, body, user) -> dict:
                 await _finish_titipan_refund(db, prior)
                 return await group_detail(db, gid)
         gp = await _receipt_or_404(db, gid, body.group_payment_id)
+        if gp.get("reversed_by_id") or await db.group_payments.find_one({"kind": "reversal", "reverses_id": gp["id"]}, {"_id": 1}):
+            raise GroupError("Penerimaan ini sudah dibalik (salah catat)", status_code=409)
         avail = money(gp.get("unapplied_amount"))
         amount = money(body.amount) if getattr(body, "amount", None) else avail
         if amount <= 0 or amount > avail:
@@ -849,6 +853,95 @@ async def _finish_titipan_refund(db, ref: dict) -> None:
             raise GroupError("Titipan sudah berubah — pengembalian ditandai perlu ditinjau", status_code=409)
     await db.group_payments.update_one({"id": ref["id"], "state": "planned"},
                                        {"$set": {"state": "applied", "applied_at": now_iso()}})
+
+
+# ---------------------------------------------------------------- pembalik salah catat (L-18 sisa / NH-16)
+
+async def reverse_group_payment(db, gid: str, gpid: str, body, user) -> dict:
+    """Pembalik PENERIMAAN grup yang salah catat (owner, alasan wajib): `group_payments{kind=reversal,
+    reverses_id}` dengan baris NEGATIF persis per unit (berpasangan dengan baris asal, termasuk titipan yang
+    sudah dialokasikan kemudian) + titipan tersisa dibalik. Tanpa hapus/ubah baris lama; kwitansi lama
+    ditandai batal. Rencana disimpan dulu (planned) → baris idempoten (`gp:{rev}:{n}`) → titipan (CAS
+    ber-penanda) → applied; operasi terputus dilanjutkan klik ulang / penyapu.
+    Ditolak bila uang penerimaan itu sudah bergerak (titipan dikembalikan, unit dibatalkan/terbayar kurang)."""
+    reason = (getattr(body, "reason", "") or "").strip()
+    if len(reason) < 3:
+        raise GroupError("Alasan pembalik wajib diisi")
+    async with group_op(db, gid, "reverse"):
+        g = await group_or_404(db, gid)
+        require_finance_group(g)
+        gp = await _receipt_or_404(db, gid, gpid)
+        prior = await db.group_payments.find_one({"kind": "reversal", "reverses_id": gpid}, {"_id": 0})
+        if prior:  # klik ulang / lanjutan setelah crash
+            await _finish_group_reversal(db, g, prior, user)
+            return await group_detail(db, gid)
+        if gp.get("state") != "applied":
+            raise GroupError("Penerimaan ini belum selesai diterapkan — muat ulang", status_code=409)
+        if money(gp.get("titipan_refunded")) > 0:
+            raise GroupError("Sebagian titipan penerimaan ini sudah dikembalikan — pembalik otomatis ditolak "
+                             "(koreksi manual oleh owner)", status_code=409)
+        kids = {k["id"]: k for k in await _children(db, gid)}
+        need = {}
+        for ln in gp.get("plan") or []:
+            need[ln["booking_id"]] = need.get(ln["booking_id"], 0) + money(ln.get("amount"))
+        for bid, amt in need.items():
+            k = kids.get(bid) or {}
+            if k.get("status") == "cancelled":
+                raise GroupError(f"Unit {k.get('code') or bid} sudah dibatalkan — uangnya sudah diproses denda/realokasi; "
+                                 "pembalik otomatis ditolak", status_code=409)
+            if money(k.get("paid_amount")) < amt:
+                raise GroupError(f"Terbayar unit {k.get('code') or bid} kurang dari alokasi penerimaan ini — "
+                                 "uangnya sudah dipindah/dikembalikan", status_code=409)
+        ts = now_iso()
+        lines = [{"line_no": i + 1, "booking_id": ln["booking_id"], "code": ln.get("code"), "amount": -money(ln.get("amount")),
+                  "type": "reversal", "reverses_line": ln.get("line_no")} for i, ln in enumerate(gp.get("plan") or [])]
+        rev = {"id": new_id("gpy"), "group_id": gid, "group_code": g.get("code"), "kind": "reversal",
+               "reverses_id": gpid, "amount": -money(gp.get("amount")), "method": gp.get("method"),
+               "note": f"Pembalik penerimaan {rp(gp.get('amount'))}: {reason}"[:400], "reason": reason[:300],
+               "state": "planned", "plan": lines, "titipan_reversed": money(gp.get("unapplied_amount")),
+               "idempotency_key": None, "recorded_by": (user or {}).get("id"), "paid_at": ts,
+               "business_date": wib_date(ts), "recorded_at": ts, "created_at": ts, "event_at": ts}
+        try:
+            await db.group_payments.insert_one(dict(rev))
+        except DuplicateKeyError:
+            raise GroupError("Penerimaan ini sedang/sudah dibalik — muat ulang", status_code=409) from None
+        await _finish_group_reversal(db, g, rev, user)
+        await record(db, actor=user, action="reverse", entity_type="group_payment", entity_id=gpid,
+                     summary=f"Balik penerimaan grup {g.get('code')} {rp(gp.get('amount'))} ({len(lines)} baris unit"
+                             + (f", titipan {rp(rev['titipan_reversed'])}" if rev["titipan_reversed"] else "")
+                             + f"): {reason[:80]}")
+    return await group_detail(db, gid)
+
+
+async def _finish_group_reversal(db, g: dict, rev: dict, user) -> None:
+    from services.group_docs import sync_group_invoices
+    from services.payments_core import post_group_line
+    if rev.get("state") == "applied":
+        return
+    for ln in rev.get("plan") or []:
+        await post_group_line(
+            db, booking_id=ln["booking_id"], amount=ln["amount"], ptype="reversal", method=rev.get("method") or "transfer",
+            cash_effect="in", key=f"gp:{rev['id']}:{ln['line_no']}", user=user,
+            note=f"Pembalik baris {ln.get('reverses_line')} penerimaan grup {g.get('code')}: {rev.get('reason') or ''}",
+            extra={"group_id": g["id"], "group_payment_id": rev["id"], "line_no": ln["line_no"],
+                   "reverses_group_payment": rev["reverses_id"], "paid_at": rev.get("paid_at") or now_iso()})
+    tit = money(rev.get("titipan_reversed"))
+    if tit and not await db.group_payments.find_one({"id": rev["reverses_id"], "titipan_reversals": rev["id"]}, {"_id": 1}):
+        res = await db.group_payments.update_one(
+            {"id": rev["reverses_id"], "unapplied_amount": {"$gte": tit}, "titipan_reversals": {"$ne": rev["id"]}},
+            {"$inc": {"unapplied_amount": -tit, "titipan_reversed": tit}, "$push": {"titipan_reversals": rev["id"]}})
+        if not res.modified_count:
+            await db.group_payments.update_one({"id": rev["id"], "state": "planned"}, {"$set": {
+                "state": "needs_review", "error": "Titipan penerimaan asal sudah berubah"}})
+            raise GroupError("Titipan penerimaan asal sudah berubah — pembalik ditandai perlu ditinjau", status_code=409)
+    src = await db.group_payments.find_one({"id": rev["reverses_id"]}, {"_id": 0}) or {}
+    mark = {"reversed_by_id": rev["id"], "reversed_at": rev.get("created_at"), "reversal_reason": rev.get("reason")}
+    if src.get("receipt_no"):  # kwitansi lama ditandai batal dengan alasan (nomor tetap tersimpan)
+        mark.update({"receipt_voided_at": now_iso(), "receipt_void_reason": f"Pembalik salah catat: {rev.get('reason') or ''}"[:240]})
+    await db.group_payments.update_one({"id": rev["reverses_id"], "reversed_by_id": None}, {"$set": mark})
+    await db.group_payments.update_one({"id": rev["id"], "state": "planned"},
+                                       {"$set": {"state": "applied", "applied_at": now_iso()}})
+    await sync_group_invoices(db, g["id"], keep_paid=False)  # uangnya memang tidak pernah ada
 
 
 async def update_withholding(db, gid: str, gpid: str, body, user) -> dict:
@@ -1166,6 +1259,8 @@ async def sweep(db) -> dict:
                 elif cur and cur.get("kind") == "receipt":
                     await _apply(db, g, cur, {"id": "system", "name": "Penyapu grup"},
                                  notify=not cur.get("applications"))
+                elif cur and cur.get("kind") == "reversal":
+                    await _finish_group_reversal(db, g, cur, {"id": cur.get("recorded_by") or "system", "name": "Penyapu grup"})
             resumed += 1
         except HTTPException:
             pass  # sibuk / sudah ditandai needs_review
@@ -1213,6 +1308,8 @@ async def ensure_indexes(db) -> None:
                                          partialFilterExpression={"receipt_no": {"$type": "string"}})
     await db.group_payments.create_index([("group_id", 1), ("created_at", -1)])
     await db.group_payments.create_index([("state", 1), ("created_at", 1)])
+    await db.group_payments.create_index("reverses_id", unique=True, name="uniq_group_reversal",  # L-18: 1 pembalik/penerimaan
+                                         partialFilterExpression={"reverses_id": {"$type": "string"}})
     await db.group_ops.create_index("id", unique=True)
     await db.group_ops.create_index("idempotency_key", unique=True,
                                     partialFilterExpression={"idempotency_key": {"$type": "string"}})

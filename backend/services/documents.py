@@ -3,7 +3,9 @@ Angka selalu dari booking + payments (satu sumber), tampilan dari doc_layout, na
 """
 from datetime import datetime, timedelta, timezone
 
-from core_utils import money, now_iso
+from pymongo.errors import DuplicateKeyError
+
+from core_utils import money, new_id, now_iso
 from services import doc_layout as dl
 from services.geo import BUSINESS_TZ, parse_iso
 from services import doc_script as ds
@@ -363,7 +365,11 @@ def invoice_status_for(inv: dict, covered, *, keep_paid: bool = True) -> str:
     """L-32/R2-16: SATU aturan status invoice dari porsi bayar yang dialokasikan kepadanya (dulu sinkron
     per-pembayaran & sinkron massal punya aturan berbeda). Invoice LUNAS tidak diturunkan otomatis
     (E-09: refund pembatalan menghidupkan tagihan DP) kecuali `keep_paid=False` — dipakai pembalikan
-    pembayaran yang salah catat (L-18), karena uangnya memang tidak pernah ada."""
+    pembayaran yang salah catat (L-18), karena uangnya memang tidak pernah ada.
+
+    L-32 (sisa): `sent` = BENAR-BENAR terkirim (`sent_at`), terbit = `draft` + `issued_at`. Invoice yang turun
+    dari partial/paid kembali ke `sent` hanya bila pernah dikirim; invoice terbit yang belum pernah dikirim
+    kembali ke `draft`. Data lama tanpa `issued_at` (asal-usul tak diketahui) tetap `sent` (kompatibel)."""
     amount, cur = money(inv.get("amount") or 0), inv.get("status")
     covered = money(covered)
     if amount > 0 and covered >= amount:
@@ -372,18 +378,47 @@ def invoice_status_for(inv: dict, covered, *, keep_paid: bool = True) -> str:
         return "paid"
     if covered > 0:
         return "partial"
-    return cur if cur in ("draft", "sent") else "sent"
+    if cur in ("draft", "sent"):
+        return cur
+    return "sent" if inv.get("sent_at") or not inv.get("issued_at") else "draft"
 
 
-async def sync_invoice_status(db, booking_id: str, *, keep_paid: bool = True):
+async def record_allocation(db, inv: dict, covered=None, *, payment_id: str = None, source: str = "sync") -> int:
+    """L-32 (sisa): buku alokasi APPEND-ONLY `invoice_allocations` {invoice_id, payment_id, amount, seq} —
+    sumber `allocated_amount`. Setiap perubahan porsi bayar invoice ditulis sebagai ENTRI BARU (+alokasi,
+    −pembalik), tidak pernah meng-update entri lama. `covered` kosong = dihitung ulang dari basis terbayar
+    SAAT INI (dibaca tepat sebelum menulis → sinkron yang terlambat tidak menulis angka basi).
+    `(invoice_id, seq)` unik: dua sinkron bersamaan → satu menang, yang lain menghitung ulang (delta 0).
+    Return Σ alokasi invoice ini sesudahnya."""
+    fixed = covered is not None
+    for _ in range(6):
+        rows = await db.invoice_allocations.aggregate([
+            {"$match": {"invoice_id": inv["id"]}},
+            {"$group": {"_id": None, "t": {"$sum": "$amount"}, "n": {"$max": "$seq"}}}]).to_list(1)
+        cur, seq = (money(rows[0]["t"]), int(rows[0]["n"] or 0)) if rows else (0, 0)
+        target = money(covered) if fixed else invoice_paid_portion(inv, await paid_basis(db, inv))
+        delta = target - cur
+        if delta == 0:
+            return cur
+        entry = {"id": new_id("ial"), "invoice_id": inv["id"], "invoice_number": inv.get("number"),
+                 "booking_id": inv.get("booking_id"), "group_id": inv.get("group_id"), "payment_id": payment_id,
+                 "amount": delta, "kind": "allocation" if delta > 0 else "reversal", "seq": seq + 1,
+                 "balance_after": target, "source": source, "created_at": now_iso()}
+        try:
+            await db.invoice_allocations.insert_one(entry)
+            return target
+        except DuplicateKeyError:
+            continue
+    return cur
+
+
+async def sync_invoice_status(db, booking_id: str, *, keep_paid: bool = True, payment_id: str = None):
     """Setelah pembayaran: invoice booking → status dari `invoice_status_for` + alokasi eksplisit
-    (`allocated_amount` = porsi bayar yang menutup invoice ini, L-32)."""
-    booking = await db.bookings.find_one({"id": booking_id}, {"_id": 0, "paid_amount": 1})
-    if not booking:
+    (`allocated_amount` = Σ `invoice_allocations` invoice ini, L-32)."""
+    if not await db.bookings.find_one({"id": booking_id}, {"_id": 1}):
         return
-    paid = money(booking.get("paid_amount") or 0)
     async for inv in db.invoices.find({"booking_id": booking_id, "status": {"$nin": ["void"]}}, {"_id": 0}):
-        covered = invoice_paid_portion(inv, paid)
+        covered = await record_allocation(db, inv, payment_id=payment_id, source="payment" if payment_id else "sync")
         new = invoice_status_for(inv, covered, keep_paid=keep_paid)
         patch = {}
         if new != inv.get("status"):

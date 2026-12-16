@@ -36,7 +36,8 @@ async def _agg_sum(db, coll: str, match=None, field: str = "amount") -> float:
 
 
 async def sum_payments(db, booking_id: str) -> float:
-    return await _agg_sum(db, "payments", {"booking_id": booking_id})
+    # L-72: baris `pending` (ditulis sebelum `$inc`, belum berlaku) tidak dihitung.
+    return await _agg_sum(db, "payments", {"booking_id": booking_id, "apply_state": {"$ne": "pending"}})
 
 
 async def recompute_booking_payment(db, booking_id: str):
@@ -111,9 +112,9 @@ async def profit_loss(db, period=None) -> dict:
     for r in exp_rows:
         cat = r["_id"] if r["_id"] in EXPENSE_CATEGORIES else "other"
         by_cat[cat] += float(r["amount"])
-    expense_by_category = [{"category": c, "amount": round(v, 2)} for c, v in by_cat.items()]
+    expense_by_category = [{"category": c, "amount": money(v)} for c, v in by_cat.items()]
 
-    profit = round(revenue - expense_total, 2)
+    profit = money(revenue - expense_total)
     margin = round((profit / revenue * 100), 1) if revenue > 0 else 0.0
 
     # Laba-rugi per trip — batch Σ expenses per trip_id (hindari N+1). L-13/L-21: hanya trip SELESAI pada
@@ -133,14 +134,14 @@ async def profit_loss(db, period=None) -> dict:
         ex = exp_by_trip.get(t.get("id"), 0.0)
         by_trip.append({
             "trip_id": t.get("id"), "booking_id": t.get("booking_id"),
-            "dest_name": t.get("dest_name"), "revenue": round(rev, 2),
-            "expenses": round(ex, 2), "profit": round(rev - ex, 2),
+            "dest_name": t.get("dest_name"), "revenue": money(rev),
+            "expenses": money(ex), "profit": money(rev - ex),
         })
 
     return {
         "period": period,
-        "revenue": round(revenue, 2),
-        "expenses": round(expense_total, 2),
+        "revenue": money(revenue),
+        "expenses": money(expense_total),
         "profit": profit,
         "margin": margin,
         "expense_by_category": expense_by_category,
@@ -155,7 +156,7 @@ def cash_payments_match(rng: dict) -> dict:
       tidak dihitung;
     - refund (payment negatif) dihitung saat DITRANSFER (`refund_paid_at`, L-19); refund menunggu
       transfer belum mengurangi kas; refund lama tanpa `refund_status` tetap pada `paid_at`."""
-    return {"cash_effect": {"$nin": [False, "none"]}, "$or": [
+    return {"cash_effect": {"$nin": [False, "none"]}, "apply_state": {"$ne": "pending"}, "$or": [
         {"type": {"$ne": "refund"}, "paid_at": rng},
         {"type": "refund", "refund_status": None, "paid_at": rng},
         {"type": "refund", "refund_status": "paid", "refund_paid_at": rng},

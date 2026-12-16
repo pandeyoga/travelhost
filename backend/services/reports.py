@@ -7,6 +7,7 @@ utilisasi armada. Read-only (tidak menulis DB).
 import re
 from datetime import datetime, timezone
 
+from core_utils import money
 from services.finance import _agg_sum, accounts_receivable, EXPENSE_CATEGORIES
 from services.geo import business_month, month_range_wib, wib_month_expr
 from services.statuses import BOOKING_STATUSES, TXN_KEY_EXPR
@@ -55,7 +56,7 @@ async def summary(db, period=None) -> dict:
     # Biaya = pengeluaran + perawatan SELESAI (definisi sama dgn Keuangan → Laba-Rugi/pl_full).
     maint_by_m = await _maintenance_by_month(db)
     expense_total = await _agg_sum(db, "expenses", {"created_at": in_period}) + maint_by_m.get(period, 0.0)
-    profit_total = round(revenue_total - expense_total, 2)
+    profit_total = money(revenue_total - expense_total)
 
     ar = await accounts_receivable(db)
 
@@ -74,8 +75,8 @@ async def summary(db, period=None) -> dict:
     for k, v in maint_by_m.items():
         exp_by_m.setdefault(k, v)
     revenue_by_month = [
-        {"month": k, "revenue": round(rev_by_m.get(k, 0.0), 2), "expenses": round(exp_by_m.get(k, 0.0), 2),
-         "profit": round(rev_by_m.get(k, 0.0) - exp_by_m.get(k, 0.0), 2)}
+        {"month": k, "revenue": money(rev_by_m.get(k, 0.0)), "expenses": money(exp_by_m.get(k, 0.0)),
+         "profit": money(rev_by_m.get(k, 0.0) - exp_by_m.get(k, 0.0))}
         for k in months
     ]
 
@@ -111,7 +112,7 @@ async def summary(db, period=None) -> dict:
     for r in cat_rows:
         c = r["_id"] if r["_id"] in cat else "other"
         cat[c] += float(r["amount"])
-    expense_by_category = [{"category": c, "amount": round(v, 2)} for c, v in cat.items()]
+    expense_by_category = [{"category": c, "amount": money(v)} for c, v in cat.items()]
 
     # Top customer — sort + limit di DB (bukan muat 5000 lalu sort di Python).
     customers = await db.customers.find(
@@ -120,7 +121,7 @@ async def summary(db, period=None) -> dict:
     from services.growth import completed_txn_counts
     trips = await completed_txn_counts(db, [c.get("id") for c in customers])  # L-62: turunan
     top_customers = [
-        {"name": c.get("name"), "lifetime_value": round(float(c.get("lifetime_value", 0) or 0), 2),
+        {"name": c.get("name"), "lifetime_value": money(float(c.get("lifetime_value", 0) or 0)),
          "total_trips": trips.get(c.get("id"), 0)}
         for c in customers
     ]
@@ -139,8 +140,8 @@ async def summary(db, period=None) -> dict:
 
     return {
         "period": period,
-        "revenue_total": round(revenue_total, 2),
-        "expense_total": round(expense_total, 2),
+        "revenue_total": money(revenue_total),
+        "expense_total": money(expense_total),
         "profit_total": profit_total,
         "outstanding_ar": ar["total_outstanding"],
         "ar_count": ar["count"],

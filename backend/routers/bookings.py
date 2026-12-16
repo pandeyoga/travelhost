@@ -14,7 +14,7 @@ from typing import Optional
 from core_utils import money, new_id, now_iso, safe_doc
 from db import get_db
 from dependencies import require_role, require_section
-from schemas import BookingCreate, BookingReschedule, BookingUpdate, CancelBooking, GroupBookingCreate
+from schemas import BookingCreate, BookingReschedule, BookingUpdate, CancelBooking, CompletedDriverCorrection, GroupBookingCreate
 from services.availability import assert_vehicle_bookable, find_conflicts, find_driver_conflicts, find_maintenance_conflicts, vehicle_lock, driver_lock
 from services.rbac_scope import can_view_booking, scope_bookings_query
 from services.audit import record
@@ -31,6 +31,7 @@ from services import booking_search as bs
 router = APIRouter(prefix="/api", tags=["bookings"])
 # RBAC: mutasi booking hanya untuk manajemen (owner/ops_admin). Driver read-only.
 MANAGER = require_role("owner", "ops_admin")
+OWNER_ONLY = require_role("owner")  # L-27: koreksi sopir booking selesai (fee dipindah)
 # RBAC-SECT-01: permukaan BACA modul ini WAJIB lewat pintu section, bukan sekadar "sudah login".
 # Sebelum perbaikan ini `marketing_admin` mendapat HTTP 200 di seluruh GET di bawah (nama
 # pelanggan, nominal booking, telepon sopir, posisi GPS) padahal menunya memang tidak
@@ -334,7 +335,8 @@ async def update_booking(booking_id: str, body: BookingUpdate, user=Depends(MANA
         # menjalankan tugas).
         if closed:
             raise HTTPException(status_code=400, detail=(
-                "Booking selesai/dibatalkan — sopir tidak bisa diganti (trip & fee sopir sudah tercatat)"))
+                "Booking selesai/dibatalkan — sopir tidak bisa diganti di sini (trip & fee sopir sudah tercatat). "
+                "Owner: pakai Koreksi sopir booking selesai (fee ikut dipindah)"))
         if new_driver:
             driver = await db.drivers.find_one({"id": new_driver}, {"_id": 0})
             if not driver:
@@ -368,6 +370,32 @@ async def update_booking(booking_id: str, body: BookingUpdate, user=Depends(MANA
         await refresh_trip_route(db, booking_id, destination=route.get("destination"), origin=route.get("origin"))
     doc = await db.bookings.find_one({"id": booking_id}, {"_id": 0})
     return safe_doc(doc)
+
+
+@router.post("/bookings/{booking_id}/driver-correction")
+async def correct_completed_driver(booking_id: str, body: CompletedDriverCorrection, user=Depends(OWNER_ONLY)):
+    """L-27 (R2-18): koreksi sopir booking SELESAI (owner, alasan wajib). Fee trip dipindah lewat entri:
+    pembalik untuk sopir lama + entri baru untuk sopir baru (services.driver_fee_ledger). Fee yang sudah
+    dicairkan / trip yang sudah masuk payroll → 409 kecuali `allow_settled` (penyesuaian eksplisit)."""
+    from services.audit import record
+    from services.driver_fee_ledger import transfer_completed_trip_fee
+    db = get_db()
+    booking = await db.bookings.find_one({"id": booking_id}, {"_id": 0})
+    if not booking:
+        raise HTTPException(status_code=404, detail="Booking tidak ditemukan")
+    if booking.get("status") != "completed":
+        raise HTTPException(status_code=400, detail="Koreksi ini hanya untuk booking SELESAI — booking aktif diganti lewat Ubah booking")
+    driver = await db.drivers.find_one({"id": body.driver_id}, {"_id": 0})
+    if not driver:
+        raise HTTPException(status_code=400, detail="Driver tidak ditemukan")
+    if driver.get("archived"):
+        raise HTTPException(status_code=400, detail="Sopir ini sudah diarsipkan — pilih sopir lain")
+    out = await transfer_completed_trip_fee(db, booking, driver, body.reason.strip(), user,
+                                            allow_settled=bool(body.allow_settled))
+    await record(db, actor=user, action="driver_correction", entity_type="booking", entity_id=booking_id, after=out,
+                 summary=(f"Koreksi sopir booking selesai {booking.get('code')}: {booking.get('driver_name') or '-'} → "
+                          f"{driver.get('name')} ({len(out['moved'])} entri fee dipindah): {body.reason.strip()[:80]}"))
+    return {**out, "booking": safe_doc(await db.bookings.find_one({"id": booking_id}, {"_id": 0}))}
 
 
 # Konfirmasi manual hanya dari status "menunggu". Dulu tanpa guard: booking batal/selesai/

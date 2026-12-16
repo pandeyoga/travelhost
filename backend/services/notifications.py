@@ -185,8 +185,10 @@ async def scan(db):
 
     # 4) Invoice lewat tempo (status terkirim & jatuh tempo terlewati)
     now_iso_s = now.isoformat()
+    # L-32: invoice denda pembatalan kini lahir `draft` (terbit, belum terkirim) — tetap diingatkan seperti dulu.
     invoices = await db.invoices.find(
-        {"status": {"$in": ["sent", "partial"]}}, {"_id": 0}).to_list(3000)
+        {"$or": [{"status": {"$in": ["sent", "partial"]}}, {"status": "draft", "type": "cancellation_fee"}]},
+        {"_id": 0}).to_list(3000)
     # R2-01: tagihan booking batal tidak diingatkan (kecuali denda pembatalan yang memang terutang).
     dead = set(await db.bookings.distinct("id", {
         "id": {"$in": list({i.get("booking_id") for i in invoices if i.get("booking_id")})},

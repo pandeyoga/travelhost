@@ -5,6 +5,11 @@ Dipindah dari routers/payments.py agar pembayaran grup (services/booking_groups.
 yang sama (RC-01 `$inc` ber-$expr, idempotensi, sinkron invoice) TANPA efek per unit yang harus terjadi
 sekali per grup: WA `payment.recorded` (notify=False) & promosi DP per unit (promote=False → gerbang DP
 grup). Perilaku POST /payments tidak berubah.
+
+L-72 (crash-safe TANPA transaksi, pola `post_group_line`): baris `payments` ditulis DULU (`apply_state=pending`,
+kunci idempoten unik), lalu `paid_amount` di-`$inc` SEKALI ber-guard dengan penanda `bookings.applied_payments`;
+guard gagal → baris dikompensasi (dihapus — tak pernah berlaku). Replay (kunci sama) / penyapu `sweep_pending`
+menyelesaikan langkah yang terputus. Baris lama tanpa `apply_state` = sudah berlaku.
 """
 from fastapi import HTTPException
 from pymongo import ReturnDocument
@@ -67,13 +72,8 @@ async def _record(db, body, user, idem, *, notify: bool, promote: bool, extra: d
     if idem:
         prior = await db.payments.find_one({"idempotency_key": idem}, {"_id": 0})
         if prior:
-            if prior.get("booking_id") != body.booking_id:
-                raise HTTPException(status_code=409, detail="Kunci idempoten sudah dipakai untuk pembayaran lain")
-            if (money(prior.get("amount")) != amount or prior.get("type") != ptype
-                    or (prior.get("method") or "transfer") != pmethod):
-                raise HTTPException(status_code=422, detail="Kunci idempoten sama tetapi isi pembayaran berbeda")
-            await _repair_after_replay(db, prior, user, promote=promote)
-            return safe_doc(prior)
+            return await _replay(db, prior, body.booking_id, amount, ptype, pmethod, user,
+                                 notify=notify, promote=promote)
     # L-05/E-07: `penalty` hanya utk SISA DENDA booking yang sudah dibatalkan. Dulu denda "positif" ke
     # booking aktif menaikkan terbayar & bisa mempromosikan hold → confirmed tanpa DP. Biaya tambahan
     # booking aktif dicatat lewat Penyesuaian tagihan (POST /finance/bookings/{id}/adjustments).
@@ -95,72 +95,110 @@ async def _record(db, body, user, idem, *, notify: bool, promote: bool, extra: d
         fee_remaining = money(fee_inv.get("amount") or 0) - invoice_paid_portion(fee_inv, booking.get("paid_amount") or 0)
         if amount > fee_remaining:
             raise HTTPException(status_code=400, detail=f"Melebihi sisa denda (sisa Rp {max(fee_remaining, 0):,})".replace(",", "."))
-    # RC-01: cek-sisa + tambah paid_amount jadi SATU operasi ATOMIK (anti-TOCTOU/race).
-    # find_one_and_update dgn guard $expr: paid_amount + amount <= total_amount (+toleransi).
-    # MongoDB menjamin atomicity level-dokumen → request paralel di-serialize, tak bisa overpay.
-    # AFTER: kembalikan dokumen SETELAH $inc agar paid_amount hasil reservasi terbaca.
-    guard = {
-        "id": body.booking_id,
-        "status": {"$ne": "cancelled"},
-        "$expr": {"$lte": [
-            {"$add": [{"$ifNull": ["$paid_amount", 0]}, amount]},
-            {"$add": [{"$ifNull": ["$total_amount", 0]}, 0.01]},
-        ]},
-    }
-    if fee_remaining is not None:  # booking batal: CAS pada terbayar yang dibaca (sisa denda dihitung darinya)
-        guard = {"id": body.booking_id, "status": "cancelled", "paid_amount": booking.get("paid_amount")}
-    guarded = await db.bookings.find_one_and_update(
-        guard, {"$inc": {"paid_amount": amount}}, return_document=ReturnDocument.AFTER)
-    if not guarded:
-        # Guard gagal → melebihi sisa (atau status berubah di tengah balapan).
-        paid_now = await sum_payments(db, body.booking_id)
-        remaining = max(money(booking.get("total_amount", 0)) - int(round(paid_now)), 0)
-        raise HTTPException(
-            status_code=400,
-            detail=f"Pembayaran melebihi sisa tagihan (sisa Rp {remaining:,})".replace(",", "."),
-        )
+    # L-18 (sisa): LEBIH BAYAR booking tunggal → kelebihan menjadi KREDIT pelanggan (services.customer_credits)
+    # bila dikonfirmasi eksplisit (`accept_overpay`); tanpa konfirmasi tetap 400 (cegah salah ketik nominal).
+    received, credit = amount, 0
+    if (getattr(body, "accept_overpay", False) and fee_remaining is None and ptype not in NON_CASH_TYPES):
+        room = money(booking.get("total_amount")) - money(booking.get("paid_amount"))
+        if amount > room:
+            if room <= 0:
+                raise HTTPException(status_code=400, detail="Booking sudah lunas — tidak ada tagihan yang bisa dibayar")
+            if not booking.get("customer_id"):
+                raise HTTPException(status_code=400, detail="Booking tanpa data pelanggan — kelebihan bayar tidak bisa dicatat sebagai kredit")
+            amount, credit = room, amount - room
     doc = {
         "id": new_id("pay"), "booking_id": body.booking_id, "amount": amount,
         "type": ptype, "method": pmethod, "cash_effect": "in",  # H-04/R5 §3.3: laporan kas cukup baca satu field
-        "note": body.note or "", "recorded_by": user.get("id"), "paid_at": now_iso(),
+        "note": body.note or "", "recorded_by": user.get("id"), "paid_at": now_iso(), "created_at": now_iso(),
         "idempotency_key": idem, **(extra or {}),
+        # L-72: baris DITULIS DULU sebagai `pending`, baru `paid_amount` digerakkan sekali (penanda
+        # `bookings.applied_payments`). Crash di titik mana pun → replay/penyapu menyelesaikan atau
+        # mengkompensasi (hapus baris yang tak pernah berlaku) — tidak ada terbayar tanpa catatan.
+        "apply_state": "pending",
     }
+    if credit:
+        doc.update({"received_amount": received, "credit_amount": credit})
     if ptype in NON_CASH_TYPES:  # L-23: menutup piutang, BUKAN kas masuk (bukti potong = dokumennya)
         doc.update({"cash_effect": "none", "withholding_ref": withholding_ref[:80]})  # enum in|out|none (R5 §3.3)
+    if fee_remaining is None and money(booking.get("paid_amount")) + amount > money(booking.get("total_amount")):
+        raise _over_limit(booking, money(booking.get("paid_amount")))  # cek cepat tanpa menulis baris
     try:
-        await db.payments.insert_one(doc)
+        await db.payments.insert_one(dict(doc))
     except DuplicateKeyError:
-        # Replay KONKUREN: dua retry identik lolos pre-check bersamaan; salah satu kalah di
-        # unique-index. Batalkan $inc yang barusan kita lakukan agar paid_amount tidak dobel,
-        # lalu kembalikan pembayaran pemenang (idempotent).
-        await db.bookings.update_one({"id": body.booking_id}, {"$inc": {"paid_amount": -amount}})
-        cur = await db.bookings.find_one({"id": body.booking_id}, {"_id": 0, "paid_amount": 1, "total_amount": 1}) or {}
-        await db.bookings.update_one(
-            {"id": body.booking_id},
-            {"$set": {"payment_status": derive_payment_status(
-                money(cur.get("paid_amount", 0)), money(cur.get("total_amount", 0)))}})
+        # Replay KONKUREN tanpa kunci bernama (mis. dua proses): pemenang yang menyelesaikan.
         winner = await db.payments.find_one({"idempotency_key": idem}, {"_id": 0})
-        return safe_doc(winner or doc)
+        if not winner:
+            raise
+        return await _replay(db, winner, body.booking_id, received, ptype, pmethod, user, notify=notify, promote=promote)
+    guarded = await _apply_inc(db, doc, cas_paid=booking.get("paid_amount") if fee_remaining is not None else None)
+    if not guarded:
+        await _compensate(db, doc)
+        raise _over_limit(booking, money(await sum_payments(db, body.booking_id)))
+    await _finish(db, doc, booking, guarded, user, notify=notify, promote=promote, fee_remaining=fee_remaining)
+    return safe_doc({**doc, "apply_state": "applied"})
+
+
+def _over_limit(booking: dict, paid_now: int) -> HTTPException:
+    remaining = max(money(booking.get("total_amount", 0)) - paid_now, 0)
+    return HTTPException(status_code=400, detail=f"Pembayaran melebihi sisa tagihan (sisa Rp {remaining:,})".replace(",", "."))
+
+
+async def _apply_inc(db, doc: dict, *, cas_paid=None):
+    """L-72: `$inc paid_amount` SEKALI per baris (penanda `applied_payments`). RC-01: cek-sisa + tambah
+    jadi SATU operasi atomik ber-guard $expr (paralel di-serialize dokumen, tak bisa overpay).
+    Booking batal (sisa denda): CAS pada terbayar yang dibaca. Return booking SESUDAH, atau None bila guard
+    gagal. Penanda sudah ada (crash setelah `$inc`) → booking saat ini (tidak di-`$inc` lagi)."""
+    bid, pid, amount = doc["booking_id"], doc["id"], money(doc.get("amount"))
+    if cas_paid is not None:
+        guard = {"id": bid, "status": "cancelled", "paid_amount": cas_paid, "applied_payments": {"$ne": pid}}
+    else:
+        guard = {"id": bid, "status": {"$ne": "cancelled"}, "applied_payments": {"$ne": pid}, "$expr": {"$lte": [
+            {"$add": [{"$ifNull": ["$paid_amount", 0]}, amount]}, {"$add": [{"$ifNull": ["$total_amount", 0]}, 0.01]}]}}
+    moved = await db.bookings.find_one_and_update(
+        guard, {"$inc": {"paid_amount": amount}, "$push": {"applied_payments": pid}}, return_document=ReturnDocument.AFTER)
+    if moved:
+        return moved
+    return await db.bookings.find_one({"id": bid, "applied_payments": pid}, {"_id": 0})
+
+
+async def _compensate(db, doc: dict) -> None:
+    """Guard gagal: baris `pending` yang tidak pernah menggerakkan terbayar dihapus (bukan dokumen sah —
+    belum berkwitansi/berlaku). Hanya bila penanda TIDAK ada di booking."""
+    if await db.bookings.find_one({"id": doc["booking_id"], "applied_payments": doc["id"]}, {"_id": 1}):
+        return
+    await db.payments.delete_one({"id": doc["id"], "apply_state": "pending"})
+
+
+async def _finish(db, doc: dict, booking: dict, guarded: dict, user, *, notify: bool, promote: bool,
+                  fee_remaining=None) -> None:
+    """Langkah sesudah `$inc` (semuanya idempoten; dijalankan ulang oleh replay/penyapu)."""
+    await db.payments.update_one({"id": doc["id"], "apply_state": "pending"}, {"$set": {"apply_state": "applied"}})
     # RC-01 (perbaikan race): paid_amount adalah SSOT ATOMIK hasil $inc. JANGAN di-overwrite
-    # dgn recompute Σpayments di jalur ini — di tengah balapan Σpayments bisa lagging (insert
-    # belum semua landing) sehingga mereset reservasi & membuka celah overpay. Cukup turunkan
-    # payment_status dari nilai `after`. (Jalur lain spt trip-complete tetap boleh recompute.)
+    # dgn recompute Σpayments di jalur ini. Cukup turunkan payment_status dari nilai `after` (CAS).
     new_paid = money(guarded.get("paid_amount", 0))
     total = money(guarded.get("total_amount", 0))
-    ps = derive_payment_status(new_paid, total)
-    await db.bookings.update_one({"id": body.booking_id}, {"$set": {"payment_status": ps}})
+    await db.bookings.update_one({"id": doc["booking_id"], "paid_amount": guarded.get("paid_amount")},
+                                 {"$set": {"payment_status": derive_payment_status(new_paid, total)}})
     # Invoice DP/pelunasan booking ini ikut berubah status (partial/paid) — satu sumber angka.
     from services.documents import sync_invoice_status
-    await sync_invoice_status(db, body.booking_id)
-    await record(db, actor=user, action="create", entity_type="payment", entity_id=doc["id"],
-                 after=doc,
-                 summary=f"Catat pembayaran Rp {int(doc['amount']):,} untuk booking {booking.get('code') or body.booking_id}".replace(",", "."))
-    if notify:  # pembayaran grup → SATU WA per grup (services.booking_groups)
+    await sync_invoice_status(db, doc["booking_id"], payment_id=doc["id"])
+    if money(doc.get("credit_amount")) > 0:
+        from services.customer_credits import post_overpay_credit
+        await post_overpay_credit(db, doc, booking, user)
+    if not await db.audit_logs.find_one({"entity_type": "payment", "entity_id": doc["id"]}, {"_id": 1}):
+        await record(db, actor=user, action="create", entity_type="payment", entity_id=doc["id"],
+                     after={**doc, "apply_state": "applied"},
+                     summary=f"Catat pembayaran Rp {int(doc['amount']):,} untuk booking {booking.get('code') or doc['booking_id']}".replace(",", ".")
+                     + (f" (+ kredit pelanggan Rp {money(doc['credit_amount']):,})".replace(",", ".") if doc.get("credit_amount") else ""))
+    amount = money(doc.get("amount"))
+    if notify:  # pembayaran grup → SATU WA per grup (services.booking_groups); dedupe per pembayaran
         cust = await db.customers.find_one({"id": booking.get("customer_id")}, {"_id": 0, "phone": 1}) or {}
+        credit_note = (f" Kelebihan Rp {money(doc['credit_amount']):,} kami catat sebagai kredit/titipan Anda.".replace(",", ".")
+                       if doc.get("credit_amount") else "")
         await emit(db, "payment.recorded", {
-            "payment_id": doc["id"], "booking_id": body.booking_id, "code": booking.get("code"),
+            "payment_id": doc["id"], "booking_id": doc["booking_id"], "code": booking.get("code"),
             "customer_name": booking.get("customer_name"), "phone": cust.get("phone"),
-            "amount": float(doc["amount"]), "type": doc["type"],
+            "amount": float(doc.get("received_amount") or amount), "type": doc["type"],
             # label manusiawi utk WA (dulu "(settlement)"/"(dp)" mentah) + sisa tagihan
             "type_label": {"dp": "DP", "settlement": "pelunasan", "penalty": "denda",
                            "refund": "pengembalian", "pph23": "potongan PPh 23"}.get(doc["type"], doc["type"]),
@@ -169,12 +207,55 @@ async def _record(db, body, user, idem, *, notify: bool, promote: bool, extra: d
                                   f"Sisa denda Rp {fee_remaining - amount:,}.".replace(",", "."))
                                  if fee_remaining is not None else
                                  "Pembayaran Anda sudah lunas." if new_paid >= total > 0 else
-                                 f"Sisa tagihan Rp {max(total - new_paid, 0):,}.".replace(",", ".")),
-        }, source="payments", ref_type="booking", ref_id=body.booking_id,
+                                 f"Sisa tagihan Rp {max(total - new_paid, 0):,}.".replace(",", ".")) + credit_note,
+        }, source="payments", ref_type="booking", ref_id=doc["booking_id"],
             dedupe_key=f"payment.recorded:{doc['id']}")
     if promote:
-        await promote_if_dp_met(db, body.booking_id, user)
-    return safe_doc(doc)
+        await promote_if_dp_met(db, doc["booking_id"], user)
+
+
+async def _replay(db, prior: dict, booking_id: str, amount: int, ptype: str, pmethod: str, user, *,
+                  notify: bool, promote: bool) -> dict:
+    """Replay idempoten. Baris `pending` (crash di antara insert dan `$inc`/penanda) DISELESAIKAN di sini —
+    `$inc` ber-guard sekali; guard gagal → kompensasi + 400. Baris lama/`applied` → lengkapi langkah sesudah
+    (L-72/R4-14) tanpa menggerakkan terbayar lagi."""
+    if prior.get("booking_id") != booking_id:
+        raise HTTPException(status_code=409, detail="Kunci idempoten sudah dipakai untuk pembayaran lain")
+    if (money(prior.get("received_amount") or prior.get("amount")) != amount or prior.get("type") != ptype
+            or (prior.get("method") or "transfer") != pmethod):
+        raise HTTPException(status_code=422, detail="Kunci idempoten sama tetapi isi pembayaran berbeda")
+    if prior.get("apply_state") == "pending":
+        return await resume_pending(db, prior, user, notify=notify, promote=promote)
+    await _repair_after_replay(db, prior, user, promote=promote)
+    return safe_doc(prior)
+
+
+async def resume_pending(db, doc: dict, user, *, notify: bool = True, promote: bool = True) -> dict:
+    """Selesaikan baris `pending` (replay atau penyapu): `$inc` ber-guard sekali → langkah sesudah; guard
+    gagal (mis. booking keburu lunas/batal) → baris dihapus (tak pernah berlaku) + 400."""
+    booking = await db.bookings.find_one({"id": doc["booking_id"]}, {"_id": 0})
+    if not booking:
+        await db.payments.delete_one({"id": doc["id"], "apply_state": "pending"})
+        raise HTTPException(status_code=400, detail="Booking tidak ditemukan")
+    fee_remaining = None
+    if doc["id"] in (booking.get("applied_payments") or []):
+        guarded = booking  # `$inc` sudah terjadi (crash sebelum baris ditandai applied)
+    elif doc.get("type") == "penalty":  # sisa denda booking batal: CAS pada terbayar saat ini
+        from services.documents import OPEN_STATUS, invoice_paid_portion
+        fee_inv = await db.invoices.find_one({"booking_id": doc["booking_id"], "type": "cancellation_fee",
+                                              "status": {"$in": list(OPEN_STATUS)}}, {"_id": 0})
+        guarded = None
+        if booking.get("status") == "cancelled" and fee_inv:
+            fee_remaining = money(fee_inv.get("amount") or 0) - invoice_paid_portion(fee_inv, booking.get("paid_amount") or 0)
+            if money(doc.get("amount")) <= fee_remaining:
+                guarded = await _apply_inc(db, doc, cas_paid=booking.get("paid_amount"))
+    else:
+        guarded = await _apply_inc(db, doc)
+    if not guarded:
+        await _compensate(db, doc)
+        raise _over_limit(booking, money(await sum_payments(db, doc["booking_id"])))
+    await _finish(db, doc, booking, guarded, user, notify=notify, promote=promote, fee_remaining=fee_remaining)
+    return safe_doc(await db.payments.find_one({"id": doc["id"]}, {"_id": 0}) or doc)
 
 
 async def promote_if_dp_met(db, booking_id: str, user):
@@ -213,12 +294,54 @@ async def _repair_after_replay(db, prior: dict, user, *, promote: bool) -> None:
     bid = prior.get("booking_id")
     await refresh_payment_status(db, bid)
     from services.documents import sync_invoice_status
-    await sync_invoice_status(db, bid)
+    await sync_invoice_status(db, bid, payment_id=prior.get("id"))
+    if money(prior.get("credit_amount")) > 0:  # L-18: kredit lebih bayar yang belum tercatat (crash)
+        from services.customer_credits import post_overpay_credit
+        booking = await db.bookings.find_one({"id": bid}, {"_id": 0}) or {}
+        await post_overpay_credit(db, prior, booking, user)
     if not await db.audit_logs.find_one({"entity_type": "payment", "entity_id": prior.get("id")}, {"_id": 1}):
         await record(db, actor=user, action="create", entity_type="payment", entity_id=prior.get("id"), after=prior,
                      summary=f"Catat pembayaran Rp {money(prior.get('amount')):,} (dilengkapi saat replay)".replace(",", "."))
     if promote:
         await promote_if_dp_met(db, bid, user)
+
+
+PENDING_GRACE_SECONDS = 60
+
+
+async def sweep_pending(db) -> dict:
+    """Penyapu L-72 (scheduler): baris pembayaran `pending` lebih tua dari 60 dtk (proses mati di antara
+    insert & `$inc`) diselesaikan atau dikompensasi; kredit lebih bayar yang belum tercatat dilengkapi."""
+    from datetime import datetime, timedelta, timezone
+    cutoff = (datetime.now(timezone.utc) - timedelta(seconds=PENDING_GRACE_SECONDS)).isoformat()
+    done = dropped = 0
+    # `created_at` (bukan `paid_at` yang bisa bertanggal mundur, mis. pemakaian kredit) = umur proses.
+    async for p in db.payments.find({"apply_state": "pending", "created_at": {"$lt": cutoff}}, {"_id": 0}):
+        actor = {"id": p.get("recorded_by") or "system", "name": "Penyapu pembayaran"}
+        try:
+            if p.get("idempotency_key"):
+                async with named_lock(db, f"payment-idem:{p['idempotency_key']}", "sibuk"):
+                    cur = await db.payments.find_one({"id": p["id"], "apply_state": "pending"}, {"_id": 0})
+                    if cur:
+                        await resume_pending(db, cur, actor)
+            else:
+                await resume_pending(db, p, actor)
+            done += 1
+        except HTTPException as exc:
+            if exc.status_code == 409:  # masih dipegang proses lain (kunci) — putaran berikutnya
+                continue
+            dropped += 1
+            from services.notifications import create_task
+            await create_task(db, f"payment-dropped:{p['id']}", {
+                "type": "payment_dropped", "title": f"Pembayaran Rp {money(p.get('amount')):,} tidak jadi dicatat".replace(",", "."),
+                "body": "Proses pencatatan terputus dan pembayaran ini sudah tidak muat (booking lunas/batal). "
+                        "Periksa mutasi bank; bila uang memang diterima, catat ulang (kredit/refund).",
+                "ref_type": "booking", "ref_id": p.get("booking_id"), "scheduled_at": now_iso(), "target_role": "manager"})
+        except Exception:  # noqa: BLE001 — satu baris rusak tak menghentikan penyapu
+            continue
+    from services.customer_credits import sweep as credit_sweep
+    credits = await credit_sweep(db)
+    return {"resumed": done, "dropped": dropped, **credits}
 
 
 GROUP_RECEIVING = ("hold", "confirmed", "ongoing", "completed")

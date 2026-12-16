@@ -39,6 +39,7 @@ _MAINT_REALIZED = {"status": "done"}
 
 async def _payments_by_booking(db):
     rows = await db.payments.aggregate([
+        {"$match": {"apply_state": {"$ne": "pending"}}},  # L-72: baris belum berlaku
         {"$group": {"_id": "$booking_id", "paid": {"$sum": {"$ifNull": ["$amount", 0]}}}},
     ]).to_list(None)  # L-21: dulu dipotong 5000 booking → booking ke-5001 dianggap belum bayar
     return {r["_id"]: float(r["paid"]) for r in rows}
@@ -68,7 +69,7 @@ async def pl_full(db, period=None, basis: str = "cash"):
     for r in exp_rows:
         cat = r["_id"] if r["_id"] in EXPENSE_CATEGORIES else "other"
         by_cat[cat] += float(r["amount"])
-    expense_by_category = [{"category": c, "amount": round(v, 2)} for c, v in by_cat.items()]
+    expense_by_category = [{"category": c, "amount": money(v)} for c, v in by_cat.items()]
 
     # Maintenance (fetch kecil → filter period di Python pakai tanggal efektif).
     maint = await db.maintenance_records.find(
@@ -83,8 +84,8 @@ async def pl_full(db, period=None, basis: str = "cash"):
         maint_total += c
         maint_by_veh[m.get("vehicle_id")] = maint_by_veh.get(m.get("vehicle_id"), 0.0) + c
 
-    total_cost = round(opex_total + maint_total, 2)
-    profit = round(revenue - total_cost, 2)
+    total_cost = money(opex_total + maint_total)
+    profit = money(revenue - total_cost)
     margin = round((profit / revenue * 100), 1) if revenue > 0 else 0.0
 
     # Per unit: revenue trip yang SELESAI pada periode (end_at) — dulu created_at & ikut trip
@@ -112,21 +113,21 @@ async def pl_full(db, period=None, basis: str = "cash"):
     per_unit = []
     for v in vehicles:
         vid = v["id"]
-        rev = round(rev_by_veh.get(vid, 0.0), 2)
-        ope = round(opex_by_veh.get(vid, 0.0), 2)
-        mnt = round(maint_by_veh.get(vid, 0.0), 2)
+        rev = money(rev_by_veh.get(vid, 0.0))
+        ope = money(opex_by_veh.get(vid, 0.0))
+        mnt = money(maint_by_veh.get(vid, 0.0))
         per_unit.append({
             "vehicle_id": vid, "vehicle_name": v.get("name") or v.get("code"),
             "revenue": rev, "operational_expenses": ope, "maintenance": mnt,
-            "profit": round(rev - ope - mnt, 2),
+            "profit": money(rev - ope - mnt),
         })
     per_unit.sort(key=lambda x: -x["profit"])
 
     return {
         "period": period, "basis": "cash",
-        "revenue": round(revenue, 2),
-        "operational_expenses": round(opex_total, 2),
-        "maintenance_cost": round(maint_total, 2),
+        "revenue": money(revenue),
+        "operational_expenses": money(opex_total),
+        "maintenance_cost": money(maint_total),
         "total_cost": total_cost,
         "profit": profit,
         "margin": margin,
@@ -169,7 +170,7 @@ async def pl_accrual(db, period):
     # Uang muka diterima per akhir periode.
     end_excl = rng["$lt"]
     paid_rows = await db.payments.aggregate([
-        {"$match": {"paid_at": {"$lt": end_excl}}},
+        {"$match": {"paid_at": {"$lt": end_excl}, "apply_state": {"$ne": "pending"}}},
         {"$group": {"_id": "$booking_id", "t": {"$sum": {"$ifNull": ["$amount", 0]}}}}]).to_list(None)
     paid_by = {r["_id"]: money(r["t"]) for r in paid_rows if money(r["t"]) > 0}
     deferred = 0
@@ -232,41 +233,42 @@ async def reconciliation(db):
             tops[_key(i)] = (end, i.get("id"))
     items = []
     summary = {"lunas": 0, "sebagian": 0, "belum": 0, "lebih": 0,
-               "total_invoiced": 0.0, "total_paid": 0.0}
+               "total_invoiced": 0, "total_paid": 0}
     for inv in invoices:
-        amount = round(float(inv.get("amount", 0) or 0), 2)
+        amount = money(float(inv.get("amount", 0) or 0))
         bk_paid = basis_from_map(inv, pay)
-        paid = float(invoice_paid_portion(inv, bk_paid))
+        paid = invoice_paid_portion(inv, bk_paid)
         top_end, top_id = tops[_key(inv)]
         if inv.get("id") == top_id and bk_paid > top_end + 0.01:
-            paid = round(paid + bk_paid - top_end, 2)  # kelebihan bayar → invoice teratas booking
+            paid = money(paid + bk_paid - top_end)  # kelebihan bayar → invoice teratas booking
         st = _recon_status(amount, paid)
         b = bk.get(inv.get("booking_id"), {})
         items.append({
             "invoice_id": inv.get("id"), "number": inv.get("number"),
             "booking_id": inv.get("booking_id"), "booking_code": b.get("code") or inv.get("booking_code"),
             "customer_name": b.get("customer_name") or inv.get("customer_name"), "group_id": inv.get("group_id"),
-            "invoice_amount": amount, "paid": paid, "diff": round(paid - amount, 2),
+            "invoice_amount": amount, "paid": paid, "diff": money(paid - amount),
             "recon_status": st, "invoice_status": inv.get("status"), "due_at": inv.get("due_at"),
         })
         summary[st] += 1
-        summary["total_invoiced"] = round(summary["total_invoiced"] + amount, 2)
-        summary["total_paid"] = round(summary["total_paid"] + paid, 2)
+        summary["total_invoiced"] = money(summary["total_invoiced"] + amount)
+        summary["total_paid"] = money(summary["total_paid"] + paid)
     items.sort(key=lambda x: (x["recon_status"] == "lunas", x["number"] or ""))
     summary["mismatched"] = summary["sebagian"] + summary["belum"] + summary["lebih"]
     return {"items": items, "summary": summary}
 
 
 async def sync_invoice_statuses(db):
-    """Update invoices.status mengikuti pembayaran (paid/partial/sent)."""
+    """Update invoices.status mengikuti pembayaran (paid/partial/sent|draft) + buku alokasi (L-32)."""
     from core_utils import now_iso
-    from services.documents import basis_from_map, invoice_paid_portion
+    from services.documents import basis_from_map, invoice_paid_portion, invoice_status_for, record_allocation
     pay = await _payments_by_booking(db)
     # Invoice batal TIDAK disentuh (dulu sinkron menghidupkan 'void' jadi 'sent'/'paid').
     invoices = await db.invoices.find({"status": {"$ne": "void"}},
                                       {"_id": 0, "id": 1, "amount": 1, "booking_id": 1, "status": 1,
                                        "number": 1, "paid_before": 1, "type": 1, "allocated_amount": 1,
-                                       "paid_at": 1, "scope": 1, "booking_ids": 1}).to_list(None)
+                                       "paid_at": 1, "scope": 1, "booking_ids": 1, "group_id": 1,
+                                       "sent_at": 1, "issued_at": 1}).to_list(None)
     # E-09: invoice booking BATAL tidak disinkronkan ulang — statusnya ditetapkan saat pembatalan
     # (void tagihan terbuka, invoice denda berstatus jujur); invoice denda diselaraskan lewat pembayarannya.
     cancelled = set(await db.bookings.distinct("id", {"status": "cancelled",
@@ -274,17 +276,19 @@ async def sync_invoice_statuses(db):
     invoices = [i for i in invoices if i.get("booking_id") not in cancelled or i.get("type") == "cancellation_fee"]
     updated = []
     for inv in invoices:
-        amount = float(inv.get("amount", 0) or 0)
-        paid = float(invoice_paid_portion(inv, basis_from_map(inv, pay)))  # H-07: grup = Σ unit
-        new_status = _status_from_paid(amount, paid, inv.get("status"))
-        if new_status != inv.get("status"):
+        paid = money(invoice_paid_portion(inv, basis_from_map(inv, pay)))  # H-07: grup = Σ unit
+        new_status = invoice_status_for(inv, paid)
+        if new_status != inv.get("status") or money(inv.get("allocated_amount")) != paid:
+            alloc = await record_allocation(db, inv, paid, source="mass_sync")  # L-32: entri append-only
             # L-32: `paid_at` diisi juga oleh sinkron massal (dulu hanya sinkron per-bayar).
-            await db.invoices.update_one({"id": inv["id"], "status": inv.get("status")},
-                                         {"$set": {"status": new_status, "reconciled_at": now_iso(),
-                                                   "allocated_amount": money(paid),
-                                                   "paid_at": (inv.get("paid_at") or now_iso()) if new_status == "paid" else None}})
-            updated.append({"invoice_id": inv["id"], "number": inv.get("number"),
-                            "from": inv.get("status"), "to": new_status})
+            patch = {"allocated_amount": alloc}
+            if new_status != inv.get("status"):
+                patch.update({"status": new_status, "reconciled_at": now_iso(),
+                              "paid_at": (inv.get("paid_at") or now_iso()) if new_status == "paid" else None})
+            await db.invoices.update_one({"id": inv["id"], "status": inv.get("status")}, {"$set": patch})
+            if new_status != inv.get("status"):
+                updated.append({"invoice_id": inv["id"], "number": inv.get("number"),
+                                "from": inv.get("status"), "to": new_status})
     return {"updated_count": len(updated), "updated": updated}
 
 
@@ -314,7 +318,7 @@ async def cashflow(db, months_back=6, horizon=3):
     cash_date = {"$ifNull": [{"$cond": [{"$eq": ["$refund_status", "paid"]}, "$refund_paid_at", "$paid_at"]}, ""]}
     pay_rows = await db.payments.aggregate([
         # Non-kas: potongan PPh 23 (L-23, `cash_effect` False lama / "none") & realokasi antar-unit grup (H-10).
-        {"$match": {"cash_effect": {"$nin": [False, "none"]},
+        {"$match": {"cash_effect": {"$nin": [False, "none"]}, "apply_state": {"$ne": "pending"},
                     "$or": [{"type": {"$ne": "refund"}}, {"refund_status": None}, {"refund_status": "paid"}]}},
         {"$group": {"_id": {"m": wib_month_expr(cash_date), "refund": {"$eq": ["$type", "refund"]}},
                     "t": {"$sum": {"$ifNull": ["$amount", 0]}}}},
@@ -328,17 +332,39 @@ async def cashflow(db, months_back=6, horizon=3):
             cin[k] = cin.get(k, 0.0) + float(r["t"])
     # H-04: TITIPAN grup (uang diterima, belum dialokasikan ke unit) = kas masuk pada bulan transfernya;
     # pengembalian titipan = kas KELUAR pada bulan refund. Σ kas grup = Σ group_payments.
+    # L-18: pembalik penerimaan salah catat → titipan yang dibalik MENGURANGI kas masuk pada bulan pembalik
+    # (penerimaan asal tetap menghitungnya di bulannya: `titipan_reversed`), sejajar baris unit pembaliknya.
     tit_rows = await db.group_payments.aggregate([
-        {"$match": {"$or": [{"kind": "receipt"}, {"kind": "refund", "source": "titipan", "state": "applied"}]}},
+        {"$match": {"$or": [{"kind": "receipt"}, {"kind": "refund", "source": "titipan", "state": "applied"},
+                            {"kind": "reversal", "state": "applied"}]}},
         {"$group": {"_id": {"m": wib_month_expr({"$ifNull": ["$paid_at", ""]}), "kind": "$kind"},
-                    "t": {"$sum": {"$cond": [{"$eq": ["$kind", "receipt"]},
-                                             {"$add": [{"$ifNull": ["$unapplied_amount", 0]},
-                                                       {"$ifNull": ["$titipan_refunded", 0]}]},
-                                             {"$ifNull": ["$amount", 0]}]}}}},
+                    "t": {"$sum": {"$switch": {"branches": [
+                        {"case": {"$eq": ["$kind", "receipt"]},
+                         "then": {"$add": [{"$ifNull": ["$unapplied_amount", 0]}, {"$ifNull": ["$titipan_refunded", 0]},
+                                           {"$ifNull": ["$titipan_reversed", 0]}]}},
+                        {"case": {"$eq": ["$kind", "reversal"]},
+                         "then": {"$multiply": [-1, {"$ifNull": ["$titipan_reversed", 0]}]}}],
+                        "default": {"$ifNull": ["$amount", 0]}}}}}},
     ]).to_list(None)
     for r in tit_rows:
         k = r["_id"]["m"]
-        if r["_id"]["kind"] == "receipt":
+        if r["_id"]["kind"] in ("receipt", "reversal"):
+            cin[k] = cin.get(k, 0.0) + float(r["t"])
+        else:
+            cout[k] = cout.get(k, 0.0) + abs(float(r["t"]))
+    # L-18: KREDIT PELANGGAN (lebih bayar booking tunggal) — pola sama dgn titipan grup: kas masuk pada tanggal
+    # diterima = sisa + yang dikembalikan (bagian yang dipakai sudah menjadi baris `payments` bertanggal sama);
+    # pengembalian kredit = kas keluar pada tanggal pengembalian.
+    cc_rows = await db.customer_credits.aggregate([
+        {"$match": {"$or": [{"kind": "overpay"}, {"kind": "refund", "state": "applied"}]}},
+        {"$group": {"_id": {"m": wib_month_expr({"$ifNull": ["$paid_at", ""]}), "kind": "$kind"},
+                    "t": {"$sum": {"$cond": [{"$eq": ["$kind", "overpay"]},
+                                             {"$add": [{"$ifNull": ["$remaining", 0]}, {"$ifNull": ["$refunded", 0]}]},
+                                             {"$ifNull": ["$amount", 0]}]}}}},
+    ]).to_list(None)
+    for r in cc_rows:
+        k = r["_id"]["m"]
+        if r["_id"]["kind"] == "overpay":
             cin[k] = cin.get(k, 0.0) + float(r["t"])
         else:
             cout[k] = cout.get(k, 0.0) + abs(float(r["t"]))
@@ -378,7 +404,7 @@ async def cashflow(db, months_back=6, horizon=3):
         cout[mk] = cout.get(mk, 0.0) + float(m.get("cost", 0) or 0)
 
     def net_of(k):
-        return round(cin.get(k, 0.0) - cout.get(k, 0.0), 2)
+        return money(cin.get(k, 0.0) - cout.get(k, 0.0))
 
     opening = await get_opening_balance(db)
     balance = 0.0
@@ -388,14 +414,14 @@ async def cashflow(db, months_back=6, horizon=3):
             balance = opening["amount"] + sum(net_of(k) for k in all_keys if opening["as_of"] <= k < months[0])
         else:
             balance = opening["amount"] - sum(net_of(k) for k in all_keys if months[0] <= k < opening["as_of"])
-    balance = round(balance, 2)
+    balance = money(balance)
     rows = []
     nets = []
     for k in months:
-        inflow = round(cin.get(k, 0.0), 2)
-        outflow = round(cout.get(k, 0.0), 2)
-        net = round(inflow - outflow, 2)
-        balance = round(balance + net, 2)
+        inflow = money(cin.get(k, 0.0))
+        outflow = money(cout.get(k, 0.0))
+        net = money(inflow - outflow)
+        balance = money(balance + net)
         nets.append(net)
         rows.append({"month": k, "cash_in": inflow, "cash_out": outflow, "net": net, "balance": balance})
 
@@ -406,8 +432,8 @@ async def cashflow(db, months_back=6, horizon=3):
     bal = balance
     for k in fc_keys:
         tail = work[-window:] if window else work[-1:]
-        pred = round(sum(tail) / len(tail), 2) if tail else 0.0
-        bal = round(bal + pred, 2)
+        pred = money(sum(tail) / len(tail)) if tail else 0.0
+        bal = money(bal + pred)
         projection.append({"month": k, "net": pred, "balance": bal})
         work.append(pred)
 
@@ -457,7 +483,7 @@ async def _reminder_payload(db, booking_id):
         # A2-24: nomor invoice TERBUKA (dulu invoice apa pun, termasuk void).
         inv = await db.invoices.find_one({"booking_id": booking_id, "status": {"$in": list(OPEN_STATUS)}},
                                          {"_id": 0, "number": 1}, sort=[("created_at", -1)]) or {}
-        outstanding = round(float(b.get("total_amount", 0) or 0) - float(b.get("paid_amount", 0) or 0), 2)
+        outstanding = money(float(b.get("total_amount", 0) or 0) - float(b.get("paid_amount", 0) or 0))
     return {
         "booking_id": booking_id, "code": b.get("code"),
         "customer_id": b.get("customer_id"), "customer_name": b.get("customer_name"),

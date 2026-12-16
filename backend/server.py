@@ -355,6 +355,8 @@ async def _startup():
         await _ix(_md.ensure_indexes(db), "master_data.ensure_indexes")
         from services import finance_controls as _fctl  # audit keuangan L-16/L-18/L-30
         await _ix(_fctl.ensure_indexes(db), "_fctl.ensure_indexes db")
+        from services import customer_credits as _ccr  # keuangan putaran 2: L-18 kredit, L-27, L-32, L-72, L-12
+        await _ix(_ccr.ensure_indexes(db), "customer_credits.ensure_indexes")
         # P1-1 (audit 2026-12-16): nomor bisnis/legal UNIK di level database — dulu hanya dijaga kode
         # aplikasi (counter $inc). Bila data lama berisi duplikat, pembuatan indeks GAGAL dan tercatat
         # ERROR di log (indeks lain tetap dibuat) → selesaikan duplikatnya lalu restart.
@@ -439,9 +441,10 @@ async def _scheduler_loop():
             logger.warning("scheduler scan error: %s", exc)
         from services.booking_groups import sweep as group_sweep
         from services.events import sweep_pending as events_sweep  # L-57: outbox event tertunda
+        from services.payments_core import sweep_pending as pay_sweep  # L-72: pembayaran `pending` terputus
         for name, fn in (("sla", scan_sla), ("rfm", scan_rfm),
                          ("sequences", seq_process), ("campaigns", cmp_process),
-                         ("booking_groups", group_sweep), ("events", events_sweep)):
+                         ("booking_groups", group_sweep), ("events", events_sweep), ("payments", pay_sweep)):
             try:
                 await fn(db)
             except Exception as exc:  # noqa: BLE001

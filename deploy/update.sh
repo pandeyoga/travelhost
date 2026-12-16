@@ -20,7 +20,12 @@ grep -q '^LEAD_ADS_WEBHOOK_SECRET=.\+' "$ENV_FILE" || { echo "LEAD_ADS_WEBHOOK_S
 
 if [ "${1:-}" != "--no-pull" ]; then
   say "Backup cepat sebelum update"
-  bash "$DEPLOY_DIR/backup.sh" || echo "PERINGATAN: backup gagal (lanjut)"
+  # L-73 (audit 2026-12-16): update TIDAK lanjut tanpa backup yang berhasil — versi baru bisa memigrasi
+  # data/indeks. Paksa lanjut hanya bila sadar risikonya: ALLOW_NO_BACKUP=1 bash deploy/update.sh
+  if ! bash "$DEPLOY_DIR/backup.sh"; then
+    [ "${ALLOW_NO_BACKUP:-0}" = "1" ] || die "backup gagal — update dibatalkan (ulang, atau ALLOW_NO_BACKUP=1 bila yakin)"
+    echo "PERINGATAN: backup gagal — lanjut karena ALLOW_NO_BACKUP=1"
+  fi
 
   say "Tarik kode terbaru dari GitHub"
   cd "$REPO_DIR"

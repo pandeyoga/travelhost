@@ -34,6 +34,9 @@ fi
 STAMP="$(date +%Y-%m-%d_%H%M)"
 OUT="$BACKUP_DIR/travel-${STAMP}.archive.gz"
 docker exec "$MONGO_CID" mongodump --db "$DB_NAME" --archive --gzip > "$OUT"
-docker compose exec -T backend tar czf - -C /app/backend/uploads . > "$BACKUP_DIR/travel-${STAMP}.uploads.tar.gz" 2>/dev/null || true
+[ -s "$OUT" ] || { echo "GAGAL: arsip database kosong ($OUT)"; rm -f "$OUT"; exit 1; }
+# Unggahan (bukti bayar, foto) — dulu kegagalan disenyapkan; kini terlihat (backup DB tetap sah).
+docker compose exec -T backend tar czf - -C /app/backend/uploads . > "$BACKUP_DIR/travel-${STAMP}.uploads.tar.gz" \
+  || echo "PERINGATAN: arsip unggahan gagal dibuat — periksa container backend" >&2
 find "$BACKUP_DIR" -name 'travel-*' -mtime "+$KEEP_DAYS" -delete
 echo "Backup: $OUT ($(du -h "$OUT" | cut -f1))"

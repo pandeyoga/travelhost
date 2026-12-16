@@ -611,6 +611,11 @@ GET  /api/public/media/{id}              aset PRIVAT (source payment_proof|withd
                                          (HMAC, 6 jam) — URL ditandatangani saat dibaca oleh pihak berhak:
                                          GET /bookings/payment-proofs (finance), status pesanan publik (token),
                                          unggah bukti, /driver/fees & /payroll/withdrawals. Tanpa/sig salah → 404 (S-04)
+POST /api/bookings/{id}/cancel (ulang)   bila batal sebelumnya terputus setelah status `cancelled` (ada
+                                         `paid_at_cancel`, belum `cancel_posted_at`) → pembukuan dilanjutkan
+                                         idempoten (refund + `refund_posted`, invoice denda, void, lepas armada, WA) (L-14)
+POST /api/driver/checkout · trips/{id}/status=completed (ulang)  trip sudah `completed` tetapi booking masih
+                                         ongoing / fee belum terkredit → diperbaiki idempoten (L-15)
 # Audit putaran 2 — R4 (jalur tidak bahagia):
 POST /api/bookings/{id}/cancel · /reject CAS juga pada paid_amount; pembayaran masuk di sela validasi → 409 (R4-01)
 paid_amount HANYA digerakkan $inc atomik (pembayaran & refund batal); selesai-trip/booking hanya

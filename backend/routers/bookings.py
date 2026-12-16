@@ -439,6 +439,11 @@ async def cancel_booking(booking_id: str, body: Optional[CancelBooking] = None, 
     if booking.get("status") == "completed":
         raise HTTPException(status_code=400, detail="Booking sudah selesai — tidak bisa dibatalkan")
     if booking.get("status") == "cancelled":
+        if "paid_at_cancel" in booking and not booking.get("cancel_posted_at"):
+            # L-14/R4-11: batal sebelumnya terputus (crash) setelah transisi status → lanjutkan pembukuan
+            # (void invoice, refund, invoice denda, lepas armada) — semua langkah idempoten.
+            await _finish_cancellation(db, booking, user)
+            booking = await db.bookings.find_one({"id": booking_id}, {"_id": 0})
         return safe_doc(booking)
     # R2-07: trip yang SEDANG di jalan tidak dibatalkan diam-diam (armada dilepas padahal masih membawa
     # penumpang; km & fee sopir hilang). Selesaikan trip dulu, lalu tagih/refund sesuai kesepakatan.
@@ -481,6 +486,7 @@ async def cancel_booking(booking_id: str, body: Optional[CancelBooking] = None, 
         "refund_amount": refund,
         "cancelled_at": ts,
         "cancelled_by": (user or {}).get("id"),
+        "paid_at_cancel": paid,  # L-14: dasar status invoice denda saat pembukuan dilanjutkan
     }
     # CAS: hanya SATU permintaan cancel yang menang transisi → refund/denda diposting sekali
     # (dulu dua cancel paralel sama-sama lolos cek "sudah cancelled" lalu sama-sama refund).
@@ -497,25 +503,34 @@ async def cancel_booking(booking_id: str, body: Optional[CancelBooking] = None, 
             raise HTTPException(status_code=409, detail=(
                 "Ada pembayaran baru masuk saat membatalkan — muat ulang lalu tentukan refund/denda lagi"))
         return safe_doc(cur)
-    # Pembukuan pembatalan (void tagihan terbuka, refund, invoice denda) — SEKALI, oleh pemenang CAS.
-    from services.booking_cancel import post_cancellation
-    await post_cancellation(db, booking, reason=reason, cfee=cfee, refund=refund, paid=paid, ts=ts, user=user)
+    # Pembukuan pembatalan (void tagihan terbuka, refund, invoice denda) — oleh pemenang CAS; bila proses
+    # mati di tengah, klik Batalkan lagi melanjutkannya (_finish_cancellation, idempoten).
+    await _finish_cancellation(db, {**booking, **cancel_meta}, user)
     res = await db.bookings.find_one({"id": booking_id}, {"_id": 0})
-    await _release_booking_resources(db, booking)  # RC-04: bebaskan armada + batalkan trip yatim
     await record(db, actor=user, action="cancel", entity_type="booking", entity_id=booking_id,
                  summary=f"Batalkan booking {res.get('code')} (denda={cfee:.0f}, refund={refund:.0f})")
-    # G1/E21: beri tahu pelanggan via WA/CRM saat booking dibatalkan.
-    # Payload SSOT + variabel denda/refund ikut supaya template bisa memakai bila perlu.
+    return safe_doc(res)
+
+
+async def _finish_cancellation(db, booking: dict, user) -> None:
+    """Langkah sesudah transisi `cancelled` (L-14): pembukuan + pelepasan armada/trip, lalu penanda
+    `cancel_posted_at`. Idempoten: refund (payment + `refund_posted`), invoice denda, void invoice."""
+    from services.booking_cancel import post_cancellation
+    await post_cancellation(db, booking, reason=booking.get("cancellation_reason") or "",
+                            cfee=float(booking.get("cancellation_fee") or 0),
+                            refund=float(booking.get("refund_amount") or 0),
+                            paid=float(booking.get("paid_at_cancel") or 0),
+                            ts=booking.get("cancelled_at") or now_iso(), user=user)
+    await _release_booking_resources(db, booking)  # RC-04: bebaskan armada + batalkan trip yatim
+    # G1/E21: beri tahu pelanggan via WA/CRM (dedupe per booking → aman saat dilanjutkan).
     from services.wa_payload import build_wa_payload
     payload = await build_wa_payload(db, booking)
-    payload.update({
-        "cancellation_reason": reason,
-        "cancellation_fee": cfee,
-        "refund_amount": refund,
-    })
+    payload.update({"cancellation_reason": booking.get("cancellation_reason") or "",
+                    "cancellation_fee": float(booking.get("cancellation_fee") or 0),
+                    "refund_amount": float(booking.get("refund_amount") or 0)})
     await emit(db, "booking.cancelled", payload, source="bookings", ref_type="booking",
-               ref_id=booking_id, dedupe_key=f"booking.cancelled:{booking_id}")
-    return safe_doc(res)
+               ref_id=booking["id"], dedupe_key=f"booking.cancelled:{booking['id']}")
+    await db.bookings.update_one({"id": booking["id"]}, {"$set": {"cancel_posted_at": now_iso()}})
 
 
 @router.post("/bookings/{booking_id}/reschedule")

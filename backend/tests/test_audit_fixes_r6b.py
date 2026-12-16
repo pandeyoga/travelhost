@@ -583,3 +583,51 @@ def test_private_media_requires_signed_url():
         mids = [p.get("media_id") for p in db.payment_proofs.find({"booking_id": bk["id"]})]
         db.media_assets.delete_many({"id": {"$in": mids}})
         _cleanup(db, bk["id"])
+
+
+def test_interrupted_cancellation_and_checkout_resume_on_retry():
+    """L-14/R4-11 & L-15/R4-12: crash setelah transisi status dulu meninggalkan pembukuan setengah jadi;
+    klik ulang keluar awal ('sudah batal' / 'sudah selesai'). Kini langkah sesudahnya dilanjutkan."""
+    db = _db()
+    owner = _login("owner@demo.local")
+    tag = _tag()
+    # (a) batal: status sudah cancelled + paid_at_cancel, tetapi refund/denda/void belum diposting
+    bid = f"bk_{tag}c"
+    db.bookings.insert_one({"id": bid, "code": f"TST-{tag}C".upper(), "status": "cancelled", "customer_name": "Uji",
+                            "total_amount": 1000000, "paid_amount": 500000, "paid_at_cancel": 500000,
+                            "cancellation_fee": 100000, "refund_amount": 400000, "cancellation_reason": "uji",
+                            "cancelled_at": "2026-12-16T00:00:00+00:00", "cancelled_by": "x"})
+    db.invoices.insert_one({"id": f"inv_{tag}", "number": f"INV-{tag}", "booking_id": bid, "type": "dp",
+                            "status": "sent", "amount": 300000})
+    # (b) checkout: trip completed, booking masih ongoing, fee belum terkredit
+    bid2, tid = f"bk_{tag}t", f"trp_{tag}"
+    drv = db.drivers.find_one({}, {"_id": 0, "id": 1})
+    db.bookings.insert_one({"id": bid2, "code": f"TST-{tag}T".upper(), "status": "ongoing", "customer_name": "Uji",
+                            "total_amount": 1000000, "paid_amount": 0})
+    db.trips.insert_one({"id": tid, "booking_id": bid2, "status": "completed", "driver_id": (drv or {}).get("id"),
+                         "driver_fee_rate": 150000, "driver_fee_days": 1, "end_at": "2026-12-16T00:00:00+00:00"})
+    try:
+        r = requests.post(f"{API}/bookings/{bid}/cancel", headers=owner, json={}, timeout=20)
+        assert r.status_code == 200, r.text
+        b = db.bookings.find_one({"id": bid})
+        assert b["paid_amount"] == 100000 and b.get("cancel_posted_at") and b.get("refund_posted")
+        assert db.invoices.find_one({"id": f"inv_{tag}"})["status"] == "void"
+        assert db.invoices.find_one({"booking_id": bid, "type": "cancellation_fee"})
+        again = requests.post(f"{API}/bookings/{bid}/cancel", headers=owner, json={}, timeout=20)
+        assert again.status_code == 200 and db.bookings.find_one({"id": bid})["paid_amount"] == 100000
+        assert db.payments.count_documents({"booking_id": bid, "type": "refund"}) == 1
+
+        from services.trips import finalize_trip_completion
+        trip = db.trips.find_one({"id": tid}, {"_id": 0})
+        _run(lambda d: finalize_trip_completion(d, trip, {"id": "uji"}))
+        assert db.bookings.find_one({"id": bid2})["status"] == "completed"
+        if drv:
+            assert db.driver_fee_entries.count_documents({"trip_id": tid}) == 1
+    finally:
+        for c in ("payments", "invoices", "notification_tasks"):
+            db[c].delete_many({"booking_id": {"$in": [bid, bid2]}})
+        db.events.delete_many({"ref_id": {"$in": [bid, bid2]}})
+        db.driver_fee_entries.delete_many({"trip_id": tid})
+        db.expenses.delete_many({"trip_id": tid})
+        db.trips.delete_one({"id": tid})
+        db.bookings.delete_many({"id": {"$in": [bid, bid2]}})

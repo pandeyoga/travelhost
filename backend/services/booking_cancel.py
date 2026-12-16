@@ -83,9 +83,12 @@ async def post_cancellation(db, booking: dict, *, reason: str, cfee: float, refu
                 "paid_at": ts,
             }
             await db.payments.insert_one(pay_doc)
-            # R4-03/R1-01: paid_amount digerakkan `$inc` (satu semantik dgn pembayaran), bukan
-            # recompute Σ yang bisa menimpa pembayaran lain yang sedang berjalan.
-            await db.bookings.update_one({"id": booking_id}, {"$inc": {"paid_amount": -money(refund)}})
+        # R4-03/R1-01: paid_amount digerakkan `$inc` (satu semantik dgn pembayaran), bukan recompute Σ.
+        # L-14: penanda `refund_posted` membuat langkah ini aman diulang setelah crash (insert sudah
+        # terjadi tetapi $inc belum) — dulu ulang-batal keluar awal dan terbayar tak pernah dikoreksi.
+        res = await db.bookings.update_one({"id": booking_id, "refund_posted": {"$ne": True}},
+                                           {"$inc": {"paid_amount": -money(refund)}, "$set": {"refund_posted": True}})
+        if res.modified_count:
             await refresh_payment_status(db, booking_id)
     # E26: auto-invoice DENDA sbg paper trail revenue (idempotent per booking).
     # Revenue sudah terekam via Σ payments (denda = paid_amount - refund_amount setelah cancel);

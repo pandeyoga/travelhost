@@ -199,6 +199,9 @@ async def finalize_trip_completion(db, trip: dict, user=None, odometer_end=None,
     await assert_trip_open(db, trip, "diselesaikan", allow_completed=True)
     trip_id = trip["id"]
     if trip.get("status") == "completed":
+        # L-15/R4-12: crash setelah trip `completed` dulu meninggalkan booking `ongoing` & fee sopir 0
+        # selamanya (panggilan ulang keluar di sini). Kini langkah sesudahnya diulang secara idempoten.
+        await _repair_completed(db, trip, user)
         return safe_doc(await db.trips.find_one({"id": trip_id}, {"_id": 0}))
     if trip.get("status") == "standby" and not force:
         raise TripStateError("Trip belum dimulai — sopir harus check-in (berangkat menjemput) dulu")
@@ -271,31 +274,8 @@ async def finalize_trip_completion(db, trip: dict, user=None, odometer_end=None,
             except Exception:  # noqa: BLE001
                 pass
 
-    # (3b) Kredit FEE driver per keberangkatan (rate ditetapkan saat assign) — idempotent
-    # per trip: trip yang sama tidak pernah menambah saldo dua kali.
-    fresh = await db.trips.find_one({"id": trip_id}, {"_id": 0}) or trip
-    if fresh.get("driver_id") and float(fresh.get("driver_fee_rate") or 0) > 0:
-        dup = await db.driver_fee_entries.find_one({"trip_id": trip_id}, {"_id": 0, "id": 1})
-        if not dup:
-            bk_fee = await db.bookings.find_one({"id": fresh.get("booking_id")}, {"_id": 0, "code": 1}) or {}
-            drv_fee = await db.drivers.find_one({"id": fresh["driver_id"]}, {"_id": 0, "name": 1}) or {}
-            days = max(1, int(fresh.get("driver_fee_days") or 1))
-            rate = money(fresh.get("driver_fee_rate"))
-            amount = money(fresh.get("driver_fee_total") or rate * days)
-            entry = {
-                "id": new_id("dfe"), "driver_id": fresh["driver_id"],
-                "driver_name": drv_fee.get("name"), "trip_id": trip_id,
-                "booking_id": fresh.get("booking_id"), "booking_code": bk_fee.get("code"),
-                "rate": rate, "days": days, "amount": amount,
-                "status": "earned", "created_at": now_iso(),
-            }
-            try:  # unik per trip_id (index server.py) → finalize paralel tak mengkredit dua kali
-                await db.driver_fee_entries.insert_one(dict(entry))
-                # Biaya diakui SAAT DIPEROLEH (akrual, terkait trip & unit) — bukan saat dicairkan.
-                from services.driver_fee_ledger import accrue_fee
-                await accrue_fee(db, entry, fresh)
-            except DuplicateKeyError:
-                pass
+    # (3b) Kredit FEE driver per keberangkatan (rate ditetapkan saat assign) — idempotent per trip.
+    await _credit_driver_fee(db, trip_id, trip)
 
     await notify_ops(db, trip, "completed", f"Trip selesai: {await _trip_ref(db, trip)}",
                      f"Jarak {dist or 0:g} km ({basis or 'tanpa odometer'})." if dist else "Trip ditutup.")
@@ -516,3 +496,49 @@ async def sync_trip_revenue(db, booking: dict) -> int:
         await recompute_trip_profit(db, t["id"])
         n += 1
     return n
+
+
+async def _credit_driver_fee(db, trip_id: str, trip: dict) -> None:
+    """Kredit fee sopir utk trip selesai — idempotent (unik per trip_id). Dipakai penyelesaian normal
+    DAN perbaikan trip yang selesai tetapi langkah sesudahnya terputus (L-15/R4-12)."""
+    fresh = await db.trips.find_one({"id": trip_id}, {"_id": 0}) or trip
+    if fresh.get("driver_id") and float(fresh.get("driver_fee_rate") or 0) > 0:
+        dup = await db.driver_fee_entries.find_one({"trip_id": trip_id}, {"_id": 0, "id": 1})
+        if not dup:
+            bk_fee = await db.bookings.find_one({"id": fresh.get("booking_id")}, {"_id": 0, "code": 1}) or {}
+            drv_fee = await db.drivers.find_one({"id": fresh["driver_id"]}, {"_id": 0, "name": 1}) or {}
+            days = max(1, int(fresh.get("driver_fee_days") or 1))
+            rate = money(fresh.get("driver_fee_rate"))
+            amount = money(fresh.get("driver_fee_total") or rate * days)
+            entry = {
+                "id": new_id("dfe"), "driver_id": fresh["driver_id"],
+                "driver_name": drv_fee.get("name"), "trip_id": trip_id,
+                "booking_id": fresh.get("booking_id"), "booking_code": bk_fee.get("code"),
+                "rate": rate, "days": days, "amount": amount,
+                "status": "earned", "created_at": now_iso(),
+            }
+            try:  # unik per trip_id (index server.py) → finalize paralel tak mengkredit dua kali
+                await db.driver_fee_entries.insert_one(dict(entry))
+                # Biaya diakui SAAT DIPEROLEH (akrual, terkait trip & unit) — bukan saat dicairkan.
+                from services.driver_fee_ledger import accrue_fee
+                await accrue_fee(db, entry, fresh)
+            except DuplicateKeyError:
+                pass
+
+
+async def _repair_completed(db, trip: dict, user=None) -> None:
+    """Lanjutkan efek penyelesaian yang terputus: armada dilepas, booking → completed (CAS), status bayar,
+    fee sopir. Semua langkah idempoten; aman dipanggil pada checkout ganda biasa."""
+    from services.finance import refresh_payment_status
+    trip_id = trip["id"]
+    await release_vehicle(db, trip.get("vehicle_id"), exclude_trip_id=trip_id)
+    bkid = trip.get("booking_id")
+    if bkid:
+        res = await db.bookings.update_one({"id": bkid, "status": {"$in": ["ongoing", "confirmed"]}},
+                                           {"$set": {"status": "completed"}})
+        await refresh_payment_status(db, bkid)
+        if res.modified_count:
+            from services.audit import record
+            await record(db, actor=user or {}, action="trip_complete", entity_type="booking", entity_id=bkid,
+                         summary="Perbaikan: trip sudah selesai → booking completed (penyelesaian sempat terputus)")
+    await _credit_driver_fee(db, trip_id, trip)

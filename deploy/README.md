@@ -47,11 +47,72 @@ Hasil: Media Library → folder "Konten Situs"; destinasi Bromo/Yogyakarta/Bandu
 Beranda punya hero + section "Galeri Momen Tamu"; hero semua halaman terisi; 3 testimoni tamu.
 Semua tetap bisa disunting dari ERP → Konten Web.
 
-## 4. Backup / restore
+## 4. Backup / restore (lokal + offsite terenkripsi + uji pulih)
 
 ```bash
 bash deploy/backup.sh                                          # manual (cron harian 02:00 sudah dipasang)
 bash deploy/backup.sh restore deploy/backups/travel-2026-06-01_0200.archive.gz
+bash deploy/backup.sh offsite-status                           # target & kapan terakhir sukses
+bash deploy/restore_test.sh                                    # uji pulih (cron bulanan tgl 1, 03:30)
+```
+
+Setiap backup menghasilkan di `deploy/backups/` (disimpan **14 hari**): `travel-<waktu>.archive.gz`
+(database), `.uploads.tar.gz` (bukti bayar & foto), dan `.manifest.json` (jumlah dokumen per koleksi
+saat backup — pembanding uji pulih).
+
+### 4a. Offsite terenkripsi (WAJIB diatur — keputusan pemilik KP-14)
+Tanpa offsite, backup hanya ada di disk VPS yang sama: VPS rusak/terhapus = seluruh catatan keuangan
+hilang. Selama belum diatur, setiap backup mencetak **PERINGATAN** (tidak gagal). Isi di `deploy/.env`:
+
+```bash
+# 1) Kunci enkripsi — PILIH SATU:
+#    a. age (disarankan): buat pasangan kunci di LAPTOP owner (bukan di VPS), simpan kunci privat di
+#       tempat aman (password manager + cetak); VPS hanya menyimpan kunci PUBLIK → pencuri VPS tak bisa
+#       membuka backup lama.   age-keygen -o rahaza-backup.key   (baris "public key: age1...")
+BACKUP_AGE_RECIPIENT=age1xxxxxxxx...
+#    b. gpg simetris (lebih sederhana, frasa sandi ikut tersimpan di VPS):
+# BACKUP_GPG_PASSPHRASE=<frasa sandi panjang acak>
+# 2) Tujuan — rclone remote (S3-compatible/Backblaze B2/Cloudflare R2/Google Drive …):
+#       rclone config   → buat remote mis. "b2"   lalu:
+BACKUP_OFFSITE_TARGET=b2:rahaza-backup/travel
+#    atau aws cli ke S3 / S3-compatible:
+# BACKUP_OFFSITE_TARGET=s3://rahaza-backup/travel
+# BACKUP_S3_ENDPOINT=https://<endpoint-s3-compatible>      (kosong = AWS S3)
+# 3) Opsional
+# BACKUP_OFFSITE_REQUIRED=1      # gagal unggah offsite → backup.sh exit≠0 (default: peringatan saja)
+# BACKUP_KEEP_DAILY=35  BACKUP_KEEP_MONTHLY=400  BACKUP_KEEP_YEARLY=3660   # retensi offsite (hari, rclone)
+```
+
+Yang diunggah: satu bundel `travel-<waktu>.bundle.tar.age|.gpg` (db + unggahan + manifest) ke
+`<target>/daily/`; tanggal 1 juga ke `monthly/`, 1 Januari juga ke `yearly/`. Retensi offsite dipangkas
+otomatis lewat rclone (35 hari / ±13 bulan / 10 tahun — usulan KP-14, retensi pajak **perlu dikonfirmasi
+ke konsultan**); untuk `s3://` pasang *lifecycle rule* bucket dengan masa yang sama. Data keuangan **tidak
+pernah** dikirim keluar tanpa enkripsi: target diisi tanpa kunci → unggahan dilewati + peringatan.
+
+Pemulihan bencana (VPS baru): pasang ulang (`install_vps.sh`), isi `BACKUP_OFFSITE_TARGET` + konfigurasi
+rclone/aws yang sama, lalu
+```bash
+bash deploy/backup.sh fetch latest                                  # → deploy/backups/travel-…bundle.tar.age
+BACKUP_AGE_IDENTITY=/root/rahaza-backup.key bash deploy/backup.sh restore deploy/backups/travel-…bundle.tar.age
+```
+(hapus berkas kunci privat dari VPS setelah selesai).
+
+### 4b. Uji pulih
+`deploy/restore_test.sh` memulihkan arsip terbaru ke container Mongo **sementara** (produksi tidak
+disentuh), membandingkan jumlah dokumen dengan manifest, memeriksa arsip unggahan, lalu menjalankan
+pemeriksa integritas baca-saja. Hasil ditambahkan ke `deploy/backups/restore_test.log`.
+`bash deploy/restore_test.sh --offsite` menguji jalur bencana penuh (unduh + dekripsi; butuh
+`BACKUP_AGE_IDENTITY` untuk age). Pemeriksa integritas juga bisa dijalankan kapan saja ke DB produksi:
+`docker compose exec -T backend python /app/scripts/verify_data_integrity.py --production`.
+
+### 4c. Replica set 1 node (opsional — keputusan pemilik K-13)
+Default tetap **standalone**. Aplikasi sudah menulis dengan `w:majority + journal` (tulisan diakui setelah
+masuk journal di disk). Replica set menambah oplog (backup `--oplog` = snapshot satu titik waktu),
+retryable writes, dan transaksi. Aktifkan di jendela perawatan ±5 menit, **setelah** uji pulih lulus:
+```bash
+bash deploy/enable_replset.sh            # idempoten: backup → --replSet rs0 → rs.initiate → URI ?replicaSet=rs0
+bash deploy/enable_replset.sh --status
+bash deploy/enable_replset.sh --disable  # kembali standalone
 ```
 
 ## 5. Perintah berguna

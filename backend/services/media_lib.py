@@ -37,6 +37,8 @@ import logging
 import re
 from pathlib import Path
 
+from pymongo.errors import DuplicateKeyError
+
 from core_utils import new_id, now_iso, safe_doc
 from services import media_store as ms
 
@@ -134,7 +136,15 @@ async def ensure_indexes(db):
     await db[MEDIA].create_index(
         "legacy_key", unique=True,
         partialFilterExpression={"legacy_key": {"$type": "string"}})
-    await db[FOLDERS].create_index([("parent_id", 1), ("name", 1)])
+    # L-82 / R4-31: nama folder UNIK per induk di tingkat database — dulu cari-lalu-buat tanpa unik,
+    # sehingga dua unggahan bukti pertama bersamaan membuat folder "Bukti Pembayaran" kembar (atau 500).
+    # Data kembar lama digabung oleh migrasi `2026-12-16-media-folders-unique-parent-name`.
+    await db[FOLDERS].create_index([("parent_id", 1), ("name", 1)], unique=True, name="parent_id_1_name_1")
+    # L-82: impor konten paralel dulu menghasilkan foto kembar ber-`import_key` sama. Unik untuk aset
+    # AKTIF saja (impor `--force` menghapus-lunak yang lama lalu membuat baru dengan kunci yang sama).
+    await db[MEDIA].create_index(
+        "import_key", unique=True, name="import_key_active_unique",
+        partialFilterExpression={"import_key": {"$type": "string"}, "deleted": False})
 
 
 # --------------------------------------------------------------------------- folder
@@ -212,8 +222,29 @@ async def create_folder(db, name: str, parent_id: str, user: dict) -> dict:
     doc = {"id": new_id("mdf"), "name": clean, "parent_id": parent,
            "created_by": (user or {}).get("email") or "", "created_at": now_iso(),
            "updated_at": now_iso()}
-    await db[FOLDERS].insert_one(dict(doc))
+    try:
+        await db[FOLDERS].insert_one(dict(doc))
+    except DuplicateKeyError:  # balapan: pembuat paralel menang di indeks unik (parent_id, name)
+        raise MediaLibError(f"Folder '{clean}' sudah ada di lokasi ini") from None
     return safe_doc(doc)
+
+
+async def ensure_folder(db, name: str, parent_id: str, user: dict) -> str:
+    """Cari-ATAU-buat folder secara atomik → id folder (L-82). Dipakai jalur sistem (bukti transfer,
+    impor konten, impor aset lama) yang dulu cari-lalu-buat sendiri sehingga dua permintaan paralel
+    menghasilkan folder kembar atau HTTP 500."""
+    parent = str(parent_id or "").strip()
+    clean = sanitize_text(name, 60)
+    found = await db[FOLDERS].find_one({"parent_id": parent, "name": clean}, {"_id": 0, "id": 1})
+    if found:
+        return found["id"]
+    try:
+        return (await create_folder(db, clean, parent, user))["id"]
+    except MediaLibError:
+        again = await db[FOLDERS].find_one({"parent_id": parent, "name": clean}, {"_id": 0, "id": 1})
+        if again:
+            return again["id"]
+        raise
 
 
 async def update_folder(db, folder_id: str, name=None, parent_id=None) -> dict:
@@ -249,7 +280,10 @@ async def update_folder(db, folder_id: str, name=None, parent_id=None) -> dict:
     if dup:
         raise MediaLibError("Sudah ada folder dengan nama itu di lokasi tujuan")
     patch["updated_at"] = now_iso()
-    await db[FOLDERS].update_one({"id": folder_id}, {"$set": patch})
+    try:
+        await db[FOLDERS].update_one({"id": folder_id}, {"$set": patch})
+    except DuplicateKeyError:  # balapan dgn rename/buat paralel (indeks unik parent_id+name)
+        raise MediaLibError("Sudah ada folder dengan nama itu di lokasi tujuan") from None
     return safe_doc({**doc, **patch})
 
 
@@ -259,6 +293,15 @@ async def delete_folder(db, folder_id: str) -> dict:
     if not doc:
         raise MediaLibError("Folder tidak ditemukan")
     parent = doc.get("parent_id") or ROOT
+    # L-82: subfolder yang dinaikkan tak boleh bentrok nama dengan saudara di induk (indeks unik) —
+    # tolak SEBELUM memindahkan apa pun agar tidak ada pemindahan setengah jalan.
+    subs = [d for d in await db[FOLDERS].find({"parent_id": folder_id}, {"_id": 0}).to_list(None)
+            if d.get("parent_id") == folder_id]
+    siblings = {d.get("name") for d in await db[FOLDERS].find({"parent_id": parent}, {"_id": 0}).to_list(None)
+                if (d.get("parent_id") or ROOT) == parent and d.get("id") != folder_id}
+    clash = sorted({d.get("name") for d in subs} & siblings)
+    if clash:
+        raise MediaLibError(f"Subfolder '{clash[0]}' sudah ada di folder induk — ganti nama salah satunya dulu")
     moved = await db[MEDIA].update_many({"folder_id": folder_id},
                                         {"$set": {"folder_id": parent, "updated_at": now_iso()}})
     subs = await db[FOLDERS].update_many({"parent_id": folder_id},
@@ -468,11 +511,7 @@ LEGACY_FOLDER_NAME = "CMS Lama (impor)"
 
 
 async def _legacy_folder_id(db, user: dict) -> str:
-    doc = await db[FOLDERS].find_one({"name": LEGACY_FOLDER_NAME, "parent_id": ROOT}, {"_id": 0, "id": 1})
-    if doc:
-        return doc["id"]
-    created = await create_folder(db, LEGACY_FOLDER_NAME, ROOT, user)
-    return created["id"]
+    return await ensure_folder(db, LEGACY_FOLDER_NAME, ROOT, user)
 
 
 async def import_legacy(db, user: dict) -> dict:

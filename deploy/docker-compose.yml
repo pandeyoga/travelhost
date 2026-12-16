@@ -2,7 +2,14 @@ services:
   mongo:
     image: mongo:7
     restart: unless-stopped
-    command: ["mongod", "--quiet", "--logpath", "/dev/null"]
+    # L-73: log mongod tidak lagi dibuang ke /dev/null — masuk log docker dgn rotasi 3×10 MB.
+    # L-74: MONGO_EXTRA_ARGS="--replSet rs0" diisi deploy/enable_replset.sh (OPSIONAL, keputusan K-13).
+    command: mongod --quiet ${MONGO_EXTRA_ARGS:-}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     # S-09 (opsional, TIDAK dipaksa): autentikasi Mongo. Kosong = tanpa autentikasi (perilaku lama).
     # Hanya berlaku saat volume data MASIH KOSONG (instalasi baru: MONGO_AUTH=true bash deploy/install_vps.sh).
     # Instalasi lama: buat user dulu secara manual — langkahnya di deploy/README.md §Keamanan.
@@ -27,8 +34,9 @@ services:
       mongo:
         condition: service_healthy
     environment:
-      # Dengan autentikasi Mongo: MONGO_URL=mongodb://USER:PASS@mongo:27017/?authSource=admin di deploy/.env
-      MONGO_URL: ${MONGO_URL:-mongodb://mongo:27017}
+      # Urutan: MONGO_URL_INTERNAL (replica set, enable_replset.sh) → MONGO_URL (mis. dgn autentikasi:
+      # mongodb://USER:PASS@mongo:27017/?authSource=admin) → bawaan. Auth + replset: isi keduanya di satu URL.
+      MONGO_URL: ${MONGO_URL_INTERNAL:-${MONGO_URL:-mongodb://mongo:27017}}
       DB_NAME: ${DB_NAME:-travel}
       # S-09: kunci vault kredensial integrasi (Meta/Google/WhatsApp) — dibuat install_vps.sh/update.sh.
       SETTINGS_ENCRYPTION_KEY_B64: ${SETTINGS_ENCRYPTION_KEY_B64:-}

@@ -40,7 +40,7 @@
 | `14_ANTI_UNDERDELIVERY_PROTOCOL.md` | **Anti under-deliver** (anti-excuse, assumption ledger, depth standard, delivery manifest) | Tier 0 |
 | `/app/design_guidelines.md` | **Design system lengkap** (token, tipografi, komponen, blueprint) | Tier 1 (frontend) |
 
-**Memory (`/app/memory/`):** `SESSION_LOG.md` (log per-sesi), `SESSION_HANDOFF.md` (handoff terakhir), `BUG_REGISTRY.md` (lacak bug \u2192 RC \u2192 gate), `DELIVERY_MANIFEST.md` (kontrak deliverable per fase), `GATE_RECEIPT.md` (bukti gate \u2014 auto-generate), `test_credentials.md` (akun demo — gitignored).
+**Memory (`/app/memory/`):** `INVARIANTS.md` (SSOT invariant: penjaga gate + invarian domain + proses migrasi/CI), `BUG_REGISTRY.md` (penunjuk register temuan hidup → `docs/audit/`), `GATE_RECEIPT.md` (bukti gate — auto-generate), `PRD.md`, `test_credentials.md` (akun demo — gitignored). _Diselaraskan 2026-12-16 (audit L-76): `SESSION_LOG.md`, `SESSION_HANDOFF.md`, `DELIVERY_MANIFEST.md` tidak ada lagi di repo — status kerja terakhir = register audit + `docs/audit/perbaikan/`._
 
 ---
 

@@ -29,6 +29,8 @@ say "Paket dasar & Docker"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq ca-certificates curl git ufw dnsutils openssl
+# Alat backup offsite terenkripsi (L-73): age/gpg untuk enkripsi, rclone untuk unggah (S3-compatible dll.).
+apt-get install -y -qq age gnupg rclone || echo "PERINGATAN: age/gnupg/rclone gagal dipasang — backup offsite tak tersedia"
 if ! command -v docker >/dev/null 2>&1; then
   curl -fsSL https://get.docker.com | sh
 fi
@@ -108,6 +110,10 @@ GOOGLE_MAPS_API_KEY=
 MAP_PROVIDER=
 EMERGENT_LLM_KEY=
 MEDIA_BACKEND=local
+# Backup offsite terenkripsi (deploy/README.md §4). Kosong = hanya backup lokal + PERINGATAN harian.
+BACKUP_OFFSITE_TARGET=
+BACKUP_AGE_RECIPIENT=
+BACKUP_GPG_PASSPHRASE=
 EOF
 else
   say "deploy/.env sudah ada — dipakai apa adanya"
@@ -141,9 +147,11 @@ fi
 say "Akun owner"
 docker compose exec -T backend python /app/deploy/create_owner.py
 
-say "Cron backup harian 02:00"
+say "Cron backup harian 02:00 + uji pulih bulanan (tgl 1, 03:30)"
 CRON_LINE="0 2 * * * bash $DEPLOY_DIR/backup.sh >> /var/log/travel-backup.log 2>&1"
-( crontab -l 2>/dev/null | grep -v 'deploy/backup.sh' ; echo "$CRON_LINE" ) | crontab -
+CRON_TEST="30 3 1 * * bash $DEPLOY_DIR/restore_test.sh >> /var/log/travel-restore-test.log 2>&1"
+( crontab -l 2>/dev/null | grep -v -e 'deploy/backup.sh' -e 'deploy/restore_test.sh' ; echo "$CRON_LINE"; echo "$CRON_TEST" ) | crontab -
+grep -q '^BACKUP_OFFSITE_TARGET=.\+' "$ENV_FILE" || echo "PERINGATAN: backup offsite belum diatur — lihat deploy/README.md §4 (BACKUP_OFFSITE_TARGET + kunci enkripsi)."
 
 DOMAIN_VAL="$(grep '^DOMAIN=' "$ENV_FILE" | cut -d= -f2-)"
 ERP_VAL="$(grep '^ERP_DOMAIN=' "$ENV_FILE" | cut -d= -f2-)"

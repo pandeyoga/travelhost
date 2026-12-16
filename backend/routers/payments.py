@@ -43,6 +43,15 @@ async def create_payment(body: PaymentCreate, user=Depends(FIN)):
     amount = money(body.amount)  # RC-11: rupiah integer (bebas drift float)
     if amount <= 0:
         raise HTTPException(status_code=400, detail="Nominal pembayaran harus lebih dari 0")
+    # Validasi SEMUA input SEBELUM paid_amount dinaikkan (B-01: dulu jenis/metode tak sah ditolak 400
+    # SETELAH $inc → booking tercatat terbayar tanpa catatan pembayaran, hilang dari piutang).
+    # INV-REF-01: jenis & metode pembayaran menggerakkan DP-gate, laporan kas, dan rekonsiliasi.
+    ptype = must_be_choice(body.type, PAYMENT_TYPES, field_label="Jenis pembayaran", default="settlement")
+    pmethod = must_be_choice(body.method, PAYMENT_METHODS, field_label="Metode pembayaran", default="transfer")
+    if ptype == "refund":
+        # A2-03: "refund" lewat endpoint ini dulu MENAMBAH terbayar & pendapatan. Pengembalian dana
+        # dicatat lewat pembatalan booking (payment negatif idempoten, services.booking_cancel).
+        raise HTTPException(status_code=400, detail="Pengembalian dana dicatat lewat Batalkan booking, bukan sebagai pembayaran masuk")
     # IDEMPOTENCY (anti double-submit / retry jaringan / klik-ganda): bila client mengirim
     # idempotency_key & pembayaran dgn key itu SUDAH ada → replay (kembalikan yg lama, TANPA
     # menambah paid_amount / membuat catatan ganda). Tanpa ini, retry menggandakan pembayaran.
@@ -77,12 +86,7 @@ async def create_payment(body: PaymentCreate, user=Depends(FIN)):
         )
     doc = {
         "id": new_id("pay"), "booking_id": body.booking_id, "amount": amount,
-        # INV-REF-01: jenis & metode pembayaran menggerakkan DP-gate, laporan kas, dan
-        # rekonsiliasi. Nilai di luar daftar membuat DP tidak dikenali sebagai DP.
-        "type": must_be_choice(body.type, PAYMENT_TYPES, field_label="Jenis pembayaran",
-                               default="settlement"),
-        "method": must_be_choice(body.method, PAYMENT_METHODS, field_label="Metode pembayaran",
-                                 default="transfer"),
+        "type": ptype, "method": pmethod,
         "note": body.note or "", "recorded_by": user.get("id"), "paid_at": now_iso(),
         "idempotency_key": idem,
     }

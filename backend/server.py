@@ -307,6 +307,12 @@ async def _startup():
         await _crd.ensure_indexes(db)
     except Exception as exc:  # index opsional; jangan gagalkan boot
         logger.warning("index init skip: %s", exc)
+    try:  # B-02: event lama dgn dedupe_key null memblokir event tanpa kunci berikutnya (indeks sparse)
+        res = await db.events.update_many({"dedupe_key": None}, {"$unset": {"dedupe_key": ""}})
+        if res.modified_count:
+            logger.info("events: %s dedupe_key null dibersihkan", res.modified_count)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("bersihkan dedupe_key null skip: %s", exc)
     try:  # rule otomasi sistem baru / teks bawaan lama → selaras dgn services.automation.default_rules
         from services.automation import sync_system_rules
         res = await sync_system_rules(db)

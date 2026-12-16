@@ -89,9 +89,13 @@ async def emit(db, event_type, payload=None, *, source="system", ref_type=None,
         doc = {
             "id": new_id("evt"), "type": event_type, "payload": payload or {},
             "source": source, "ref_type": ref_type, "ref_id": ref_id,
-            "dedupe_key": dedupe_key, "processed": False, "runs_created": 0,
-            "created_at": now_iso(),
+            "processed": False, "runs_created": 0, "created_at": now_iso(),
         }
+        # B-02: field dedupe_key HANYA ditulis bila ada. Indeks unik `sparse` tetap mengindeks nilai
+        # null, jadi dulu event tanpa kunci kedua dst. (mis. setiap wa.inbound) gagal E11000 diam-diam
+        # → otomasi/notifikasi pesan WA masuk mati.
+        if dedupe_key:
+            doc["dedupe_key"] = dedupe_key
         await db.events.insert_one(doc)
         runs = 0
         try:

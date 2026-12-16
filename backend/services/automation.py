@@ -187,10 +187,15 @@ async def _do_enroll_sequence(db, params, payload, rule):
             "detail": seq.get("name") if enr else "sudah aktif"}
 
 
-async def _execute_action(db, action, payload, rule, event):
+async def _execute_action(db, action, payload, rule, event, damp=None):
     t = (action.get("type") or "").lower()
     params = action.get("params") or {}
     if t == "send_wa":
+        if damp and not params.get("to"):
+            # H-12/K-21: WA PELANGGAN per unit milik anak grup diredam — pelanggan menerima SATU WA per grup
+            # (event tingkat grup membawa `group_id`). WA ke nomor tetap (`to`, mis. sopir/internal) tetap jalan.
+            return {"type": "send_wa", "status": "skipped",
+                    "detail": f"diredam: unit grup {damp.get('group_code')} (WA dikirim per grup)"}
         return await _do_send_wa(db, params, payload, rule)
     if t == "create_notification":
         return await _do_notification(db, params, payload, rule, event, kind="automation")
@@ -211,6 +216,8 @@ async def process_event(db, event):
     payload = event.get("payload") or {}
     rules = await db.automation_rules.find(
         {"event_type": etype, "enabled": True}, {"_id": 0}).to_list(200)
+    from services.booking_groups import damp_target, on_child_event
+    damp = await damp_target(db, event)
     created = 0
     for rule in rules:
         dedupe = f"{rule['id']}:{event['id']}"
@@ -241,7 +248,7 @@ async def process_event(db, event):
         status = "success"
         for action in rule.get("actions") or []:
             try:
-                res = await _execute_action(db, action, payload, rule, event)
+                res = await _execute_action(db, action, payload, rule, event, damp)
             except Exception as exc:  # noqa: BLE001
                 res = {"type": action.get("type"), "status": "failed", "detail": str(exc)[:160]}
             results.append(res)
@@ -253,6 +260,11 @@ async def process_event(db, event):
         await db.automation_rules.update_one(
             {"id": rule["id"]}, {"$inc": {"run_count": 1}, "$set": {"last_run_at": now_iso()}})
         created += 1
+    if damp:  # agregasi: semua unit ditugaskan / keberangkatan per hari / semua selesai → satu event grup
+        try:
+            await on_child_event(db, event, damp)
+        except Exception as exc:  # noqa: BLE001 — otomasi tak boleh menggagalkan alur bisnis
+            logger.warning("agregasi event grup gagal utk %s: %s", etype, exc)
     return created
 
 

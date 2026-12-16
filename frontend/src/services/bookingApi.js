@@ -71,6 +71,31 @@ export async function uploadPaymentProof(code, { token, file, amount, senderName
   return data;
 }
 
+// --- Status GRUP multi-unit (GRP-xxxx, H-11): tautan ber-token HMAC + unggah bukti transfer grup.
+export async function lookupGroup({ code, phone }) {
+  const { data } = await apiClient.post("/public/booking/group/lookup", { code, phone });
+  return data;
+}
+
+export async function getGroupStatus(code, token) {
+  const { data } = await apiClient.get(`/public/booking/group/${encodeURIComponent(code)}`, { params: { token } });
+  return data;
+}
+
+export async function uploadGroupProof(code, { token, file, amount, senderName, bank, note }) {
+  const form = new FormData();
+  form.append("image", file);
+  form.append("token", token || "");
+  form.append("amount", String(amount || 0));
+  form.append("sender_name", senderName || "");
+  form.append("bank", bank || "");
+  form.append("note", note || "");
+  const { data } = await apiClient.post(
+    `/public/booking/group/${encodeURIComponent(code)}/proof`, form,
+    { headers: { "Content-Type": "multipart/form-data" } });
+  return data;
+}
+
 export async function cancelBooking(code, { token, reason }) {
   const { data } = await apiClient.post(
     `/public/booking/${encodeURIComponent(code)}/cancel`, { token, reason: reason || "" });

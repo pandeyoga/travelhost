@@ -246,8 +246,8 @@ async def reverse_payment(payment_id: str, body: PaymentReverse, user=Depends(OW
     rev = {"id": new_id("pay"), "booking_id": pay["booking_id"], "amount": -amount, "type": "reversal",
            "method": pay.get("method"), "reverses": payment_id, "note": f"Pembalik: {body.reason.strip()}",
            "recorded_by": user.get("id"), "paid_at": ts}
-    if pay.get("cash_effect") is False:
-        rev["cash_effect"] = False
+    if pay.get("cash_effect") in (False, "none"):
+        rev["cash_effect"] = "none"
     try:
         await db.payments.insert_one(dict(rev))
     except DuplicateKeyError:

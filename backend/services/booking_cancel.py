@@ -79,7 +79,7 @@ async def post_cancellation(db, booking: dict, *, reason: str, cfee: float, refu
                 "booking_id": booking_id,
                 "amount": -money(refund),  # negatif → mengurangi paid_amount
                 "type": "refund",
-                "method": "refund",
+                "method": "refund", "cash_effect": "out",  # H-04/R5 §3.3: kas keluar (satu field utk laporan)
                 "note": f"Refund pembatalan: {reason}" if reason else "Refund pembatalan",
                 "recorded_by": (user or {}).get("id"),
                 "paid_at": ts,

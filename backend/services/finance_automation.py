@@ -217,33 +217,35 @@ async def reconciliation(db):
     """Bandingkan tiap invoice vs BAGIAN pembayaran yang dialokasikan kepadanya
     (documents.invoice_paid_portion). Invoice batal (void) tidak direkonsiliasi.
     'lebih' = booking terbayar melebihi rentang invoice terakhirnya (kelebihan bayar nyata)."""
-    from services.documents import invoice_paid_portion
+    from services.documents import basis_from_map, invoice_paid_portion
     pay = await _payments_by_booking(db)
     invoices = await db.invoices.find({"status": {"$ne": "void"}}, {"_id": 0}).to_list(None)  # L-21: tanpa potong
     bookings = await db.bookings.find({"id": {"$in": list({i.get("booking_id") for i in invoices})}},
                                       {"_id": 0, "id": 1, "code": 1, "customer_name": 1}).to_list(None)
     bk = {b["id"]: b for b in bookings}
     tops = {}  # booking → (ujung rentang tagihan tertinggi, id invoice-nya)
+    def _key(i):  # H-07: invoice grup (booking_id None) berbasis Σ unit grupnya — bukan booking mana pun
+        return f"group:{i.get('group_id')}" if i.get("scope") == "group" else i.get("booking_id")
     for i in invoices:
         end = float(i.get("paid_before") or 0) + float(i.get("amount") or 0)
-        if end >= tops.get(i.get("booking_id"), (-1.0, None))[0]:
-            tops[i.get("booking_id")] = (end, i.get("id"))
+        if end >= tops.get(_key(i), (-1.0, None))[0]:
+            tops[_key(i)] = (end, i.get("id"))
     items = []
     summary = {"lunas": 0, "sebagian": 0, "belum": 0, "lebih": 0,
                "total_invoiced": 0.0, "total_paid": 0.0}
     for inv in invoices:
         amount = round(float(inv.get("amount", 0) or 0), 2)
-        bk_paid = float(pay.get(inv.get("booking_id"), 0.0))
+        bk_paid = basis_from_map(inv, pay)
         paid = float(invoice_paid_portion(inv, bk_paid))
-        top_end, top_id = tops[inv.get("booking_id")]
+        top_end, top_id = tops[_key(inv)]
         if inv.get("id") == top_id and bk_paid > top_end + 0.01:
             paid = round(paid + bk_paid - top_end, 2)  # kelebihan bayar → invoice teratas booking
         st = _recon_status(amount, paid)
         b = bk.get(inv.get("booking_id"), {})
         items.append({
             "invoice_id": inv.get("id"), "number": inv.get("number"),
-            "booking_id": inv.get("booking_id"), "booking_code": b.get("code"),
-            "customer_name": b.get("customer_name"),
+            "booking_id": inv.get("booking_id"), "booking_code": b.get("code") or inv.get("booking_code"),
+            "customer_name": b.get("customer_name") or inv.get("customer_name"), "group_id": inv.get("group_id"),
             "invoice_amount": amount, "paid": paid, "diff": round(paid - amount, 2),
             "recon_status": st, "invoice_status": inv.get("status"), "due_at": inv.get("due_at"),
         })
@@ -258,13 +260,13 @@ async def reconciliation(db):
 async def sync_invoice_statuses(db):
     """Update invoices.status mengikuti pembayaran (paid/partial/sent)."""
     from core_utils import now_iso
-    from services.documents import invoice_paid_portion
+    from services.documents import basis_from_map, invoice_paid_portion
     pay = await _payments_by_booking(db)
     # Invoice batal TIDAK disentuh (dulu sinkron menghidupkan 'void' jadi 'sent'/'paid').
     invoices = await db.invoices.find({"status": {"$ne": "void"}},
                                       {"_id": 0, "id": 1, "amount": 1, "booking_id": 1, "status": 1,
                                        "number": 1, "paid_before": 1, "type": 1, "allocated_amount": 1,
-                                       "paid_at": 1}).to_list(None)
+                                       "paid_at": 1, "scope": 1, "booking_ids": 1}).to_list(None)
     # E-09: invoice booking BATAL tidak disinkronkan ulang — statusnya ditetapkan saat pembatalan
     # (void tagihan terbuka, invoice denda berstatus jujur); invoice denda diselaraskan lewat pembayarannya.
     cancelled = set(await db.bookings.distinct("id", {"status": "cancelled",
@@ -273,7 +275,7 @@ async def sync_invoice_statuses(db):
     updated = []
     for inv in invoices:
         amount = float(inv.get("amount", 0) or 0)
-        paid = float(invoice_paid_portion(inv, pay.get(inv.get("booking_id"), 0.0)))
+        paid = float(invoice_paid_portion(inv, basis_from_map(inv, pay)))  # H-07: grup = Σ unit
         new_status = _status_from_paid(amount, paid, inv.get("status"))
         if new_status != inv.get("status"):
             # L-32: `paid_at` diisi juga oleh sinkron massal (dulu hanya sinkron per-bayar).
@@ -311,7 +313,8 @@ async def cashflow(db, months_back=6, horizon=3):
     months = _month_keys(months_back)
     cash_date = {"$ifNull": [{"$cond": [{"$eq": ["$refund_status", "paid"]}, "$refund_paid_at", "$paid_at"]}, ""]}
     pay_rows = await db.payments.aggregate([
-        {"$match": {"cash_effect": {"$ne": False},
+        # Non-kas: potongan PPh 23 (L-23, `cash_effect` False lama / "none") & realokasi antar-unit grup (H-10).
+        {"$match": {"cash_effect": {"$nin": [False, "none"]},
                     "$or": [{"type": {"$ne": "refund"}}, {"refund_status": None}, {"refund_status": "paid"}]}},
         {"$group": {"_id": {"m": wib_month_expr(cash_date), "refund": {"$eq": ["$type", "refund"]}},
                     "t": {"$sum": {"$ifNull": ["$amount", 0]}}}},
@@ -323,6 +326,22 @@ async def cashflow(db, months_back=6, horizon=3):
             cout[k] = cout.get(k, 0.0) + abs(float(r["t"]))
         else:
             cin[k] = cin.get(k, 0.0) + float(r["t"])
+    # H-04: TITIPAN grup (uang diterima, belum dialokasikan ke unit) = kas masuk pada bulan transfernya;
+    # pengembalian titipan = kas KELUAR pada bulan refund. Σ kas grup = Σ group_payments.
+    tit_rows = await db.group_payments.aggregate([
+        {"$match": {"$or": [{"kind": "receipt"}, {"kind": "refund", "source": "titipan", "state": "applied"}]}},
+        {"$group": {"_id": {"m": wib_month_expr({"$ifNull": ["$paid_at", ""]}), "kind": "$kind"},
+                    "t": {"$sum": {"$cond": [{"$eq": ["$kind", "receipt"]},
+                                             {"$add": [{"$ifNull": ["$unapplied_amount", 0]},
+                                                       {"$ifNull": ["$titipan_refunded", 0]}]},
+                                             {"$ifNull": ["$amount", 0]}]}}}},
+    ]).to_list(None)
+    for r in tit_rows:
+        k = r["_id"]["m"]
+        if r["_id"]["kind"] == "receipt":
+            cin[k] = cin.get(k, 0.0) + float(r["t"])
+        else:
+            cout[k] = cout.get(k, 0.0) + abs(float(r["t"]))
     # KAS keluar = uang yang benar-benar keluar (basis kas). Dulu semua expense dihitung pada
     # created_at → akrual payroll yang BELUM dibayar ikut jadi kas keluar.
     #  - expense biasa (tanpa flag `paid`)            → tanggal dibuat

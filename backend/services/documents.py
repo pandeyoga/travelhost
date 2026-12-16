@@ -222,6 +222,9 @@ def _join_note(*parts) -> str:
 
 async def invoice_pdf(db, inv: dict, issuer: dict = None) -> bytes:
     booking = await db.bookings.find_one({"id": inv.get("booking_id")}, {"_id": 0}) or {}
+    if inv.get("scope") == "group":  # H-07: invoice grup — kode GRP, N unit, baris per unit beku (inv.items)
+        from services.group_docs import group_booking_view
+        booking = await group_booking_view(db, inv)
     cfg = await invoice_config(db)
     code = KIND_CODE.get(inv.get("kind"), "INVOICE")
     layout = await dl.get_layout(db, code)
@@ -336,6 +339,24 @@ def invoice_paid_portion(inv: dict, booking_paid) -> int:
     """
     before, amount = money(inv.get("paid_before") or 0), money(inv.get("amount") or 0)
     return max(0, min(money(booking_paid) - before, amount))
+
+
+async def paid_basis(db, inv: dict) -> int:
+    """Basis pembayaran sebuah invoice: terbayar booking-nya; invoice GRUP (scope=group, H-07) = Σ terbayar
+    unit di `booking_ids` (komposisi beku saat terbit). Realokasi antar-unit tak mengubah basis grup."""
+    if inv.get("scope") == "group":
+        rows = await db.bookings.find({"id": {"$in": inv.get("booking_ids") or []}},
+                                      {"_id": 0, "paid_amount": 1}).to_list(60)
+        return sum(money(r.get("paid_amount")) for r in rows)
+    bk = await db.bookings.find_one({"id": inv.get("booking_id")}, {"_id": 0, "paid_amount": 1}) or {}
+    return money(bk.get("paid_amount"))
+
+
+def basis_from_map(inv: dict, paid_by_booking: dict) -> float:
+    """Versi tanpa DB dari paid_basis untuk pemindai massal (rekonsiliasi/sinkron status)."""
+    if inv.get("scope") == "group":
+        return sum(float(paid_by_booking.get(b, 0.0) or 0) for b in inv.get("booking_ids") or [])
+    return float(paid_by_booking.get(inv.get("booking_id"), 0.0) or 0)
 
 
 def invoice_status_for(inv: dict, covered, *, keep_paid: bool = True) -> str:

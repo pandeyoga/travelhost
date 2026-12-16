@@ -121,12 +121,12 @@ async def _record(db, body, user, idem, *, notify: bool, promote: bool, extra: d
         )
     doc = {
         "id": new_id("pay"), "booking_id": body.booking_id, "amount": amount,
-        "type": ptype, "method": pmethod,
+        "type": ptype, "method": pmethod, "cash_effect": "in",  # H-04/R5 §3.3: laporan kas cukup baca satu field
         "note": body.note or "", "recorded_by": user.get("id"), "paid_at": now_iso(),
         "idempotency_key": idem, **(extra or {}),
     }
     if ptype in NON_CASH_TYPES:  # L-23: menutup piutang, BUKAN kas masuk (bukti potong = dokumennya)
-        doc.update({"cash_effect": False, "withholding_ref": withholding_ref[:80]})
+        doc.update({"cash_effect": "none", "withholding_ref": withholding_ref[:80]})  # enum in|out|none (R5 §3.3)
     try:
         await db.payments.insert_one(doc)
     except DuplicateKeyError:
@@ -219,3 +219,59 @@ async def _repair_after_replay(db, prior: dict, user, *, promote: bool) -> None:
                      summary=f"Catat pembayaran Rp {money(prior.get('amount')):,} (dilengkapi saat replay)".replace(",", "."))
     if promote:
         await promote_if_dp_met(db, bid, user)
+
+
+GROUP_RECEIVING = ("hold", "confirmed", "ongoing", "completed")
+
+
+async def post_group_line(db, *, booking_id: str, amount: int, ptype: str, method: str, cash_effect: str,
+                          key: str, note: str, user, extra: dict = None) -> dict:
+    """SATU baris alokasi pembayaran GRUP (penerimaan, realokasi ±, refund −) — dipanggil hanya oleh
+    services.booking_groups / services.group_ops DI BAWAH `active_op` grup (anak grup tidak bisa dibayar,
+    dibatalkan, atau dijadwal ulang lewat jalur per unit).
+
+    Urutan crash-safe (R5-01/H-02): baris `payments` ber-kunci unik DITULIS DULU, lalu `paid_amount`
+    digerakkan `$inc` SEKALI dengan penanda `group_lines` di booking. Diulang setelah crash di titik mana pun
+    → tidak ada baris ganda dan tidak ada `$inc` ganda (jalur lama: `$inc` dulu lalu insert → crash di
+    antaranya membuat terbayar naik tanpa catatan, dan ulang menaikkan lagi)."""
+    amount = int(amount)
+    booking = await db.bookings.find_one({"id": booking_id}, {"_id": 0})
+    if not booking:
+        raise HTTPException(status_code=400, detail="Booking tidak ditemukan")
+    prior = await db.payments.find_one({"idempotency_key": key}, {"_id": 0})
+    if prior:
+        if prior.get("booking_id") != booking_id or money(prior.get("amount")) != amount:
+            raise HTTPException(status_code=409, detail="Kunci idempoten sudah dipakai untuk pembayaran lain")
+        doc = prior
+        if not prior.get("group_line"):  # baris lama (record_payment: $inc sudah terjadi) → jangan $inc lagi
+            return safe_doc(prior)
+    else:
+        paid, total = money(booking.get("paid_amount")), money(booking.get("total_amount"))
+        if amount > 0:
+            if booking.get("status") not in GROUP_RECEIVING:
+                raise HTTPException(status_code=400, detail=(
+                    f"Unit {booking.get('code')} berstatus {booking.get('status')} — tidak bisa menerima alokasi"))
+            if paid + amount > total:
+                raise HTTPException(status_code=400, detail=(
+                    f"Alokasi melebihi sisa tagihan unit {booking.get('code')} (sisa Rp {max(total - paid, 0):,})"
+                ).replace(",", "."))
+        elif paid + amount < 0:
+            raise HTTPException(status_code=400, detail=f"Terbayar unit {booking.get('code')} tidak cukup untuk dipindah/dikembalikan")
+        doc = {"id": new_id("pay"), "booking_id": booking_id, "amount": amount, "type": ptype, "method": method,
+               "cash_effect": cash_effect, "note": (note or "")[:400], "recorded_by": (user or {}).get("id"),
+               "paid_at": now_iso(), "idempotency_key": key, "group_line": True, **(extra or {})}
+        try:
+            await db.payments.insert_one(dict(doc))
+        except DuplicateKeyError:
+            doc = await db.payments.find_one({"idempotency_key": key}, {"_id": 0}) or doc
+    moved = await db.bookings.find_one_and_update(
+        {"id": booking_id, "group_lines": {"$ne": key}},
+        {"$inc": {"paid_amount": amount}, "$push": {"group_lines": key}}, return_document=ReturnDocument.AFTER)
+    if moved:
+        await db.bookings.update_one({"id": booking_id, "paid_amount": moved.get("paid_amount")}, {"$set": {
+            "payment_status": derive_payment_status(money(moved.get("paid_amount")), money(moved.get("total_amount")))}})
+        from services.documents import sync_invoice_status
+        await sync_invoice_status(db, booking_id)
+        await record(db, actor=user or {}, action="create", entity_type="payment", entity_id=doc["id"], after=doc,
+                     summary=(f"Baris grup {ptype} Rp {amount:,} booking {booking.get('code')}").replace(",", "."))
+    return safe_doc(doc)

@@ -2,6 +2,8 @@
 // Permintaan klien: 1 pelanggan memesan ≥5 unit sekaligus TANPA input satu per satu. Jadwal & rute diisi
 // SEKALI, lalu armada dipilih dari matriks ketersediaan (centang). Sopir/harga per unit opsional.
 // Kunci idempoten dibuat saat dialog dibuka & dipakai ulang saat kirim ulang → klik ganda = satu grup.
+// H-16: waktu dikirim ber-zona WIB (+07:00) — dulu toISOString() memakai zona peramban.
+// H-14: mode harga PAKET — satu harga untuk semua unit, dibagi server berbobot tarif (pratinjau /quote).
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
@@ -41,11 +43,15 @@ export default function GroupBookingDialog({ open, onOpenChange, onCreated }) {
   const [picked, setPicked] = useState({}); // vehicle_id -> {driver_id, base_price}
   const [saving, setSaving] = useState(false);
   const [idemKey, setIdemKey] = useState("");
+  const [pricingMode, setPricingMode] = useState("per_unit");
+  const [packageTotal, setPackageTotal] = useState("");
+  const [quote, setQuote] = useState(null);
 
   useEffect(() => {
     if (!open) return;
     setCustomerId(""); setNote(""); setRequireDp(true); setStart(""); setEnd("");
     setOrigin(""); setDestination(""); setMatrix(null); setPicked({}); setFilter("");
+    setPricingMode("per_unit"); setPackageTotal(""); setQuote(null);
     setIdemKey(newKey());
     Promise.all([apiClient.get("/customers"), apiClient.get("/drivers")])
       .then(([c, d]) => setOpts({
@@ -113,22 +119,40 @@ export default function GroupBookingDialog({ open, onOpenChange, onCreated }) {
   };
   const setPick = (vid, patch) => setPicked((cur) => ({ ...cur, [vid]: { ...cur[vid], ...patch } }));
 
+  const isPackage = pricingMode === "package";
   const canSubmit = customerId && start && end && pickedIds.length >= MIN_UNITS && !dupDrivers.size
-    && !unpriced && !saving;
+    && !unpriced && !saving && (!isPackage || Number(packageTotal) > 0);
+
+  const buildPayload = () => ({
+    customer_id: customerId, note, require_dp: Boolean(requireDp), idempotency_key: idemKey,
+    pricing_mode: pricingMode, package_total: isPackage ? Number(packageTotal) || 0 : null,
+    units: pickedRows.map((v) => ({
+      vehicle_id: v.vehicle_id, driver_id: picked[v.vehicle_id]?.driver_id || null,
+      origin: origin || "", destination: destination || "",
+      start_datetime: toIso(start), end_datetime: toIso(end),
+      base_price: Number(picked[v.vehicle_id]?.base_price) || 0,
+    })),
+  });
+
+  // Mode paket: pembagian per unit dihitung SERVER (berbobot tarif, Σ = harga paket) — FE hanya menampilkan.
+  const quoteKey = isPackage && customerId && pickedIds.length >= MIN_UNITS && Number(packageTotal) > 0
+    ? JSON.stringify(buildPayload()) : "";
+  useEffect(() => {
+    if (!quoteKey) { setQuote(null); return undefined; }
+    const t = setTimeout(() => {
+      apiClient.post("/booking-groups/quote", JSON.parse(quoteKey)).then(({ data }) => setQuote(data))
+        .catch((e) => { setQuote(null); toast.error(e?.response?.data?.detail || "Gagal menghitung pembagian paket"); });
+    }, 400);
+    return () => clearTimeout(t);
+  }, [quoteKey]);
+  const shareOf = (vid) => (quote?.units || []).find((u) => u.vehicle_id === vid)?.package_share;
+  const shownTotal = isPackage ? (Number(packageTotal) || 0) : grandTotal;
+  const shownDp = isPackage ? (quote?.dp_total ?? 0) : dpTotal;
 
   const submit = async () => {
     setSaving(true);
     try {
-      const payload = {
-        customer_id: customerId, note, require_dp: Boolean(requireDp), idempotency_key: idemKey,
-        units: pickedRows.map((v) => ({
-          vehicle_id: v.vehicle_id, driver_id: picked[v.vehicle_id]?.driver_id || null,
-          origin: origin || "", destination: destination || "",
-          start_datetime: toIso(start), end_datetime: toIso(end),
-          base_price: Number(picked[v.vehicle_id]?.base_price) || 0,
-        })),
-      };
-      const { data } = await apiClient.post("/booking-groups", payload);
+      const { data } = await apiClient.post("/booking-groups", buildPayload());
       toast.success(`${data.code} dibuat: ${data.bookings.length} unit · Total ${formatCurrency(data.summary.total_amount)}`);
       onOpenChange(false);
       if (onCreated) onCreated(data);
@@ -184,6 +208,19 @@ export default function GroupBookingDialog({ open, onOpenChange, onCreated }) {
                 <label className="mb-1 block text-[11px] font-semibold text-[#6B6B73]">Tujuan</label>
                 <DestinationSelect value={destination} onChange={setDestination} testId="gb-destination" />
               </div>
+            </div>
+            <div className="mt-2 flex flex-wrap items-center gap-3 text-[12.5px] text-[#3a3f4a]" data-testid="gb-pricing">
+              <span className="font-semibold text-[#1C1C1E]">Harga:</span>
+              {[["per_unit", "Per unit"], ["package", "Paket (satu harga)"]].map(([v, l]) => (
+                <label key={v} className="flex cursor-pointer items-center gap-1.5">
+                  <input type="radio" name="gb-pricing" checked={pricingMode === v} onChange={() => setPricingMode(v)}
+                    className="h-4 w-4 accent-[#007AFF]" data-testid={`gb-pricing-${v}`} /> {l}
+                </label>
+              ))}
+              {isPackage ? (
+                <Input type="number" min={0} value={packageTotal} onChange={(e) => setPackageTotal(e.target.value)}
+                  placeholder="Total harga paket (Rp)" className="!h-8 w-48 text-[12px]" data-testid="gb-package-total" />
+              ) : null}
             </div>
             <label className="mt-2 flex cursor-pointer items-center gap-2 text-[12.5px] text-[#3a3f4a]">
               <input type="checkbox" checked={requireDp} onChange={(e) => setRequireDp(e.target.checked)} className="h-4 w-4 accent-[#007AFF]" data-testid="gb-require-dp" />
@@ -248,7 +285,13 @@ export default function GroupBookingDialog({ open, onOpenChange, onCreated }) {
                           </Select>
                           <Input type="number" min={0} className="!h-8 text-[12px]" value={picked[v.vehicle_id].base_price}
                             onChange={(e) => setPick(v.vehicle_id, { base_price: e.target.value })}
-                            placeholder={`Harga (kosong = tarif ${formatCurrency(v.est_price)})`} data-testid={`gb-price-${v.vehicle_id}`} />
+                            placeholder={isPackage ? `Bobot/harga acuan (kosong = tarif ${formatCurrency(v.est_price)})`
+                              : `Harga (kosong = tarif ${formatCurrency(v.est_price)})`} data-testid={`gb-price-${v.vehicle_id}`} />
+                          {isPackage && shareOf(v.vehicle_id) != null ? (
+                            <p className="text-[11px] text-[#0A5BD3] sm:col-span-2" data-testid={`gb-share-${v.vehicle_id}`}>
+                              Porsi paket: {formatCurrency(shareOf(v.vehicle_id))}
+                            </p>
+                          ) : null}
                           {dupDrivers.has(v.vehicle_id) ? <p className="text-[11px] text-[#A8221A] sm:col-span-2">Sopir ini dipilih di unit lain pada jadwal yang sama.</p> : null}
                         </div>
                       ) : null}
@@ -263,15 +306,18 @@ export default function GroupBookingDialog({ open, onOpenChange, onCreated }) {
           <div className="grid grid-cols-1 gap-2 rounded-lg bg-[#F7F8FA] px-3 py-2 sm:grid-cols-2" data-testid="gb-summary">
             <div className="flex items-center justify-between gap-2 sm:block">
               <span className="text-[12px] text-[#6B6B73]">Total {pickedIds.length} unit{matrix ? ` · ${matrix.days} hari` : ""}</span>
-              <span className="block text-[15px] font-bold tabular-nums text-[#1C1C1E]" data-testid="gb-grand-total">{formatCurrency(grandTotal)}</span>
+              <span className="block text-[15px] font-bold tabular-nums text-[#1C1C1E]" data-testid="gb-grand-total">{formatCurrency(shownTotal)}</span>
             </div>
             {requireDp ? (
               <div className="flex items-center justify-between gap-2 sm:block sm:text-right">
                 <span className="text-[12px] text-[#6B6B73]">DP grup ({matrix?.dp_percent ?? "—"}% per unit)</span>
-                <span className="block text-[15px] font-bold tabular-nums text-[#0A5BD3]" data-testid="gb-dp-total">{formatCurrency(dpTotal)}</span>
+                <span className="block text-[15px] font-bold tabular-nums text-[#0A5BD3]" data-testid="gb-dp-total">{formatCurrency(shownDp)}</span>
               </div>
             ) : null}
-            <p className="text-[11px] text-[#8E8E93] sm:col-span-2">Angka final dihitung server saat disimpan (tarif, add-on, pembulatan DP).</p>
+            <p className="text-[11px] text-[#8E8E93] sm:col-span-2">
+              {isPackage ? "Paket dibagi ke unit berbobot tarif (Σ porsi = harga paket); angka final dari server." :
+                "Angka final dihitung server saat disimpan (tarif, add-on, pembulatan DP)."} Jadwal dibaca sebagai WIB.
+            </p>
           </div>
         </div>
 

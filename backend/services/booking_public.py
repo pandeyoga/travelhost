@@ -363,7 +363,10 @@ async def status_payload(db, booking: dict, flow: dict = None) -> dict:
     # dan 'confirmed' langsung = tanpa gerbang DP → halaman tidak boleh menagih "DP 0%/30%".
     dp_required = status == "hold" and dp_amount > 0
     proof_waiting = any(p.get("status") == "pending" for p in proofs)
+    from services.booking_groups import is_group_finance
+    in_group = is_group_finance(booking)  # H-11: anak grup → bayar/batal di halaman status GRUP
     return {
+        "group_code": booking.get("group_code") if in_group else None,
         "code": booking.get("code"), "status": booking.get("status"),
         "payment_status": booking.get("payment_status"),
         "service": booking.get("service") or bf.SERVICE_REQUEST_ONLY,
@@ -385,14 +388,16 @@ async def status_payload(db, booking: dict, flow: dict = None) -> dict:
         "dp_amount": dp_amount, "dp_percent": int(money(booking.get("dp_percent"))),
         "dp_met": bool(dp_amount and paid >= dp_amount), "dp_required": dp_required,
         "hold_expires_at": booking.get("hold_expires_at"),
-        "message": status_message(booking, flow),
+        "message": (f"Pesanan ini bagian dari pesanan grup {booking.get('group_code')} — pembayaran & status "
+                    "dikelola di halaman status grup." if in_group else status_message(booking, flow)),
         "payment": flow.get("payment"),
         "cancellation_policy": flow.get("cancellation_policy"),
         "mode": flow.get("mode"),
         # Bukti sedang diverifikasi → form unggah disembunyikan (cegah bukti ganda utk transfer sama).
-        "can_upload_proof": status in ("hold", "confirmed", "ongoing") and paid < total and not proof_waiting,
+        "can_upload_proof": (status in ("hold", "confirmed", "ongoing") and paid < total and not proof_waiting
+                             and not in_group),
         # Bukti DP sedang diverifikasi / uang sudah masuk → batal lewat admin (refund/denda tercatat, E-05).
-        "can_cancel": status in ("hold", "pending") and not proof_waiting and paid <= 0,
+        "can_cancel": status in ("hold", "pending") and not proof_waiting and paid <= 0 and not in_group,
         "cancel_blocked_reason": _cancel_blocked_reason(status, proof_waiting, paid),
         "cancellation_reason": (booking.get("cancellation_reason") or booking.get("cancel_reason") or "")
         if status == "cancelled" else "",
@@ -421,6 +426,10 @@ async def attach_proof(db, booking: dict, *, data: bytes, content_type: str, fil
     """
     from services import media_lib as ml
     from services import media_store as ms
+    from services.booking_groups import is_group_finance
+    if is_group_finance(booking):  # H-11: bukti anak grup → halaman status grup (alokasi DP-dulu grup)
+        raise BookingPublicError(f"Pesanan ini bagian dari grup {booking.get('group_code')} — unggah bukti "
+                                 "transfer di halaman status grup.")
     if not data:
         raise BookingPublicError("Berkas bukti pembayaran kosong")
     if len(data) > PROOF_MAX_BYTES:
@@ -487,6 +496,10 @@ def _cancel_blocked_reason(status, proof_waiting, paid) -> str:
 async def cancel_public(db, booking: dict, reason: str = "") -> dict:
     """Pembatalan oleh pelanggan — hanya selama belum dikonfirmasi (hold/pending)."""
     from services.ops_integrity import CUSTOMER_ACTOR, cancel_fields
+    from services.booking_groups import is_group_finance
+    if is_group_finance(booking):  # KP-31: batal sebagian lewat halaman publik → tidak
+        raise BookingPublicError(f"Pesanan ini bagian dari grup {booking.get('group_code')} — hubungi kami via "
+                                 "WhatsApp untuk pembatalan.")
     if booking.get("status") not in ("hold", "pending"):
         raise BookingPublicError("Pesanan ini tidak bisa dibatalkan sendiri. "
                                 "Hubungi kami via WhatsApp untuk bantuan.")

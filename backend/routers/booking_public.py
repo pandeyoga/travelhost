@@ -12,6 +12,8 @@ kursi, karena yang dijual adalah SATU unit + driver):
   6. GET  /api/public/booking/{code}?token=   — halaman status (hitung mundur, instruksi DP).
   7. POST /api/public/booking/{code}/proof    — unggah bukti transfer (foto).
   8. POST /api/public/booking/{code}/cancel   — batalkan selama belum dikonfirmasi.
+  9. POST /api/public/booking/group/lookup · GET /group/{code}?token= · POST /group/{code}/proof
+                                              — status & bukti transfer GRUP multi-unit (H-11).
 
 Seluruh logika ada di services/booking_public.py + services/booking_search.py (router thin).
 Harga TIDAK PERNAH diterima dari klien — selalu dihitung ulang server (INV-BOOK-02).
@@ -22,6 +24,7 @@ from fastapi import APIRouter, File, Form, HTTPException, Query, Request, Upload
 
 from core_utils import money, safe_doc
 from db import get_db
+from schemas import GroupPublicLookup
 from schemas_booking import (BookingCancelRequest, BookingLookupRequest, BookingPromoListRequest,
                             BookingQuoteRequest, BookingSearchRequest, PublicBookingSubmit)
 from services import booking_flow as bf
@@ -319,3 +322,46 @@ async def booking_cancel(code: str, body: BookingCancelRequest, request: Request
         raise _400(exc) from None
     fresh = await db.bookings.find_one({"id": booking["id"]}, {"_id": 0})
     return {**res, "status": await bp.status_payload(db, safe_doc(fresh))}
+
+
+# ------------------------------------------------------------------ status GRUP multi-unit (H-11)
+# Tautan ber-token HMAC berversi + kedaluwarsa (services/group_public). Payload allowlist. Rute dua/tiga
+# segmen `/group/...` tidak bertabrakan dengan `/{code}` (satu segmen).
+
+@router.post("/group/lookup")
+async def group_lookup(body: GroupPublicLookup, request: Request):
+    """Kode GRP + nomor WhatsApp → tautan status grup. Batas 12/menit/IP DAN 5/jam per kode (K-08)."""
+    from services import group_public as gpub
+    _guard(request, "group-lookup", 12)
+    code = str(body.code or "").strip().upper()[:20]
+    if not allow(f"group-lookup-code:{code}", 5, 3600):
+        raise HTTPException(status_code=429, detail="Terlalu banyak percobaan untuk kode ini. Coba lagi nanti.")
+    db = get_db()
+    g = await gpub.lookup(db, code, body.phone)
+    if not g:
+        raise HTTPException(status_code=404, detail="Pesanan grup tidak ditemukan. Periksa kode GRP & nomor WhatsApp.")
+    return {"code": g.get("code"), "token": await gpub.public_token(db, g), "status": await gpub.public_payload(db, g)}
+
+
+@router.get("/group/{code}")
+async def group_status(code: str, request: Request, token: str = Query(default="", max_length=80)):
+    from services import group_public as gpub
+    _guard(request, "group-status", 60)
+    db = get_db()
+    return await gpub.public_payload(db, await gpub.group_by_token(db, code, token))
+
+
+@router.post("/group/{code}/proof")
+async def group_proof(code: str, request: Request, token: str = Form(default=""),
+                      amount: float = Form(default=0), sender_name: str = Form(default=""),
+                      bank: str = Form(default=""), note: str = Form(default=""),
+                      image: UploadFile = File(...)):
+    """Unggah bukti transfer GRUP (satu menunggu per grup) → antrean verifikasi ops."""
+    from services import group_public as gpub
+    _guard(request, "group-proof", 10)
+    db = get_db()
+    g = await gpub.group_by_token(db, code, token)
+    proof = await gpub.attach_group_proof(db, g, data=await image.read(), content_type=image.content_type or "",
+                                          filename=image.filename or "bukti-bayar", amount_claimed=amount,
+                                          sender_name=sender_name, bank=bank, note=note)
+    return {"uploaded": True, "proof": proof, "status": await gpub.public_payload(db, g)}

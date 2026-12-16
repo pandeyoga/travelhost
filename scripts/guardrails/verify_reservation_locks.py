@@ -34,7 +34,7 @@ ALLOW = {
 }
 
 # Layanan yang menulis reservasi di luar router (dipindai utk REGISTRY; kunci `svc.<modul>.<fungsi>`).
-SERVICE_FILES = ("booking_groups",)
+SERVICE_FILES = ("booking_groups", "group_ops")
 
 # Jalur reservasi yang DIKETAHUI \u2014 harus tetap memegang lock ini (anchor anti-regresi).
 # Nilai boleh tuple: SEMUA lock di dalamnya wajib ada.
@@ -43,6 +43,8 @@ REGISTRY = {
     # Multi-unit (2026-12-16): POST /bookings/group & /booking-groups \u2192 services.booking_groups.create_group
     # (kunci armada LALU sopir, urut id; cek otoritatif di dalam kunci).
     "svc.booking_groups.create_group": ("vehicle_lock", "driver_lock"),
+    # H-14: jadwal ulang SUBSET unit grup — kunci armada (lama+baru) lalu sopir, cek di dalam kunci.
+    "svc.group_ops._run_reschedule": ("vehicle_lock", "driver_lock"),
     "bookings.confirm_booking": ("vehicle_lock", "driver_lock"),
     "bookings.reschedule_booking": ("vehicle_lock", "driver_lock"),
     "booking_lifecycle.approve_booking": ("vehicle_lock", "driver_lock"),

@@ -151,10 +151,11 @@ async def profit_loss(db, period=None) -> dict:
 def cash_payments_match(rng: dict) -> dict:
     """$match koleksi payments: baris yang menjadi KAS pada rentang `rng` (basis kas).
 
-    - non-kas (`cash_effect: False`, mis. potongan PPh 23 — L-23) tidak dihitung;
+    - non-kas (`cash_effect` "none" — mis. potongan PPh 23 (L-23), realokasi grup (H-10); `False` = data lama)
+      tidak dihitung;
     - refund (payment negatif) dihitung saat DITRANSFER (`refund_paid_at`, L-19); refund menunggu
       transfer belum mengurangi kas; refund lama tanpa `refund_status` tetap pada `paid_at`."""
-    return {"cash_effect": {"$ne": False}, "$or": [
+    return {"cash_effect": {"$nin": [False, "none"]}, "$or": [
         {"type": {"$ne": "refund"}, "paid_at": rng},
         {"type": "refund", "refund_status": None, "paid_at": rng},
         {"type": "refund", "refund_status": "paid", "refund_paid_at": rng},

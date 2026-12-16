@@ -123,7 +123,11 @@ async def send_request(db, req: dict) -> dict:
 
 async def request_and_send(db, booking: dict, *, actor=None, source="auto") -> dict:
     """Jalur lengkap: buat permintaan + kirim tautan. Aman dipanggil berulang."""
-    req = await create_request(db, booking, actor=actor, source=source)
+    from services.booking_groups import review_target
+    target = await review_target(db, booking)  # H-12: multi-unit → SATU ulasan per grup saat semua unit selesai
+    if target is None:
+        return {"request": None, "send": {"status": "skipped", "reason": "grup multi-unit: satu ulasan per grup"}}
+    req = await create_request(db, target, actor=actor, source=source)
     if req.get("status") == STATUS_SUBMITTED:
         return {"request": req, "send": {"status": "skipped", "reason": "sudah diisi"}}
     send = await send_request(db, req)
@@ -216,7 +220,8 @@ async def scan_due(db, limit: int = 25) -> int:
     rows = await db.bookings.find({"status": "completed", "end_datetime": {"$gte": cutoff}},
                                   {"_id": 0, "id": 1, "code": 1, "customer_id": 1, "phone": 1,
                                    "customer_name": 1, "contact_name": 1, "contact_phone": 1,
-                                   "origin": 1, "destination": 1}).sort("end_datetime", -1).to_list(500)
+                                   "origin": 1, "destination": 1, "group_id": 1, "group_code": 1,
+                                   "group_finance_mode": 1}).sort("end_datetime", -1).to_list(500)
     asked = set()
     if rows:
         asked = set(await db[COLLECTION].distinct("booking_id", {"booking_id": {"$in": [b["id"] for b in rows]}}))
@@ -226,8 +231,8 @@ async def scan_due(db, limit: int = 25) -> int:
         if bk["id"] in asked:
             continue
         try:
-            await request_and_send(db, bk, source="scheduler")
-            sent += 1
+            res = await request_and_send(db, bk, source="scheduler")
+            sent += 1 if res.get("request") else 0  # unit grup yang diredam tak menghabiskan kuota putaran
         except Exception:  # noqa: BLE001
             continue
     return sent

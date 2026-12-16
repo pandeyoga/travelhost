@@ -5,10 +5,11 @@ via services.counters.next_seq. Nomor yang sudah terbit tidak berubah — aturan
 berlaku untuk nomor berikutnya.
 """
 import re
-from datetime import datetime, timezone
+from datetime import datetime
 
 from core_utils import now_iso
-from services.counters import next_seq
+from services.counters import ensure_floor, next_seq
+from services.geo import BUSINESS_TZ
 
 ROMAN = ["", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII"]
 _TOKEN_RE = re.compile(r"\{([A-Z_]+)(?::(\d+))?\}")
@@ -52,6 +53,8 @@ REGISTRY_BY_KEY = {r["key"]: r for r in REGISTRY}
 # reset (mis. tahunan → tidak pernah) membuat scope counter baru mulai dari 1 → INV-2026-0001 ganda.
 _TAKEN_IN = {"invoice": ("invoices", "number"), "invoice_dp": ("invoices", "number"),
              "invoice_settlement": ("invoices", "number"), "receipt": ("payments", "receipt_no")}
+# Koleksi tambahan pemakai nomor yang sama (H-06: kwitansi GRUP disimpan di group_payments.receipt_no).
+_TAKEN_EXTRA = {"receipt": (("group_payments", "receipt_no"),)}
 GROUP_LABELS = {"keuangan": "Keuangan & Dokumen"}
 
 
@@ -90,7 +93,9 @@ def validate_pattern(pattern: str) -> list:
 
 
 def _now():
-    return datetime.now(timezone.utc)
+    # Tahun/bulan/tanggal pada nomor & periode reset counter = kalender WIB (E-26: invoice 1 Jan 00.30
+    # WIB dulu bernomor tahun lalu karena memakai jam UTC).
+    return datetime.now(BUSINESS_TZ)
 
 
 def _period(reset: str, dt: datetime):
@@ -205,15 +210,19 @@ async def generate(db, key: str, context: dict = None) -> str:
         "ORG_INITIALS": await _org_initials(db),
     }
     scope = _scope(key, _period(rule["reset"], dt))
-    n = await next_seq(db, scope)
     start = int(rule.get("start") or 1)
-    if n < start:
-        await db.counters.update_one({"id": scope}, {"$set": {"seq": start}})
-        n = start
+    await ensure_floor(db, scope, start - 1)  # R4-08: atomik ($max) — nomor awal tak lagi kembar
+    n = await next_seq(db, scope)
     number = render(rule["pattern"], tokens, n, int(rule["width"]), dt)
     coll, field = _TAKEN_IN.get(key, (None, None))
+    taken = ([(coll, field)] if coll else []) + list(_TAKEN_EXTRA.get(key, ()))
     for _ in range(5000):  # batas aman; tiap langkah menaikkan counter (atomik) → tetap bebas balapan
-        if not coll or not await db[coll].find_one({field: number}, {"_id": 1}):
+        used = False
+        for c, f in taken:
+            if await db[c].find_one({f: number}, {"_id": 1}):
+                used = True
+                break
+        if not used:
             break
         n = await next_seq(db, scope)
         number = render(rule["pattern"], tokens, n, int(rule["width"]), dt)

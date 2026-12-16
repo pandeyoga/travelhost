@@ -15,18 +15,21 @@ E0/G2: status booking 'ongoing' kini NYATA:
 Sinkron: Dashboard `_ACTIVE` & guard hapus driver memakai {confirmed, ongoing}.
 """
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from pymongo.errors import DuplicateKeyError
 
 import os
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from core_utils import new_id, now_iso, safe_doc
+from core_utils import money, new_id, now_iso, safe_doc
 from db import get_db
 from dependencies import require_section
 from schemas import CheckinRequest
 from services.audit import record
+from services.geo import business_date
 from services.trips import (_ACTIVE_TRIP_STATUSES, TERMINAL_TRIP_STATUSES, apply_trip_status, assert_trip_open,
-                            assert_trip_state, compute_distance, mark_trip_arrived, save_pod)
+                            assert_trip_state, mark_trip_arrived, save_pod)
 
 router = APIRouter(prefix="/api", tags=["driver"])
 # RBAC-SECT-01: seluruh permukaan Ruang Kerja Driver lewat pintu section `driver-workspace`
@@ -105,11 +108,19 @@ async def checkin(body: CheckinRequest, user=Depends(WORKSPACE)):
                 "id": new_id("trp"), "booking_id": booking["id"],
                 "vehicle_id": booking.get("vehicle_id"), "driver_id": booking.get("driver_id"),
                 "status": "standby", "start_at": now_iso(), "end_at": None,  # → to_pickup di bawah
-                "revenue": float(booking.get("total_amount", 0) or 0), "profit": None,
+                "revenue": money(booking.get("total_amount")), "profit": None,  # L-70: rupiah bulat
                 "distance_km": 0.0, "dest_name": booking.get("destination"),
                 "dest_lat": None, "dest_lng": None, "created_at": now_iso(),
             }
-            await db.trips.insert_one(trip)
+            try:  # L-43: unik parsial trip AKTIF per booking — check-in ∥ assign dispatch = satu trip
+                await db.trips.insert_one(trip)
+            except DuplicateKeyError:
+                trip = await db.trips.find_one({"booking_id": booking["id"],
+                                                "status": {"$in": list(_ACTIVE_TRIP_STATUSES)}}, {"_id": 0})
+                if not trip:
+                    raise HTTPException(status_code=409, detail="Trip booking ini baru saja berubah — muat ulang")
+                if not is_manager and trip.get("driver_id") != my_id:
+                    raise HTTPException(status_code=403, detail="Trip ini bukan tugas Anda")
         elif not is_manager and trip.get("driver_id") != my_id:
             raise HTTPException(status_code=403, detail="Trip ini bukan tugas Anda")
     else:
@@ -117,7 +128,17 @@ async def checkin(body: CheckinRequest, user=Depends(WORKSPACE)):
     # SSOT transisi: tolak trip/booking yg sudah selesai/batal; armada dipakai (kecuali
     # perawatan/nonaktif/terjual); driver online. Trip yg sudah berjalan tidak dimundurkan.
     target = trip.get("status") if trip.get("status") == "on_trip" else "to_pickup"
-    extra = {"odometer_start": float(body.odometer_start)} if body.odometer_start is not None else None
+    extra = None
+    if body.odometer_start is not None:
+        # B-08/E-23: odometer awal dulu tak dicek → angka diturunkan untuk menggelembungkan km (uang
+        # jalan/km). Awal ≥ odometer armada; sekali tulis (trip yg sudah punya odometer awal tak ditimpa).
+        veh = await db.vehicles.find_one({"id": trip.get("vehicle_id")}, {"_id": 0, "odometer": 1}) or {}
+        if float(body.odometer_start) < float(veh.get("odometer") or 0):
+            raise HTTPException(status_code=400, detail=(
+                f"Odometer awal {float(body.odometer_start):,.0f} km lebih kecil dari odometer armada "
+                f"{float(veh.get('odometer') or 0):,.0f} km").replace(",", "."))
+        if trip.get("odometer_start") is None:
+            extra = {"odometer_start": float(body.odometer_start)}
     # Booking → 'ongoing' + WA "sopir menjemput" + notifikasi ops ada di SSOT apply_trip_status.
     return await apply_trip_status(db, trip, target, user, extra=extra)
 
@@ -200,13 +221,13 @@ async def my_summary(driver_id: str = Query(default=None), user=Depends(WORKSPAC
     if not drv:
         return {"is_driver": False, "today": 0, "active": 0, "completed": 0, "need_pod": 0, "total": 0}
     trips = await db.trips.find({"driver_id": drv["id"]}, {"_id": 0}).to_list(500)
-    today = datetime.now(timezone.utc).date().isoformat()
+    today = business_date().isoformat()  # hari WIB (E-45)
     active_st = set(_ACTIVE_TRIP_STATUSES)
     completed = sum(1 for t in trips if t.get("status") == "completed")
     return {
         "is_driver": True, "driver_name": drv.get("name"), "total": len(trips),
-        "today": sum(1 for t in trips if str(t.get("start_at") or "")[:10] == today
-                     or str(t.get("assigned_at") or "")[:10] == today),
+        "today": sum(1 for t in trips if str(business_date(t.get("start_at")) or "") == today
+                     or str(business_date(t.get("assigned_at")) or "") == today),
         "active": sum(1 for t in trips if t.get("status") in active_st),
         "completed": completed,
         "need_pod": sum(1 for t in trips if t.get("status") == "completed" and not t.get("pod")),
@@ -258,10 +279,11 @@ async def upload_pod(trip_id: str, photo: UploadFile = File(default=None),
         ext = ALLOWED_IMG.get((photo.content_type or "").lower())
         if not ext:
             raise HTTPException(status_code=400, detail="Format foto harus JPG/PNG/WebP")
-        data = await photo.read()
+        data = await photo.read(MAX_POD_BYTES + 1)  # S-18: jangan muat berkas raksasa ke memori
         if len(data) > MAX_POD_BYTES:
             raise HTTPException(status_code=400, detail="Ukuran foto maksimal 6 MB")
-        fname = f"{trip_id}_{int(datetime.now(timezone.utc).timestamp())}{ext}"
+        # R3-11: /api/uploads tersaji tanpa login → nama berkas tak boleh bisa ditebak (dulu trip_id+detik).
+        fname = f"{trip_id}_{int(datetime.now(timezone.utc).timestamp())}_{uuid.uuid4().hex}{ext}"
         (POD_DIR / fname).write_bytes(data)
         photo_url = f"/api/uploads/pod/{fname}"
     if not photo_url and not recipient_name and not note:

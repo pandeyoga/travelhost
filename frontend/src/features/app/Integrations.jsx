@@ -335,7 +335,10 @@ export default function Integrations() {
                 <Text type="password" value={waDraft.app_secret} onChange={(v) => setWaDraft((d) => ({ ...d, app_secret: v }))} testId="int-wa-secret" placeholder={wa.meta?.app_secret_set ? "••••••••" : ""} />
               </Field>
             </div>
-            <button className="primary-button" onClick={saveWa} disabled={busy === "wa"} data-testid="int-wa-save">
+            {wa.can_edit === false ? (
+              <p className="text-[12px] text-[#8A5300]" data-testid="int-wa-owner-only">Penyedia & kredensial WhatsApp hanya bisa diubah pemilik (owner).</p>
+            ) : null}
+            <button className="primary-button" onClick={saveWa} disabled={busy === "wa" || wa.can_edit === false} data-testid="int-wa-save">
               <Save size={14} /> {busy === "wa" ? "Menyimpan…" : "Simpan WhatsApp"}
             </button>
           </>

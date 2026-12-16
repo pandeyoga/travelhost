@@ -5,9 +5,11 @@ dan webhook publik (verifikasi + ingest). Webhook TANPA auth (kontrak Meta Cloud
 Provider nyata `meta_cloud` diaktifkan di E6.
 """
 import asyncio
+import hmac
 import json
 import logging
 import os
+import secrets
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
@@ -26,9 +28,10 @@ INTEGRATIONS = require_section("integrations")
 CRM = require_section("crm")
 
 
-def _mask_config(cfg):
+def _mask_config(cfg, user=None):
     """Sembunyikan rahasia; tampilkan status terkonfigurasi."""
-    out = dict(cfg)
+    from services.secrets_vault import ENC_SUFFIX, vault_ready
+    out = {k: v for k, v in dict(cfg).items() if not str(k).endswith(ENC_SUFFIX)}
     meta = dict(out.get("meta") or {})
     out["meta"] = {
         "phone_number_id": meta.get("phone_number_id", ""),
@@ -38,34 +41,55 @@ def _mask_config(cfg):
         "app_secret_set": bool(meta.get("app_secret")),
     }
     out["meta_cloud_ready"] = bool(meta.get("phone_number_id") and meta.get("access_token"))
+    out["vault_ready"] = vault_ready()
+    # S-16 (KP-19, default sementara): ganti penyedia/kredensial WA = owner saja.
+    out["can_edit"] = (user or {}).get("role") == "owner"
     return out
+
+
+_META_PLAIN = ("phone_number_id", "verify_token", "api_version")
 
 
 @router.get("/wa/config")
 async def get_wa_config(user=Depends(INTEGRATIONS)):
-    return _mask_config(await wa.get_config(get_db()))
+    return _mask_config(await wa.get_config(get_db()), user)
 
 
 @router.patch("/wa/config")
-async def update_wa_config(body: WaConfigUpdate, user=Depends(require_role("owner", "marketing_admin"))):
+async def update_wa_config(body: WaConfigUpdate, user=Depends(OWNER)):
+    """S-16: hanya owner (dulu juga marketing — bisa mengalihkan semua WA pelanggan ke akun lain).
+    S-09: access_token/app_secret disimpan TERENKRIPSI (vault); tanpa kunci vault → 400 (fail-closed)."""
+    from services import secrets_vault as vault
     db = get_db()
-    cfg = await wa.get_config(db)
+    stored = await wa.get_stored_config(db)
     updates = body.model_dump(exclude_unset=True)
     if "provider" in updates and updates["provider"] not in ("mock", "meta_cloud", "partner", "openwa"):
         raise HTTPException(status_code=400, detail="Provider tidak valid")
     meta_update = updates.pop("meta", None)
-    cfg.update({k: v for k, v in updates.items() if v is not None})
+    stored.update({k: v for k, v in updates.items() if v is not None})
+    meta = dict(stored.get("meta") or {})
     if isinstance(meta_update, dict):
-        merged = dict(cfg.get("meta") or {})
-        merged.update({k: v for k, v in meta_update.items() if v is not None and v != ""})
-        cfg["meta"] = merged
-    await db.settings.update_one({"key": "wa_config"}, {"$set": {"key": "wa_config", "value": cfg}}, upsert=True)
+        meta.update({k: str(v).strip() for k, v in meta_update.items()
+                     if k in _META_PLAIN and v is not None and str(v).strip() != ""})
+        secrets_in = {k: meta_update.get(k) for k in wa.META_SECRET_FIELDS
+                      if str(meta_update.get(k) or "").strip()}
+        if secrets_in:
+            if not vault.vault_ready():
+                raise HTTPException(status_code=400, detail=(
+                    "Kunci enkripsi server (SETTINGS_ENCRYPTION_KEY_B64) belum diset — token WhatsApp tidak "
+                    "disimpan agar tidak tersimpan polos. Jalankan deploy/update.sh untuk membuatnya."))
+            # rahasia lama yang masih plaintext ikut dibuang (store_secrets menghapus field polos)
+            meta = vault.store_secrets(meta, secrets_in, wa.META_SECRET_FIELDS)
+    if stored.get("provider") == "meta_cloud" and not str(meta.get("verify_token") or "").strip():
+        meta["verify_token"] = secrets.token_urlsafe(18)  # S-17: tanpa token bawaan publik
+    stored["meta"] = meta
+    await db.settings.update_one({"key": "wa_config"}, {"$set": {"key": "wa_config", "value": stored}}, upsert=True)
     await record(db, actor=user, action="update", entity_type="settings", entity_id="wa_config",
-                 summary=f"Ubah konfigurasi WhatsApp (provider={cfg.get('provider')})")
-    if cfg.get("provider") == "openwa":
+                 summary=f"Ubah konfigurasi WhatsApp (provider={stored.get('provider')})")
+    if stored.get("provider") == "openwa":
         # hidupkan sidecar di background — respons UI tetap cepat, panel mem-poll status.
         asyncio.create_task(openwa_svc.ensure_running())
-    return _mask_config(cfg)
+    return _mask_config(await wa.get_config(db), user)
 
 
 @router.get("/wa/templates")
@@ -126,8 +150,10 @@ async def wa_webhook_verify(request: Request):
     """Verifikasi webhook Meta Cloud (hub.challenge). Publik, tanpa auth."""
     params = request.query_params
     cfg = await wa.get_config(get_db())
-    token = (cfg.get("meta") or {}).get("verify_token")
-    if params.get("hub.mode") == "subscribe" and params.get("hub.verify_token") == token:
+    token = str((cfg.get("meta") or {}).get("verify_token") or "")
+    given = str(params.get("hub.verify_token") or "")
+    # S-17: token kosong (belum dikonfigurasi) selalu ditolak; bandingkan waktu-konstan.
+    if params.get("hub.mode") == "subscribe" and token and hmac.compare_digest(given.encode(), token.encode()):
         return Response(content=params.get("hub.challenge", ""), media_type="text/plain")
     raise HTTPException(status_code=403, detail="Verifikasi webhook gagal")
 
@@ -145,7 +171,11 @@ async def wa_webhook_receive(request: Request):
     if cfg.get("provider") != "meta_cloud":
         raise HTTPException(status_code=403, detail="Webhook publik hanya untuk provider Meta Cloud")
     secret = (cfg.get("meta") or {}).get("app_secret")
-    if secret and not wa.verify_signature(secret, raw, request.headers.get("X-Hub-Signature-256")):
+    # S-17: tanda tangan WAJIB. Dulu app_secret kosong = webhook menerima payload siapa pun
+    # (lead palsu + balasan otomatis ke nomor sembarang).
+    if not secret:
+        raise HTTPException(status_code=403, detail="App Secret Meta belum diatur — webhook ditolak")
+    if not wa.verify_signature(secret, raw, request.headers.get("X-Hub-Signature-256")):
         raise HTTPException(status_code=403, detail="Signature tidak valid")
     try:
         payload = json.loads(raw or b"{}")
@@ -179,8 +209,9 @@ async def openwa_qr(user=Depends(INTEGRATIONS)):
 
 
 @router.post("/wa/openwa/restart")
-async def openwa_restart(fresh: bool = Query(default=False),
-                         user=Depends(require_role("owner", "marketing_admin"))):
+async def openwa_restart(fresh: bool = Query(default=False), user=Depends(OWNER)):
+    # S-16: reset/pasang ulang sesi OpenWA = owner saja (dulu marketing bisa memasangkan nomor bisnis
+    # ke ponselnya sendiri).
     """Restart sidecar. fresh=true → hapus sesi (WAJIB scan QR ulang)."""
     if fresh:
         await asyncio.to_thread(openwa_svc.reset_session)

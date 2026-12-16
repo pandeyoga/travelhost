@@ -9,8 +9,11 @@ AR aging buckets, retention/cohort, forecast moving-average.
 """
 from datetime import datetime, timedelta, timezone
 
-from services.finance import accounts_receivable
+from core_utils import money
+from services.finance import CASH_DATE_EXPR, CASH_PAYMENTS_BASE, accounts_receivable
 from services.attribution import channel_label as _channel_label
+from services.geo import business_date, wib_month_expr
+from services.statuses import BOOKING_REVENUE, TXN_KEY_EXPR, txn_key
 
 # Progres tahap lead (untuk funnel cohort monotonic).
 STAGE_RANK = {"new": 0, "contacted": 1, "quoted": 2, "negotiation": 3, "won": 4, "lost": 0}
@@ -19,7 +22,7 @@ DEFAULT_CHANNELS = ["website", "whatsapp", "manual", "meta_ads", "google_ads", "
 
 # ----------------------------------------------------------------------------- range
 def _today():
-    return datetime.now(timezone.utc).date()
+    return business_date()  # hari WIB (E-45)
 
 
 def parse_range(days=None, start=None, end=None):
@@ -41,7 +44,6 @@ def parse_range(days=None, start=None, end=None):
         e = today
         s = today - timedelta(days=length - 1)
     end_excl = e + timedelta(days=1)
-    prev_end = s
     prev_start = s - timedelta(days=length)
     return {
         "start": s.isoformat(), "end": e.isoformat(), "end_excl": end_excl.isoformat(),
@@ -94,21 +96,28 @@ async def _maint_cost(db, s, e_excl) -> float:
 async def _kpis_for(db, s, e_excl):
     revenue = await _sum(db, "payments", "amount", _rmatch("paid_at", s, e_excl))
     expenses = await _sum(db, "expenses", "amount", _rmatch("created_at", s, e_excl)) + await _maint_cost(db, s, e_excl)
-    bookings = await _count(db, "bookings", {**_rmatch("created_at", s, e_excl),
-                                             "status": {"$ne": "cancelled"}})
+    # L-65: "jumlah pesanan" = TRANSAKSI (rombongan N unit = 1); `units` tetap per dokumen unit.
+    bk_rows = await db.bookings.aggregate([
+        {"$match": {**_rmatch("created_at", s, e_excl), "status": {"$ne": "cancelled"}}},
+        {"$group": {"_id": TXN_KEY_EXPR, "u": {"$sum": 1}}},
+        {"$group": {"_id": None, "txn": {"$sum": 1}, "units": {"$sum": "$u"}}},
+    ]).to_list(1)
+    bookings = int(bk_rows[0]["txn"]) if bk_rows else 0
+    units = int(bk_rows[0]["units"]) if bk_rows else 0
     leads = await _count(db, "leads", _rmatch("created_at", s, e_excl))
     won = await _count(db, "leads", {**_rmatch("created_at", s, e_excl), "stage": "won"})
-    profit = round(revenue - expenses, 2)
+    profit = money(revenue - expenses)
     return {
-        "revenue": round(revenue, 2),
-        "expenses": round(expenses, 2),
+        "revenue": money(revenue),
+        "expenses": money(expenses),
         "profit": profit,
         "margin": round((profit / revenue * 100), 1) if revenue > 0 else 0.0,
         "bookings": bookings,
+        "booking_units": units,
         "leads": leads,
         "won": won,
         "conversion_rate": round((won / leads * 100), 1) if leads > 0 else 0.0,
-        "avg_booking_value": round((revenue / bookings), 2) if bookings > 0 else 0.0,
+        "avg_booking_value": money((revenue / bookings)) if bookings > 0 else 0.0,
     }
 
 
@@ -148,57 +157,119 @@ async def funnel(db, rng):
 
 
 # ----------------------------------------------------------------------------- channels
+def _lead_channel(ld):
+    # E-ADS: kelompokkan per channel ber-atribusi; fallback ke source lalu 'lainnya'
+    return ld.get("channel") or ld.get("source") or "lainnya"
+
+
+async def _realized_by_lead(db, leads):
+    """L-62: pendapatan NYATA per lead = nilai booking (status confirmed/ongoing/completed) milik
+    pelanggan hasil lead itu, yang dibuat SETELAH lead masuk (atribusi lead terakhir sebelum
+    booking). Pelanggan dikenali lewat `converted/linked_customer_id` atau telepon ter-normalisasi.
+    Return {lead_id: {"revenue", "paid", "orders": set(kunci transaksi)}}."""
+    by_cust, by_phone = {}, {}
+    for ld in leads:
+        cid = ld.get("converted_customer_id") or ld.get("linked_customer_id")
+        if cid:
+            by_cust.setdefault(cid, []).append(ld)
+        elif ld.get("phone_normalized"):
+            by_phone.setdefault(ld["phone_normalized"], []).append(ld)
+    if by_phone:
+        async for c in db.customers.find({"phone_normalized": {"$in": list(by_phone)}},
+                                         {"_id": 0, "id": 1, "phone_normalized": 1}):
+            by_cust.setdefault(c["id"], []).extend(by_phone.get(c["phone_normalized"], []))
+    if not by_cust:
+        return {}
+    for lst in by_cust.values():
+        lst.sort(key=lambda x: x.get("created_at") or "")
+    out = {}
+    async for b in db.bookings.find(
+            {"customer_id": {"$in": list(by_cust)}, "status": {"$in": list(BOOKING_REVENUE)}},
+            {"_id": 0, "id": 1, "group_id": 1, "customer_id": 1, "created_at": 1,
+             "total_amount": 1, "paid_amount": 1}):
+        cands = [ld for ld in by_cust.get(b.get("customer_id"), [])
+                 if (ld.get("created_at") or "") <= (b.get("created_at") or "")]
+        if not cands:
+            continue
+        agg = out.setdefault(cands[-1]["id"], {"revenue": 0, "paid": 0, "orders": set()})
+        agg["revenue"] += money(b.get("total_amount"))
+        agg["paid"] += money(b.get("paid_amount"))
+        agg["orders"].add(txn_key(b))
+    return out
+
+
 async def channels_roi(db, rng, spend_map=None):
+    """Kanal → lead, deal, pesanan & pendapatan NYATA + ROAS/CPL/CAC.
+
+    L-62: dulu `revenue` (dan ROAS) = Σ `leads.value` lead `won` — angka ESTIMASI yang diketik
+    sales. Kini `revenue` = nilai booking terkait (lihat `_realized_by_lead`); estimasi lama tetap
+    tersedia sebagai `estimated_value` (berlabel) untuk perbandingan pipeline.
+    """
     spend_map = spend_map or {}
     match = _rmatch("created_at", rng["start"], rng["end_excl"])
-    rows = await db.leads.aggregate([
-        {"$match": match},
-        {"$group": {
-            # E-ADS: kelompokkan per channel ber-atribusi; fallback ke source lalu 'lainnya'
-            "_id": {"$ifNull": ["$channel", {"$ifNull": ["$source", "lainnya"]}]},
-            "leads": {"$sum": 1},
-            "won": {"$sum": {"$cond": [{"$eq": ["$stage", "won"]}, 1, 0]}},
-            "revenue": {"$sum": {"$cond": [{"$eq": ["$stage", "won"]},
-                                           {"$ifNull": ["$value", 0]}, 0]}},
-        }},
-    ]).to_list(100)
-    by_src = {r["_id"]: r for r in rows}
+    leads = await db.leads.find(match, {"_id": 0, "id": 1, "channel": 1, "source": 1, "stage": 1,
+                                        "value": 1, "created_at": 1, "phone_normalized": 1,
+                                        "converted_customer_id": 1, "linked_customer_id": 1}
+                                ).to_list(20000)
+    realized = await _realized_by_lead(db, leads)
+    by_src = {}
+    for ld in leads:
+        r = by_src.setdefault(_lead_channel(ld), {"leads": 0, "won": 0, "estimated": 0.0,
+                                                  "revenue": 0, "paid": 0, "orders": set()})
+        r["leads"] += 1
+        if ld.get("stage") == "won":
+            r["won"] += 1
+            r["estimated"] += float(ld.get("value") or 0)
+        got = realized.get(ld["id"])
+        if got:
+            r["revenue"] += got["revenue"]
+            r["paid"] += got["paid"]
+            r["orders"] |= got["orders"]
     channels = sorted(set(list(by_src.keys()) + list(spend_map.keys())))
     out = []
-    tot = {"leads": 0, "won": 0, "revenue": 0.0, "spend": 0.0}
+    tot = {"leads": 0, "won": 0, "orders": 0, "revenue": 0.0, "paid": 0.0, "estimated": 0.0, "spend": 0.0}
     for ch in channels:
-        r = by_src.get(ch, {"leads": 0, "won": 0, "revenue": 0.0})
-        leads = int(r.get("leads", 0))
-        won = int(r.get("won", 0))
-        revenue = round(float(r.get("revenue", 0) or 0), 2)
-        spend = round(float(spend_map.get(ch, 0) or 0), 2)
+        r = by_src.get(ch, {"leads": 0, "won": 0, "estimated": 0.0, "revenue": 0, "paid": 0, "orders": set()})
+        leads_n, won, orders = int(r["leads"]), int(r["won"]), len(r["orders"])
+        revenue = money(float(r["revenue"]))
+        spend = money(float(spend_map.get(ch, 0) or 0))
         out.append({
             "channel": ch, "label": _channel_label(ch),
-            "leads": leads, "won": won, "revenue": revenue, "spend": spend,
-            "cpl": round(spend / leads, 2) if (spend > 0 and leads > 0) else None,
-            "cac": round(spend / won, 2) if (spend > 0 and won > 0) else None,
+            "leads": leads_n, "won": won, "orders": orders,
+            "revenue": revenue, "revenue_paid": money(float(r["paid"])),
+            "estimated_value": money(float(r["estimated"])), "spend": spend,
+            "cpl": money(spend / leads_n) if (spend > 0 and leads_n > 0) else None,
+            "cac": money(spend / won) if (spend > 0 and won > 0) else None,
             "roas": round(revenue / spend, 2) if spend > 0 else None,
         })
-        tot["leads"] += leads
+        tot["leads"] += leads_n
         tot["won"] += won
+        tot["orders"] += orders
         tot["revenue"] += revenue
+        tot["paid"] += float(r["paid"])
+        tot["estimated"] += float(r["estimated"])
         tot["spend"] += spend
     out.sort(key=lambda x: (-x["leads"], x["channel"]))
     totals = {
-        "leads": tot["leads"], "won": tot["won"], "revenue": round(tot["revenue"], 2),
-        "spend": round(tot["spend"], 2),
-        "cpl": round(tot["spend"] / tot["leads"], 2) if (tot["spend"] > 0 and tot["leads"] > 0) else None,
-        "cac": round(tot["spend"] / tot["won"], 2) if (tot["spend"] > 0 and tot["won"] > 0) else None,
+        "leads": tot["leads"], "won": tot["won"], "orders": tot["orders"],
+        "revenue": money(tot["revenue"]), "revenue_paid": money(tot["paid"]),
+        "estimated_value": money(tot["estimated"]), "spend": money(tot["spend"]),
+        "cpl": money(tot["spend"] / tot["leads"]) if (tot["spend"] > 0 and tot["leads"] > 0) else None,
+        "cac": money(tot["spend"] / tot["won"]) if (tot["spend"] > 0 and tot["won"] > 0) else None,
         "roas": round(tot["revenue"] / tot["spend"], 2) if tot["spend"] > 0 else None,
     }
-    return {"range": rng, "channels": out, "totals": totals}
+    return {"range": rng, "channels": out, "totals": totals,
+            "revenue_basis": "Nilai booking terkonfirmasi/berjalan/selesai dari pelanggan hasil lead "
+                             "(bukan estimasi nilai lead)"}
 
 
 # ----------------------------------------------------------------------------- fleet
 async def fleet_roi(db, rng):
-    match = _rmatch("created_at", rng["start"], rng["end_excl"])
+    # L-13/E-11: trip BATAL tidak dihitung (dulu ikut menggelembungkan pendapatan/utilisasi); pendapatan
+    # hanya dari trip SELESAI (satu definisi "pendapatan trip diakui"). L-21: tanpa potong 5000 baris.
+    match = {**_rmatch("created_at", rng["start"], rng["end_excl"]), "status": {"$ne": "cancelled"}}
     trips = await db.trips.find(match, {"_id": 0, "id": 1, "vehicle_id": 1, "revenue": 1,
-                                        "distance_km": 1, "status": 1}).to_list(5000)
+                                        "distance_km": 1, "status": 1}).to_list(None)
     trip_ids_by_veh = {}
     rev_by_veh = {}
     cnt_by_veh = {}
@@ -210,7 +281,8 @@ async def fleet_roi(db, rng):
             continue
         trip_ids_by_veh.setdefault(v, []).append(t["id"])
         all_trip_ids.append(t["id"])
-        rev_by_veh[v] = rev_by_veh.get(v, 0.0) + float(t.get("revenue", 0) or 0)
+        if t.get("status") == "completed":
+            rev_by_veh[v] = rev_by_veh.get(v, 0.0) + float(t.get("revenue", 0) or 0)
         cnt_by_veh[v] = cnt_by_veh.get(v, 0) + 1
         dist_by_veh[v] = dist_by_veh.get(v, 0.0) + float(t.get("distance_km", 0) or 0)
     exp_by_veh = {}
@@ -218,7 +290,7 @@ async def fleet_roi(db, rng):
         exp_rows = await db.expenses.aggregate([
             {"$match": {"trip_id": {"$in": all_trip_ids}}},
             {"$group": {"_id": "$trip_id", "amount": {"$sum": {"$ifNull": ["$amount", 0]}}}},
-        ]).to_list(5000)
+        ]).to_list(None)
         exp_by_trip = {r["_id"]: float(r["amount"]) for r in exp_rows}
         for v, tids in trip_ids_by_veh.items():
             exp_by_veh[v] = sum(exp_by_trip.get(t, 0.0) for t in tids)
@@ -226,9 +298,9 @@ async def fleet_roi(db, rng):
     out = []
     for v in vehicles:
         vid = v["id"]
-        revenue = round(rev_by_veh.get(vid, 0.0), 2)
-        expenses = round(exp_by_veh.get(vid, 0.0), 2)
-        profit = round(revenue - expenses, 2)
+        revenue = money(rev_by_veh.get(vid, 0.0))
+        expenses = money(exp_by_veh.get(vid, 0.0))
+        profit = money(revenue - expenses)
         out.append({
             "vehicle_id": vid, "vehicle_name": v.get("name") or v.get("code"),
             "trips": cnt_by_veh.get(vid, 0), "distance_km": round(dist_by_veh.get(vid, 0.0), 1),
@@ -243,13 +315,14 @@ async def fleet_roi(db, rng):
 
 # ----------------------------------------------------------------------------- drivers
 async def driver_performance(db, rng):
-    match = _rmatch("created_at", rng["start"], rng["end_excl"])
+    # L-13: trip batal tidak dihitung; pendapatan hanya trip selesai.
+    match = {**_rmatch("created_at", rng["start"], rng["end_excl"]), "status": {"$ne": "cancelled"}}
     rows = await db.trips.aggregate([
         {"$match": match},
         {"$group": {
             "_id": "$driver_id",
             "trips": {"$sum": 1},
-            "revenue": {"$sum": {"$ifNull": ["$revenue", 0]}},
+            "revenue": {"$sum": {"$cond": [{"$eq": ["$status", "completed"]}, {"$ifNull": ["$revenue", 0]}, 0]}},
             "distance_km": {"$sum": {"$ifNull": ["$distance_km", 0]}},
             "completed": {"$sum": {"$cond": [{"$eq": ["$status", "completed"]}, 1, 0]}},
         }},
@@ -265,7 +338,7 @@ async def driver_performance(db, rng):
             "driver_id": d["id"], "driver_name": d.get("name"), "phone": d.get("phone"),
             "trips": trips, "completed": completed,
             "completion_rate": round((completed / trips * 100), 1) if trips > 0 else 0.0,
-            "revenue": round(float(r.get("revenue", 0) or 0), 2),
+            "revenue": money(float(r.get("revenue", 0) or 0)),
             "distance_km": round(float(r.get("distance_km", 0) or 0), 1),
         })
     out.sort(key=lambda x: (-x["trips"], -x["revenue"]))
@@ -295,14 +368,14 @@ async def ar_aging(db):
     today = _today()
     buckets = {b: {"bucket": b, "label": BUCKET_LABEL[b], "amount": 0.0, "count": 0} for b in BUCKET_ORDER}
     for item in ar["items"]:
-        sd = item.get("start_datetime") or ""
+        sd = item.get("due_at") or item.get("start_datetime") or ""  # L-17: usia dari jatuh tempo
         try:
             d = datetime.fromisoformat(sd.replace("Z", "+00:00")).date()
             age = (today - d).days
         except Exception:
             age = 0
         b = _age_bucket(age)
-        buckets[b]["amount"] = round(buckets[b]["amount"] + float(item.get("outstanding", 0) or 0), 2)
+        buckets[b]["amount"] = money(buckets[b]["amount"] + float(item.get("outstanding", 0) or 0))
         buckets[b]["count"] += 1
     rows = [buckets[b] for b in BUCKET_ORDER]
     return {"total_outstanding": ar["total_outstanding"], "count": ar["count"], "buckets": rows}
@@ -310,8 +383,11 @@ async def ar_aging(db):
 
 # ----------------------------------------------------------------------------- retention
 async def retention(db, rng):
+    from services.growth import completed_txn_counts
     total = await _count(db, "customers", {})
-    returning = await _count(db, "customers", {"total_trips": {"$gte": 2}})
+    # L-62: dulu `total_trips >= 2` — field yang tak pernah ditulis → "pelanggan kembali" selalu 0.
+    # Kini ≥2 TRANSAKSI selesai (rombongan = 1 transaksi, L-65).
+    returning = sum(1 for n in (await completed_txn_counts(db)).values() if n >= 2)
     new_in_range = await _count(db, "customers", _rmatch("created_at", rng["start"], rng["end_excl"]))
     seg_rows = await db.customers.aggregate([
         {"$group": {"_id": {"$ifNull": ["$rfm_segment", "lainnya"]}, "c": {"$sum": 1}}},
@@ -362,19 +438,21 @@ async def forecast(db, months_back=6, horizon=3, metric="revenue"):
         ("bookings", None, "created_at")
     months = _month_keys(months_back)
     if metric == "revenue":
-        rows = await db.payments.aggregate([
-            {"$group": {"_id": {"$substrBytes": [{"$ifNull": ["$paid_at", ""]}, 0, 7]},
+        rows = await db.payments.aggregate([  # definisi kas yang sama dgn Laba-Rugi/Arus kas
+            {"$match": CASH_PAYMENTS_BASE},
+            {"$group": {"_id": wib_month_expr(CASH_DATE_EXPR),
                         "t": {"$sum": {"$ifNull": ["$amount", 0]}}}},
         ]).to_list(1000)
         by_m = {r["_id"]: float(r["t"]) for r in rows}
     else:
-        rows = await db.bookings.aggregate([
+        rows = await db.bookings.aggregate([  # L-65: jumlah TRANSAKSI per bulan
             {"$match": {"status": {"$ne": "cancelled"}}},
-            {"$group": {"_id": {"$substrBytes": [{"$ifNull": ["$created_at", ""]}, 0, 7]},
-                        "t": {"$sum": 1}}},
+            {"$group": {"_id": {"m": wib_month_expr({"$ifNull": ["$created_at", ""]}), "t": TXN_KEY_EXPR}}},
+            {"$group": {"_id": "$_id.m", "t": {"$sum": 1}}},
         ]).to_list(1000)
         by_m = {r["_id"]: float(r["t"]) for r in rows}
-    history = [{"month": k, "value": round(by_m.get(k, 0.0), 2)} for k in months]
+    rnd = money if metric == "revenue" else (lambda v: round(v, 2))  # L-70: uang = rupiah bulat
+    history = [{"month": k, "value": rnd(by_m.get(k, 0.0))} for k in months]
     series = [h["value"] for h in history]
     window = min(3, len([v for v in series if v > 0]) or 1)
     fc_keys = _next_months(months[-1], horizon)
@@ -382,7 +460,7 @@ async def forecast(db, months_back=6, horizon=3, metric="revenue"):
     work = list(series)
     for k in fc_keys:
         tail = [v for v in work[-window:]] if window > 0 else work[-1:]
-        pred = round(sum(tail) / len(tail), 2) if tail else 0.0
+        pred = rnd(sum(tail) / len(tail)) if tail else 0
         fc.append({"month": k, "value": pred})
         work.append(pred)
     return {"metric": metric, "method": "moving_average", "window": window,
@@ -424,7 +502,7 @@ async def set_marketing_spend(db, items, note=""):
         ch = (i.get("channel") or "").strip()
         if not ch:
             continue
-        clean.append({"channel": ch, "amount": round(float(i.get("amount", 0) or 0), 2)})
+        clean.append({"channel": ch, "amount": money(float(i.get("amount", 0) or 0))})
     value = {"items": clean, "note": note or "", "updated_at": now_iso()}
     await db.settings.update_one({"key": SPEND_KEY}, {"$set": {"key": SPEND_KEY, "value": value}}, upsert=True)
     return await get_marketing_spend(db)

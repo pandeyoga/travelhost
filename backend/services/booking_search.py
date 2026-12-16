@@ -19,6 +19,7 @@ untuk semua kandidat (bukan per unit) supaya pencarian tetap cepat.
 """
 from core_utils import money
 from services.availability import ACTIVE_BOOKING_STATUSES, MAINT_BLOCKING_STATUSES, overlaps
+from services.geo import window_bounds
 from services.pricing import (compute_quote, get_dp_percent, get_pricing_rules,
                               resolve_day_rate, span_days, type_label)
 
@@ -28,7 +29,7 @@ from services.pricing import (compute_quote, get_dp_percent, get_pricing_rules,
 # dipesan untuk bulan depan, dan tanggal yang benar-benar terpakai sudah dijaga oleh
 # jendela `maintenance_records` + bentrok booking. Menyaring pakai status harian akan membuat
 # katalog berubah-ubah tanpa alasan yang bisa dijelaskan ke pengunjung.
-BLOCKED_VEHICLE_STATUS = {"inactive", "nonaktif", "sold", "terjual", "retired", "dijual"}
+from services.availability import BLOCKED_VEHICLE_STATUSES as BLOCKED_VEHICLE_STATUS  # noqa: E402 — SSOT (R2-06)
 
 
 def publishable_filter() -> dict:
@@ -106,8 +107,8 @@ async def busy_map(db, start_iso, end_iso) -> dict:
         vid = m.get("vehicle_id")
         if not vid or vid in busy:
             continue
-        if m.get("start_date") and m.get("end_date") and overlaps(
-                start_iso, end_iso, m["start_date"], m["end_date"]):
+        ms, me = window_bounds(m.get("start_date"), m.get("end_date"))  # hari WIB utuh (E-18)
+        if ms and overlaps(start_iso, end_iso, ms, me):
             busy[vid] = "Masuk jadwal perawatan"
     return busy
 

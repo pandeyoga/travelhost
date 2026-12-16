@@ -370,3 +370,99 @@ frontend components/documents/layoutDiff.js · docErrors.js  BARU — simpan lay
 frontend Inbox.jsx           status "Gagal" + tombol "Kirim ulang"
 tests/test_wa_docs_fixes_r3.py BARU — 21 test regresi ronde ini
 ```
+
+**Ronde 6 (2026-12-16) — kalender multi-hari**
+```
+services/schedule_share.py   overlap_filter() — SSOT "booking memakai unit di periode" (kalender, ekspor, share-link)
+routers/bookings.py          _period_query memakai overlap_filter
+frontend calendarCore.js     spanDayKeys, bucketByDay, segPrefix/segTitle, overlapsRange
+frontend CalendarMonthGrid · DayListPanel · DepartureCalendar · PublicSchedule   chip per hari + grup harian
+tests/test_calendar_multiday_r6.py BARU
+```
+
+**Ronde 6b (2026-12-16) — audit data putaran 2 (R2 relasi/siklus hidup, R3 keamanan, R5 kunci)**
+```
+services/booking_cancel.py   apply_cancel_effects() — SSOT efek anak batal (void invoice, sub-charter, tautan lacak)
+services/availability.py     assert_vehicle_bookable() + BLOCKED_VEHICLE_STATUSES (SSOT lifecycle armada);
+                             named_lock: lock ber-PEMILIK (release hanya oleh pemiliknya)
+services/rbac_scope.py       driver_trip_scope() — trip & armada aktif milik sopir (locations, gps)
+services/maintenance.py      strip_costs() — proyeksi perawatan tanpa biaya utk sopir
+services/segments.py         _clean_criteria() — kriteria hanya skalar; regex di-escape
+routers/booking_public.py    _booking_by_token() — token wajib & compare_digest
+routers/public.py            lead-ads wajib LEAD_ADS_WEBHOOK_SECRET (deploy: compose, install, update.sh)
+tests/test_audit_fixes_r6b.py BARU
+services/finance.py          refresh_payment_status() — status bayar tanpa menimpa paid_amount (R4-03)
+services/trips.py            sync_trip_revenue() (R4-28); MAX_TRIP_KM (R4-22)
+services/xlsx_safe.py BARU   defuse_formulas(wb) — dipanggil sebelum setiap wb.save() ekspor (R4-30)
+services/campaigns.py · conversions.py   klaim atomik sebelum kirim (R4-20)
+```
+
+**Ronde 6c (2026-12-16) — booking multi-unit satu transaksi (permintaan klien, desain audit R5)**
+```
+services/booking_groups.py BARU  create_group (saga + idempotensi + kunci armada→sopir), derive_group,
+                                 plan_allocation (DP dulu → berangkat paling awal), record_group_payment
+                                 (rencana disimpan → diterapkan via payments_core), evaluate_dp_gate (serentak),
+                                 cancel_group, availability_matrix, sweep (scheduler), groups_with_money
+services/payments_core.py BARU   record_payment(notify, promote, extra) — inti POST /payments dipindah ke sini
+routers/booking_groups.py BARU   /api/booking-groups[...]
+routers/bookings.py              POST /bookings/group = pembungkus create_group
+routers/payments.py              anak grup → 409
+services/notifications.py        penyapu hold sadar grup (grup ber-uang utuh; satu notifikasi/WA per grup)
+frontend GroupBookingDialog (tulis ulang) · features/app/BookingGroupDetail.jsx BARU · App.js rute
+         bookings/groups/:groupId · BookingListParts (GroupPill tertaut) · Bookings (filter Multi-unit)
+         · lib/bookingRules.canPay (anak grup → tidak)
+tests/test_booking_groups_r6.py BARU
+```
+
+**Ronde 7 (2026-12-16) — perbaikan audit menyeluruh (6 domain; rinci `docs/audit/perbaikan/*.md`)**
+```
+KEUANGAN     services/finance_controls.py   pemisahan tugas (S-11), rekening master sopir, refund bertahap,
+                                            koreksi/pembalik pembayaran (L-18), saldo kas awal (L-20)
+             frontend FinanceRefunds.jsx    antrean refund (keputusan → transfer + bukti)
+OPERASIONAL  services/ops_integrity.py      trip aktif unik per booking (L-43), snapshot nama/koordinat aktif
+                                            (L-63), cancel_fields seragam (L-68), validasi tanggal bisnis (L-49)
+             services/geo.parse_input_dt    waktu tanpa zona = WIB (L-50); frontend lib/wibTime.js
+KEAMANAN     services/session_tokens.py     token sesi ter-hash (S-07); services/security_setup.py (migrasi
+                                            hash sesi, vault WA, peran aset dokumen); services/http_guards.py
+                                            (batas body, header keamanan, IP tepercaya); services/privacy.py +
+                                            routers/governance.py (UU PDP: ekspor/anonim, retensi OFF);
+                                            routers/uploads_private.py (POD terautentikasi); lib/authedMedia.js,
+                                            CustomerPrivacyActions.jsx, PrivacyGovernancePanel.jsx
+MASTER/PESAN services/master_data.py        unik pesan WA & percakapan, sopir↔akun (S-10), arsip master (L-60/61)
+             services/statuses.py           KAMUS status SSOT (L-64) ↔ frontend lib/statusLabels.js
+             scripts/migrate_master_identity.py  normalisasi identitas pelanggan (DRY-RUN, L-59)
+MULTI-UNIT   services/group_ops.py          batal sebagian + realokasi (H-10), jadwal ulang grup (H-14), active_op
+             services/group_docs.py         invoice grup (H-07) & kwitansi per penerimaan (H-06, meterai)
+             services/group_public.py       token grup HMAC + halaman publik + bukti grup (H-11);
+                                            frontend features/public/GroupStatus.jsx
+             services/payments_core.post_group_line   baris grup crash-safe (tulis baris → $inc sekali)
+INFRA        services/migrations.py (schema_migrations, L-79) · services/relations.py (registri relasi, L-75)
+             services/integrity_monitor.py + routers/integrity.py (pemantau invarian uang, L-80)
+             deploy/restore_test.sh · deploy/enable_replset.sh (opsional K-13) · backup offsite terenkripsi
+             .github/workflows/backend.yml + .github/CODEOWNERS (L-81) · memory/BUG_REGISTRY.md
+Enum payments.cash_effect = in | out | none (non-kas: PPh 23, realokasi grup; False = data lama).
+Tes: backend/tests/test_fix_{keuangan,operasional,keamanan,master,grup,infra}.py
+```
+
+**Ronde 7 putaran 2 (2026-12-16) — sisa temuan (rinci `docs/audit/perbaikan/{keuangan2,grup2,keamanan2}.md`)**
+```
+KEUANGAN     services/payments_core.py      L-72: tulis baris pending → $inc sekali (applied_payments) →
+                                            applied; sweep_pending (scheduler) menyelesaikan/mengompensasi
+             services/customer_credits.py   kredit pelanggan dari lebih bayar (apply/refund) — L-18
+             services/booking_groups.reverse_group_payment   pembalik penerimaan grup (L-18)
+             services/driver_fee_ledger.py  pembalik/penyesuaian/transfer fee sopir (L-27)
+             services/documents.record_allocation   buku alokasi invoice append-only (L-32)
+             services/finance.CASH_PAYMENTS_BASE/CASH_DATE_EXPR   SATU definisi pemasukan kas utk
+                                            Ringkasan, Analitik, Payroll, Laba-Rugi, Arus kas
+             routers/finance._adjust_group_child   penyesuaian tagihan anak grup (L-18 sisa)
+             scripts/migrate_money_ints.py  uang float → integer (DRY-RUN bawaan, --apply)
+MULTI-UNIT   services/group_integrity.py    INV-G1..G16 + validator $jsonSchema (H-20)
+             scripts/guardrails/verify_group_writers.py   INV-GROUP-01: penulis koleksi grup satu pintu
+             booking_groups.extend_hold · possible_duplicates · reports.txn_vs_units
+KEAMANAN     services/mfa.py (TOTP owner, bawaan OFF) + frontend components/app/AccountMfaPanel.jsx
+             services/audit.py rantai hash + GET /api/audit-logs/verify (S-13)
+             services/ratelimit.allow_db (koleksi rate_limits, S-18) · http_guards.AccessLogRedactor (S-17)
+             GET/POST /api/bookings/{id}/public-link[/rotate] (S-12) · docker network data/wa (S-09)
+INFRA        services/migrations.m_unique_small_keys + integrity_monitor.REQUIRED_UNIQUE (L-29 sisa)
+Tes: backend/tests/test_fix_{keuangan2,grup2,keamanan2,merge_r2}.py
+```

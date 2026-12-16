@@ -102,3 +102,8 @@ content_import/*.zip
 frontend/node_modules/.cache/default-development/6.pack
 frontend/node_modules/.cache/default-development/8.pack
 frontend/node_modules/.cache/default-development/9.pack
+
+# Unggahan privat hasil uji/operasional (bukti bayar, pencairan, refund) — jangan pernah masuk git.
+backend/uploads/media/*/bukti-bayar/
+backend/uploads/media/*/withdrawals/
+backend/uploads/media/*/refunds/

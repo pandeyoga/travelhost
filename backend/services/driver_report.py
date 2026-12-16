@@ -10,7 +10,8 @@ Periode = bulan efektif trip (end_at → start_at → created_at, ambil YYYY-MM)
 Tidak menulis DB. Export PDF (reportlab) + Excel (openpyxl).
 """
 from xml.sax.saxutils import escape
-from datetime import datetime, timezone
+
+from core_utils import money
 from io import BytesIO
 
 from reportlab.lib import colors
@@ -20,28 +21,27 @@ from reportlab.lib.units import mm
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
+from services.geo import business_month, wib_month_expr
+from services.xlsx_safe import defuse_formulas
 
 # ekspresi bulan efektif trip: end_at → start_at → created_at (YYYY-MM)
-_EFF_MONTH = {
-    "$substrBytes": [
-        {"$ifNull": ["$end_at", {"$ifNull": ["$start_at", {"$ifNull": ["$created_at", ""]}]}]},
-        0, 7,
-    ]
-}
+_EFF_MONTH = wib_month_expr(  # bulan WIB (E-27)
+    {"$ifNull": ["$end_at", {"$ifNull": ["$start_at", {"$ifNull": ["$created_at", ""]}]}]})
 
 
 async def build(db, period=None) -> dict:
-    period = period or datetime.now(timezone.utc).strftime("%Y-%m")
+    period = period or business_month()
 
     pipeline = [
         {"$addFields": {"_eff": _EFF_MONTH}},
-        {"$match": {"_eff": period, "driver_id": {"$ne": None}}},
+        {"$match": {"_eff": period, "driver_id": {"$ne": None}, "status": {"$ne": "cancelled"}}},
         {"$group": {
             "_id": "$driver_id",
             "trips": {"$sum": 1},
             "completed": {"$sum": {"$cond": [{"$eq": ["$status", "completed"]}, 1, 0]}},
             "km": {"$sum": {"$ifNull": ["$distance_km", 0]}},
-            "revenue": {"$sum": {"$ifNull": ["$revenue", 0]}},
+            # L-13: pendapatan = trip SELESAI saja (dulu semua status, termasuk batal)
+            "revenue": {"$sum": {"$cond": [{"$eq": ["$status", "completed"]}, {"$ifNull": ["$revenue", 0]}, 0]}},
             "completed_revenue": {"$sum": {
                 "$cond": [{"$eq": ["$status", "completed"]}, {"$ifNull": ["$revenue", 0]}, 0]}},
         }},
@@ -71,8 +71,8 @@ async def build(db, period=None) -> dict:
             "completed": completed,
             "completion_rate": round(completed / trips * 100, 1) if trips else 0.0,
             "km": round(km, 1),
-            "revenue": round(rev, 2),
-            "revenue_per_trip": round(rev / trips, 2) if trips else 0.0,
+            "revenue": money(rev),
+            "revenue_per_trip": money(rev / trips) if trips else 0.0,
             "avg_km_per_trip": round(km / trips, 1) if trips else 0.0,
         })
         tot_trips += trips
@@ -85,8 +85,8 @@ async def build(db, period=None) -> dict:
         "completed": tot_completed,
         "completion_rate": round(tot_completed / tot_trips * 100, 1) if tot_trips else 0.0,
         "km": round(tot_km, 1),
-        "revenue": round(tot_rev, 2),
-        "revenue_per_trip": round(tot_rev / tot_trips, 2) if tot_trips else 0.0,
+        "revenue": money(tot_rev),
+        "revenue_per_trip": money(tot_rev / tot_trips) if tot_trips else 0.0,
         "avg_km_per_trip": round(tot_km / tot_trips, 1) if tot_trips else 0.0,
         "active_drivers": len(drivers),
     }
@@ -177,5 +177,6 @@ def report_xlsx(data: dict, company: dict = None) -> bytes:
                     r["km"], r["revenue"], r["revenue_per_trip"], r["avg_km_per_trip"]])
     autosize(ws); autosize(ws2)
     out = BytesIO()
+    defuse_formulas(wb)  # R4-30
     wb.save(out)
     return out.getvalue()

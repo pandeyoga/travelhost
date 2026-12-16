@@ -11,11 +11,11 @@ import { useAuth } from "@/context/AuthContext";
 import { LoadingState, ErrorState, EmptyState } from "@/components/shared/DataStates";
 import OnboardingChecklist from "@/components/app/OnboardingChecklist";
 import InfoTip from "@/components/shared/InfoTip";
-import { StatusPill, PaymentPill } from "@/components/shared/StatusPill";
+import { PaymentPill } from "@/components/shared/StatusPill";
 import BiCockpit from "@/components/app/BiCockpit";
 import { formatCurrency, formatQty, formatDate, formatDateTime } from "@/utils/formatters";
-
-const STATUS_TONE = { confirmed: "info", ongoing: "warning", completed: "success", cancelled: "danger", draft: "neutral" };
+// L-64: salinan lokal STATUS_TONE (tanpa pending/hold, ber-`draft` mati) dihapus — warna status
+// booking hanya dari kamus SSOT lib/statusLabels.
 
 function Kpi({ icon: Icon, label, value, sub, color = "#007AFF", currency, testId, tip }) {
   return (
@@ -143,10 +143,12 @@ function DashboardOverview() {
                       <p className="truncate text-[13px] font-semibold text-[#1C1C1E]">{b.code} · {b.customer_name}</p>
                       <p className="text-[11.5px] text-[#6B6B73]">{b.vehicle_name} · {formatDateTime(b.start_datetime)}</p>
                     </div>
-                    <div className="flex flex-shrink-0 items-center gap-2">
-                      <span className="text-[13px] font-bold tabular-nums text-[#1C1C1E]">{formatCurrency(b.total_amount)}</span>
-                      <PaymentPill value={b.payment_status} />
-                    </div>
+                    {b.total_amount !== undefined ? (
+                      <div className="flex flex-shrink-0 items-center gap-2">
+                        <span className="text-[13px] font-bold tabular-nums text-[#1C1C1E]">{formatCurrency(b.total_amount)}</span>
+                        <PaymentPill value={b.payment_status} />
+                      </div>
+                    ) : null}
                   </div>
                 ))}
               </div>

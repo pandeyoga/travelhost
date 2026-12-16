@@ -13,9 +13,14 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 from core_utils import safe_doc
 from db import get_db
-from dependencies import get_current_user
+from dependencies import require_section
 from schemas import TripStatusUpdate
 from services.osrm import fallback_eta, route_eta
+
+# A1-01 (audit 2026-12-16): dulu hanya cek login → marketing_admin bisa membaca semua trip (pelanggan,
+# rute, revenue/profit) & MENGUBAH status trip (memicu fee sopir + WA). Kini hanya peran ber-section
+# "gps" (owner, ops_admin, driver); sopir tetap dibatasi ke trip miliknya (_driver_scope).
+GPS = require_section("gps")
 
 router = APIRouter(prefix="/api", tags=["trips"])
 
@@ -56,7 +61,7 @@ async def _latest_location(db, trip_id):
 async def list_trips(status: str = Query(default=None), driver_id: str = Query(default=None),
                      active: bool = Query(default=False),
                      limit: int = Query(default=500, le=1000), skip: int = Query(default=0, ge=0),
-                     user=Depends(get_current_user)):
+                     user=Depends(GPS)):
     db = get_db()
     query = {}
     if status:
@@ -85,7 +90,7 @@ async def list_trips(status: str = Query(default=None), driver_id: str = Query(d
 
 @router.get("/trips/{trip_id}/track")
 async def trip_track(trip_id: str, limit: int = Query(default=5000, le=5000),
-                     user=Depends(get_current_user)):
+                     user=Depends(GPS)):
     db = get_db()
     await _visible_trip_or_404(db, trip_id, user)
     pts = await db.locations.find({"trip_id": trip_id}, {"_id": 0}).sort("timestamp", 1).to_list(limit)
@@ -94,7 +99,7 @@ async def trip_track(trip_id: str, limit: int = Query(default=5000, le=5000),
 
 @router.get("/trips/{trip_id}/eta")
 async def trip_eta(trip_id: str, dest_lat: float = Query(default=None), dest_lng: float = Query(default=None),
-                   user=Depends(get_current_user)):
+                   user=Depends(GPS)):
     db = get_db()
     trip, _ = await _visible_trip_or_404(db, trip_id, user)
     cur = await _latest_location(db, trip_id)
@@ -121,13 +126,13 @@ async def trip_eta(trip_id: str, dest_lat: float = Query(default=None), dest_lng
 
 
 @router.get("/trips/{trip_id}")
-async def get_trip(trip_id: str, user=Depends(get_current_user)):
+async def get_trip(trip_id: str, user=Depends(GPS)):
     doc, scope = await _visible_trip_or_404(get_db(), trip_id, user)
     return safe_doc(_for_viewer(doc, scope))
 
 
 @router.post("/trips/{trip_id}/status")
-async def update_trip_status(trip_id: str, body: TripStatusUpdate, user=Depends(get_current_user)):
+async def update_trip_status(trip_id: str, body: TripStatusUpdate, user=Depends(GPS)):
     db = get_db()
     if body.status not in TRIP_STATUSES:
         raise HTTPException(status_code=400, detail="Status trip tidak valid")

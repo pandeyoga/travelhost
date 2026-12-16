@@ -3,7 +3,9 @@ Angka selalu dari booking + payments (satu sumber), tampilan dari doc_layout, na
 """
 from datetime import datetime, timedelta, timezone
 
-from core_utils import money, now_iso
+from pymongo.errors import DuplicateKeyError
+
+from core_utils import money, new_id, now_iso
 from services import doc_layout as dl
 from services.geo import BUSINESS_TZ, parse_iso
 from services import doc_script as ds
@@ -15,9 +17,10 @@ CANCEL_FEE_LABEL = "Denda Pembatalan"
 OPEN_STATUS = ("draft", "sent", "partial")  # tagihan yang masih bisa ditagih/dikirim
 ROLE_LABEL = {"owner": "Pemilik", "ops_admin": "Admin Operasional", "marketing_admin": "Admin Marketing", "driver": "Driver"}
 KIND_RULE = {"dp": "invoice_dp", "settlement": "invoice_settlement", "full": "invoice"}
-METHOD_LABEL = {"transfer": "Transfer bank", "cash": "Tunai", "qris": "QRIS", "ewallet": "E-wallet", "card": "Kartu"}
+METHOD_LABEL = {"transfer": "Transfer bank", "cash": "Tunai", "qris": "QRIS", "ewallet": "E-wallet", "card": "Kartu",
+                "other": "Lainnya", "refund": "Pengembalian"}
 TYPE_LABEL = {"dp": "Uang muka (DP)", "settlement": "Pelunasan", "full": "Pembayaran penuh", "penalty": "Denda",
-              "refund": "Pengembalian"}
+              "refund": "Pengembalian", "pph23": "Potongan PPh 23", "reversal": "Pembalik salah catat"}
 INVOICE_CONFIG_DEFAULT = {
     "dp_percent_default": 30, "dp_due_days": 3, "settlement_due_days": 7, "settlement_due_before_start_days": 1,
     "bank_accounts": [], "payment_terms": ("DP bersifat mengikat jadwal & armada. Pelunasan paling lambat H-1 keberangkatan. "
@@ -202,8 +205,28 @@ def _finish_content(content: str, inv: dict, ctx: dict, script: str) -> str:
     return content
 
 
+async def stamp_duty_note(db, layout: dict, amount) -> str:
+    """L-23: dokumen bernominal di atas ambang (default Rp5 jt, UU 10/2020 — perlu dikonfirmasi ke
+    konsultan) → kotak meterai di tanda tangan pertama + catatan kaki. Kosong bila tak wajib."""
+    from services.finance_controls import get_controls, stamp_duty_required
+    threshold = (await get_controls(db))["stamp_duty_threshold"]
+    if not stamp_duty_required(amount, threshold):
+        return ""
+    layout.setdefault("options", {})["show_materai"] = True
+    if not (layout["options"].get("materai_note") or "").strip() or layout["options"]["materai_note"] == "Bermeterai cukup":
+        layout["options"]["materai_note"] = "Tempat meterai"
+    return f"Dokumen bernominal di atas {pl.rp(threshold)} — wajib dibubuhi meterai."
+
+
+def _join_note(*parts) -> str:
+    return "<br/>".join(p for p in parts if p)
+
+
 async def invoice_pdf(db, inv: dict, issuer: dict = None) -> bytes:
     booking = await db.bookings.find_one({"id": inv.get("booking_id")}, {"_id": 0}) or {}
+    if inv.get("scope") == "group":  # H-07: invoice grup — kode GRP, N unit, baris per unit beku (inv.items)
+        from services.group_docs import group_booking_view
+        booking = await group_booking_view(db, inv)
     cfg = await invoice_config(db)
     code = KIND_CODE.get(inv.get("kind"), "INVOICE")
     layout = await dl.get_layout(db, code)
@@ -224,11 +247,12 @@ async def invoice_pdf(db, inv: dict, issuer: dict = None) -> bytes:
             ("Tanggal terbit", ctx["date"]), ("Jatuh tempo", ctx["due_date"]), ("Status", STATUS_LABEL.get(inv.get("status"), inv.get("status")))]
     layout.setdefault("options", {})["doc_date"] = ctx["date"]
     banks = bank_lines(inv.get("bank_accounts") or cfg.get("bank_accounts")) if dl.section_visible(layout, "bank") and "{{bank_accounts}}" not in script else None
+    stamp = await stamp_duty_note(db, layout, inv.get("amount") or 0)
     return pl.render_letter(
         layout, await dl.images(db, layout), title=layout["title"], doc_number=inv.get("number"), content=content,
         meta=meta if dl.section_visible(layout, "identitas") else None,
         money_rows=dl.money_rows_for(layout, amounts), item_table=(["Deskripsi", "Qty", "Harga", "Jumlah"], rows, total_row),
-        bank_lines=banks, note=cfg.get("footer_note") or "", terbilang=terbilang(inv.get("amount") or 0),
+        bank_lines=banks, note=_join_note(cfg.get("footer_note") or "", stamp), terbilang=terbilang(inv.get("amount") or 0),
         signatures_override=dl.signatures_for(layout, issuer_name=issuer_name, issuer_position=issuer.get("role")))
 
 
@@ -238,7 +262,8 @@ STATUS_LABEL = {"draft": "Draft", "sent": "Terkirim", "partial": "Dibayar sebagi
 async def paid_upto(db, pay: dict) -> int:
     """Σ pembayaran booking SAMPAI DENGAN pembayaran ini (urut paid_at). Kwitansi DP yang dicetak
     ulang setelah pelunasan dulu menampilkan total terbayar & sisa TERKINI, bukan saat itu."""
-    rows = await db.payments.find({"booking_id": pay.get("booking_id")}, {"_id": 0, "id": 1, "amount": 1, "paid_at": 1}).to_list(1000)
+    rows = await db.payments.find({"booking_id": pay.get("booking_id"), "apply_state": {"$ne": "pending"}},
+                                  {"_id": 0, "id": 1, "amount": 1, "paid_at": 1}).to_list(1000)
     rows.sort(key=lambda r: str(r.get("paid_at") or ""))  # sort stabil → urutan input utk paid_at sama
     total = 0
     for r in rows:
@@ -281,10 +306,11 @@ async def receipt_pdf(db, pay: dict, issuer: dict = None) -> bytes:
         ("Jenis pembayaran", ctx["payment_type"]), ("Tanggal", ctx["date"])]
     layout.setdefault("options", {})["doc_date"] = ctx["date"]
     cfg = await invoice_config(db)
+    stamp = await stamp_duty_note(db, layout, pay.get("amount") or 0)
     return pl.render_letter(
         layout, await dl.images(db, layout), title=layout["title"], doc_number=pay.get("receipt_no"), content=content,
         meta=meta if dl.section_visible(layout, "identitas") else None, money_rows=dl.money_rows_for(layout, amounts),
-        note=cfg.get("footer_note") or "", terbilang="" if "{{amount_words}}" in script else ctx["amount_words"],
+        note=_join_note(cfg.get("footer_note") or "", stamp), terbilang="" if "{{amount_words}}" in script else ctx["amount_words"],
         signatures_override=dl.signatures_for(layout, issuer_name=issuer_name, issuer_position=issuer.get("role")))
 
 
@@ -318,15 +344,87 @@ def invoice_paid_portion(inv: dict, booking_paid) -> int:
     return max(0, min(money(booking_paid) - before, amount))
 
 
-async def sync_invoice_status(db, booking_id: str):
-    """Setelah pembayaran: invoice booking → partial/paid berdasarkan paid_amount booking."""
-    booking = await db.bookings.find_one({"id": booking_id}, {"_id": 0, "paid_amount": 1})
-    if not booking:
+async def paid_basis(db, inv: dict) -> int:
+    """Basis pembayaran sebuah invoice: terbayar booking-nya; invoice GRUP (scope=group, H-07) = Σ terbayar
+    unit di `booking_ids` (komposisi beku saat terbit). Realokasi antar-unit tak mengubah basis grup."""
+    if inv.get("scope") == "group":
+        rows = await db.bookings.find({"id": {"$in": inv.get("booking_ids") or []}},
+                                      {"_id": 0, "paid_amount": 1}).to_list(60)
+        return sum(money(r.get("paid_amount")) for r in rows)
+    bk = await db.bookings.find_one({"id": inv.get("booking_id")}, {"_id": 0, "paid_amount": 1}) or {}
+    return money(bk.get("paid_amount"))
+
+
+def basis_from_map(inv: dict, paid_by_booking: dict) -> float:
+    """Versi tanpa DB dari paid_basis untuk pemindai massal (rekonsiliasi/sinkron status)."""
+    if inv.get("scope") == "group":
+        return sum(float(paid_by_booking.get(b, 0.0) or 0) for b in inv.get("booking_ids") or [])
+    return float(paid_by_booking.get(inv.get("booking_id"), 0.0) or 0)
+
+
+def invoice_status_for(inv: dict, covered, *, keep_paid: bool = True) -> str:
+    """L-32/R2-16: SATU aturan status invoice dari porsi bayar yang dialokasikan kepadanya (dulu sinkron
+    per-pembayaran & sinkron massal punya aturan berbeda). Invoice LUNAS tidak diturunkan otomatis
+    (E-09: refund pembatalan menghidupkan tagihan DP) kecuali `keep_paid=False` — dipakai pembalikan
+    pembayaran yang salah catat (L-18), karena uangnya memang tidak pernah ada.
+
+    L-32 (sisa): `sent` = BENAR-BENAR terkirim (`sent_at`), terbit = `draft` + `issued_at`. Invoice yang turun
+    dari partial/paid kembali ke `sent` hanya bila pernah dikirim; invoice terbit yang belum pernah dikirim
+    kembali ke `draft`. Data lama tanpa `issued_at` (asal-usul tak diketahui) tetap `sent` (kompatibel)."""
+    amount, cur = money(inv.get("amount") or 0), inv.get("status")
+    covered = money(covered)
+    if amount > 0 and covered >= amount:
+        return "paid"
+    if keep_paid and cur == "paid":
+        return "paid"
+    if covered > 0:
+        return "partial"
+    if cur in ("draft", "sent"):
+        return cur
+    return "sent" if inv.get("sent_at") or not inv.get("issued_at") else "draft"
+
+
+async def record_allocation(db, inv: dict, covered=None, *, payment_id: str = None, source: str = "sync") -> int:
+    """L-32 (sisa): buku alokasi APPEND-ONLY `invoice_allocations` {invoice_id, payment_id, amount, seq} —
+    sumber `allocated_amount`. Setiap perubahan porsi bayar invoice ditulis sebagai ENTRI BARU (+alokasi,
+    −pembalik), tidak pernah meng-update entri lama. `covered` kosong = dihitung ulang dari basis terbayar
+    SAAT INI (dibaca tepat sebelum menulis → sinkron yang terlambat tidak menulis angka basi).
+    `(invoice_id, seq)` unik: dua sinkron bersamaan → satu menang, yang lain menghitung ulang (delta 0).
+    Return Σ alokasi invoice ini sesudahnya."""
+    fixed = covered is not None
+    for _ in range(6):
+        rows = await db.invoice_allocations.aggregate([
+            {"$match": {"invoice_id": inv["id"]}},
+            {"$group": {"_id": None, "t": {"$sum": "$amount"}, "n": {"$max": "$seq"}}}]).to_list(1)
+        cur, seq = (money(rows[0]["t"]), int(rows[0]["n"] or 0)) if rows else (0, 0)
+        target = money(covered) if fixed else invoice_paid_portion(inv, await paid_basis(db, inv))
+        delta = target - cur
+        if delta == 0:
+            return cur
+        entry = {"id": new_id("ial"), "invoice_id": inv["id"], "invoice_number": inv.get("number"),
+                 "booking_id": inv.get("booking_id"), "group_id": inv.get("group_id"), "payment_id": payment_id,
+                 "amount": delta, "kind": "allocation" if delta > 0 else "reversal", "seq": seq + 1,
+                 "balance_after": target, "source": source, "created_at": now_iso()}
+        try:
+            await db.invoice_allocations.insert_one(entry)
+            return target
+        except DuplicateKeyError:
+            continue
+    return cur
+
+
+async def sync_invoice_status(db, booking_id: str, *, keep_paid: bool = True, payment_id: str = None):
+    """Setelah pembayaran: invoice booking → status dari `invoice_status_for` + alokasi eksplisit
+    (`allocated_amount` = Σ `invoice_allocations` invoice ini, L-32)."""
+    if not await db.bookings.find_one({"id": booking_id}, {"_id": 1}):
         return
-    paid = money(booking.get("paid_amount") or 0)
     async for inv in db.invoices.find({"booking_id": booking_id, "status": {"$nin": ["void"]}}, {"_id": 0}):
-        covered = invoice_paid_portion(inv, paid)
-        amount = money(inv.get("amount") or 0)
-        new = "paid" if amount > 0 and covered >= amount else ("partial" if covered > 0 else None)
-        if new and new != inv.get("status"):
-            await db.invoices.update_one({"id": inv["id"]}, {"$set": {"status": new, "paid_at": now_iso() if new == "paid" else None}})
+        covered = await record_allocation(db, inv, payment_id=payment_id, source="payment" if payment_id else "sync")
+        new = invoice_status_for(inv, covered, keep_paid=keep_paid)
+        patch = {}
+        if new != inv.get("status"):
+            patch.update({"status": new, "paid_at": (inv.get("paid_at") or now_iso()) if new == "paid" else None})
+        if inv.get("allocated_amount") != covered:
+            patch["allocated_amount"] = covered
+        if patch:
+            await db.invoices.update_one({"id": inv["id"], "status": inv.get("status")}, {"$set": patch})

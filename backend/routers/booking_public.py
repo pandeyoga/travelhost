@@ -12,24 +12,28 @@ kursi, karena yang dijual adalah SATU unit + driver):
   6. GET  /api/public/booking/{code}?token=   — halaman status (hitung mundur, instruksi DP).
   7. POST /api/public/booking/{code}/proof    — unggah bukti transfer (foto).
   8. POST /api/public/booking/{code}/cancel   — batalkan selama belum dikonfirmasi.
+  9. POST /api/public/booking/group/lookup · GET /group/{code}?token= · POST /group/{code}/proof
+                                              — status & bukti transfer GRUP multi-unit (H-11).
 
 Seluruh logika ada di services/booking_public.py + services/booking_search.py (router thin).
 Harga TIDAK PERNAH diterima dari klien — selalu dihitung ulang server (INV-BOOK-02).
 Rute literal dideklarasikan SEBELUM `/{code}` agar tidak tertelan path-param.
 """
-from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
+import hmac
+from fastapi import APIRouter, File, Form, Header, HTTPException, Query, Request, UploadFile
 
 from core_utils import money, safe_doc
 from db import get_db
+from schemas import GroupPublicLookup
 from schemas_booking import (BookingCancelRequest, BookingLookupRequest, BookingPromoListRequest,
                             BookingQuoteRequest, BookingSearchRequest, PublicBookingSubmit)
 from services import booking_flow as bf
 from services import booking_public as bp
 from services import booking_search as bs
 from services import promos as promo_svc
-from services.geo import parse_iso
+from services.geo import parse_input_dt, parse_iso
 from services.pricing import available_vehicle_types, get_dp_percent, get_pricing_rules
-from services.ratelimit import allow, client_ip
+from services.ratelimit import allow_db, allow, client_ip
 
 router = APIRouter(prefix="/api/public/booking", tags=["booking-public"])
 
@@ -40,13 +44,21 @@ def _guard(request: Request, bucket: str, limit: int, window: int = 60):
                             detail="Terlalu banyak permintaan. Mohon coba lagi sebentar lagi.")
 
 
+async def _guard_db(request: Request, bucket: str, limit: int, window: int = 60):
+    """S-18 ronde 2: batas laju PERSISTEN (Mongo `rate_limits`) — tahan restart & lintas worker. Dipakai
+    endpoint sensitif (lookup, unggah bukti, batal, submit); pencarian/kutipan tetap in-memory (ringan)."""
+    if not await allow_db(get_db(), f"{bucket}:{client_ip(request)}", limit, window):
+        raise HTTPException(status_code=429,
+                            detail="Terlalu banyak permintaan. Mohon coba lagi sebentar lagi.")
+
+
 def _400(exc) -> HTTPException:
     return HTTPException(status_code=400, detail=str(exc))
 
 
 async def _end_iso(db, body, flow):
     """Rentang waktu terpakai: sewa harian dari input tamu, bandara dari durasi rute."""
-    start_dt = parse_iso(body.start_datetime)
+    start_dt = parse_input_dt(body.start_datetime)  # L-50: waktu tanpa zona = WIB
     if not start_dt:
         raise _400("Format tanggal mulai tidak valid")
     route = None
@@ -57,7 +69,7 @@ async def _end_iso(db, body, flow):
             raise _400(exc) from None
         end_dt = bp.transfer_window(route, flow, start_dt)
     else:
-        end_dt = parse_iso(getattr(body, "end_datetime", "") or "")
+        end_dt = parse_input_dt(getattr(body, "end_datetime", "") or "")
         days = getattr(body, "days", None)
         if not end_dt and days:
             from datetime import timedelta
@@ -210,7 +222,7 @@ async def booking_submit(body: PublicBookingSubmit, request: Request):
     iklan). Pengaman utama di sini bukan IP, melainkan honeypot + idempotency-key + mutex
     armada (satu unit tidak mungkin ganda) + verifikasi DP sebelum pesanan berlaku.
     """
-    _guard(request, "booking-submit", 60)
+    await _guard_db(request, "booking-submit", 60)
     if (body.hp or "").strip():  # bot → balas sukses palsu tanpa menulis DB
         return {"status": "received", "code": "", "token": "", "duplicate": False,
                 "message": "Permintaan diterima."}
@@ -225,28 +237,61 @@ async def booking_submit(body: PublicBookingSubmit, request: Request):
     return {"status": "received", **result}
 
 
+# S-12: batas percobaan GAGAL per kode booking (lintas IP, persisten) — dulu hanya 12/menit per IP,
+# sehingga nomor WA pemilik satu kode bisa ditebak dari banyak IP.
+LOOKUP_CODE_FAIL_LIMIT = 10
+LOOKUP_CODE_FAIL_WINDOW = 3600.0
+
+
 @router.post("/lookup")
 async def booking_lookup(body: BookingLookupRequest, request: Request):
     """Tanpa akun: kode booking + nomor WhatsApp → tautan status ber-token."""
-    _guard(request, "booking-lookup", 12)
+    from services import ratelimit
+    await _guard_db(request, "booking-lookup", 12)
     db = get_db()
+    code_key = f"lookup-code:{str(body.code or '').strip().upper()[:20]}"
+    if await ratelimit.failure_count_db(db, code_key, LOOKUP_CODE_FAIL_WINDOW) >= LOOKUP_CODE_FAIL_LIMIT:
+        raise HTTPException(status_code=429, detail="Terlalu banyak percobaan untuk kode booking ini. "
+                                                    "Coba lagi nanti atau hubungi admin kami.")
     booking = await bp.find_by_code_phone(db, body.code, body.phone)
     if not booking:
+        await ratelimit.note_failure_db(db, code_key, LOOKUP_CODE_FAIL_WINDOW)
         raise HTTPException(status_code=404,
                             detail="Pesanan tidak ditemukan. Periksa kode booking & nomor WhatsApp.")
+    if bp.token_expired(booking):
+        raise HTTPException(status_code=404, detail="Masa akses online pesanan ini sudah berakhir — "
+                                                    "hubungi admin kami untuk salinan dokumen.")
     token = await bp.ensure_token(db, booking)
     return {"code": booking.get("code"), "token": token,
             "status": await bp.status_payload(db, booking)}
 
 
+async def _booking_by_token(db, code: str, token: str) -> dict:
+    """R3-01: token WAJIB tidak kosong & cocok (constant-time). Dulu token kosong cocok dgn booking
+    ERP yang belum punya `public_token` → siapa pun bisa mengunggah bukti palsu / membatalkan
+    pesanan hanya dgn menebak kode berurutan (BK-0001…)."""
+    tok = str(token or "").strip()
+    booking = await db.bookings.find_one({"code": str(code or "").strip().upper()}, {"_id": 0}) if tok else None
+    expected = str((booking or {}).get("public_token") or "")
+    if not booking or not expected or not hmac.compare_digest(tok.encode(), expected.encode()):
+        raise HTTPException(status_code=404, detail="Tautan status pesanan tidak valid")
+    if bp.token_expired(booking):  # S-12: tautan status kedaluwarsa 30 hari setelah perjalanan
+        raise HTTPException(status_code=404, detail="Tautan status pesanan sudah kedaluwarsa")
+    return booking
+
+
+def _status_token(header_token, query_token) -> str:
+    """S-17 ronde 2: token boleh dikirim lewat header `X-Status-Token` (tidak tercatat di log akses &
+    tidak ikut Referer). `?token=` tetap diterima agar tautan/klien lama tidak putus."""
+    return str(header_token or "").strip() or str(query_token or "").strip()
+
+
 @router.get("/{code}")
-async def booking_status(code: str, token: str = Query(default="")):
+async def booking_status(code: str, token: str = Query(default=""),
+                         x_status_token: str = Header(default=None, max_length=120)):
     """Halaman status pesanan (tautan ber-token — tanpa login)."""
     db = get_db()
-    booking = await db.bookings.find_one({"code": str(code or "").strip().upper()}, {"_id": 0})
-    if not booking or not str(token or "").strip() or \
-            str(token).strip() != str(booking.get("public_token") or ""):
-        raise HTTPException(status_code=404, detail="Tautan status pesanan tidak valid")
+    booking = await _booking_by_token(db, code, _status_token(x_status_token, token))
     payload = await bp.status_payload(db, booking)
     payload["countdown_seconds"] = await bp.hold_countdown_seconds(booking)
     return payload
@@ -258,16 +303,16 @@ async def booking_proof(code: str, request: Request, token: str = Form(default="
                         bank: str = Form(default=""), note: str = Form(default=""),
                         image: UploadFile = File(...)):
     """Unggah bukti transfer DP (foto). Masuk Media Library + antrean verifikasi ops."""
-    _guard(request, "booking-proof", 10)
+    await _guard_db(request, "booking-proof", 10)
     db = get_db()
-    booking = await db.bookings.find_one({"code": str(code or "").strip().upper()}, {"_id": 0})
-    if not booking or str(token or "").strip() != str(booking.get("public_token") or ""):
-        raise HTTPException(status_code=404, detail="Tautan status pesanan tidak valid")
+    booking = await _booking_by_token(db, code, token)
     if booking.get("status") == "cancelled":
         raise _400("Pesanan sudah dibatalkan — bukti pembayaran tidak bisa diunggah")
     if booking.get("status") == "pending":  # unit belum dikunci → belum ada yang perlu dibayar
         raise _400("Pesanan masih menunggu persetujuan tim kami — transfer DP setelah pesanan disetujui")
-    data = await image.read()
+    from services.http_guards import read_limited  # S-18: unggah publik dibaca terbatas
+    from services.media_store import MAX_IMAGE_BYTES
+    data = await read_limited(image, MAX_IMAGE_BYTES)
     try:
         proof = await bp.attach_proof(
             db, booking, data=data, content_type=image.content_type or "",
@@ -276,19 +321,66 @@ async def booking_proof(code: str, request: Request, token: str = Form(default="
     except bp.BookingPublicError as exc:
         raise _400(exc) from None
     fresh = await db.bookings.find_one({"id": booking["id"]}, {"_id": 0})
+    from services.media_lib import signed_url  # S-04
+    proof = {**proof, "media_url": await signed_url(db, proof.get("media_url") or "")}
     return {"uploaded": True, "proof": proof, "status": await bp.status_payload(db, fresh)}
 
 
 @router.post("/{code}/cancel")
 async def booking_cancel(code: str, body: BookingCancelRequest, request: Request):
-    _guard(request, "booking-cancel", 10)
+    await _guard_db(request, "booking-cancel", 10)
     db = get_db()
-    booking = await db.bookings.find_one({"code": str(code or "").strip().upper()}, {"_id": 0})
-    if not booking or str(body.token or "").strip() != str(booking.get("public_token") or ""):
-        raise HTTPException(status_code=404, detail="Tautan status pesanan tidak valid")
+    booking = await _booking_by_token(db, code, body.token)
     try:
         res = await bp.cancel_public(db, booking, body.reason)
     except bp.BookingPublicError as exc:
         raise _400(exc) from None
     fresh = await db.bookings.find_one({"id": booking["id"]}, {"_id": 0})
     return {**res, "status": await bp.status_payload(db, safe_doc(fresh))}
+
+
+# ------------------------------------------------------------------ status GRUP multi-unit (H-11)
+# Tautan ber-token HMAC berversi + kedaluwarsa (services/group_public). Payload allowlist. Rute dua/tiga
+# segmen `/group/...` tidak bertabrakan dengan `/{code}` (satu segmen).
+
+@router.post("/group/lookup")
+async def group_lookup(body: GroupPublicLookup, request: Request):
+    """Kode GRP + nomor WhatsApp → tautan status grup. Batas 12/menit/IP DAN 5/jam per kode (K-08)."""
+    from services import group_public as gpub
+    await _guard_db(request, "group-lookup", 12)
+    code = str(body.code or "").strip().upper()[:20]
+    if not await allow_db(get_db(), f"group-lookup-code:{code}", 5, 3600):  # per KODE, persisten (S-18)
+        raise HTTPException(status_code=429, detail="Terlalu banyak percobaan untuk kode ini. Coba lagi nanti.")
+    db = get_db()
+    g = await gpub.lookup(db, code, body.phone)
+    if not g:
+        raise HTTPException(status_code=404, detail="Pesanan grup tidak ditemukan. Periksa kode GRP & nomor WhatsApp.")
+    return {"code": g.get("code"), "token": await gpub.public_token(db, g), "status": await gpub.public_payload(db, g)}
+
+
+@router.get("/group/{code}")
+async def group_status(code: str, request: Request, token: str = Query(default="", max_length=80),
+                       x_status_token: str = Header(default=None, max_length=120)):
+    from services import group_public as gpub
+    _guard(request, "group-status", 60)
+    db = get_db()
+    return await gpub.public_payload(db, await gpub.group_by_token(db, code, _status_token(x_status_token, token)))
+
+
+@router.post("/group/{code}/proof")
+async def group_proof(code: str, request: Request, token: str = Form(default=""),
+                      amount: float = Form(default=0), sender_name: str = Form(default=""),
+                      bank: str = Form(default=""), note: str = Form(default=""),
+                      image: UploadFile = File(...)):
+    """Unggah bukti transfer GRUP (satu menunggu per grup) → antrean verifikasi ops."""
+    from services import group_public as gpub
+    await _guard_db(request, "group-proof", 10)
+    db = get_db()
+    g = await gpub.group_by_token(db, code, token)
+    from services.http_guards import read_limited  # S-18: unggah publik dibaca terbatas (dulu read() penuh)
+    from services.media_store import MAX_IMAGE_BYTES
+    proof = await gpub.attach_group_proof(db, g, data=await read_limited(image, MAX_IMAGE_BYTES),
+                                          content_type=image.content_type or "",
+                                          filename=image.filename or "bukti-bayar", amount_claimed=amount,
+                                          sender_name=sender_name, bank=bank, note=note)
+    return {"uploaded": True, "proof": proof, "status": await gpub.public_payload(db, g)}

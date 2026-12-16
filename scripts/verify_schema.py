@@ -13,7 +13,6 @@ Exit 0 = valid/skip. !=0 = SCHEMA/FK VIOLATION.
 """
 import asyncio
 import os
-import re
 import sys
 from pathlib import Path
 
@@ -57,73 +56,23 @@ PREFIX = {
     "content_versions": "cvr_",
     "content_trash": "ctr_",
     "content_redirects": "crd_",
+    # L-80: hasil pemantauan integritas terjadwal (services/integrity_monitor.py).
+    "integrity_runs": "irn_",
 }
 # koleksi yang TIDAK pakai id berprefiks (punya kunci sendiri)
 # `content_stats` dikunci pasangan (kind, slug) — bukan id berprefiks (lihat BUG-0128:
 # mesin bersih-bersih WAJIB bisa menghapus dokumen tanpa field `id`).
-NO_PREFIX = {"sessions", "settings", "user_onboarding", "audit_logs", "content_stats"}
+# `schema_migrations` dikunci `_id` = nama migrasi (services/migrations.py, L-79).
+NO_PREFIX = {"sessions", "settings", "user_onboarding", "audit_logs", "content_stats", "schema_migrations"}
 
-# FK: (koleksi, field, koleksi_referensi, wajib_ada?)  wajib=False artinya nullable
-FK = [
-    ("bookings", "customer_id", "customers", True),
-    ("bookings", "vehicle_id", "vehicles", True),
-    ("bookings", "driver_id", "drivers", False),
-    ("payments", "booking_id", "bookings", True),
-    ("trips", "booking_id", "bookings", True),
-    ("trips", "vehicle_id", "vehicles", False),
-    ("trips", "driver_id", "drivers", False),
-    ("locations", "trip_id", "trips", False),
-    ("expenses", "booking_id", "bookings", False),
-    ("expenses", "trip_id", "trips", False),
-    ("invoices", "booking_id", "bookings", True),
-    ("invoices", "customer_id", "customers", False),
-    ("leads", "assigned_to", "users", False),
-    ("messages", "conversation_id", "conversations", True),
-    ("maintenance_records", "vehicle_id", "vehicles", True),
-    ("maintenance_records", "workshop_id", "workshops", False),
-    ("trip_shares", "trip_id", "trips", True),
-    ("trip_shares", "vehicle_id", "vehicles", False),
-    ("trip_shares", "created_by", "users", False),
-    ("schedule_shares", "created_by", "users", False),
-    ("messages", "conversation_id", "conversations", True),
-    ("conversations", "assigned_to", "users", False),
-    ("notification_tasks", "booking_id", "bookings", False),
-    ("lead_activities", "lead_id", "leads", True),
-    ("lead_activities", "user_id", "users", False),
-    ("leads", "converted_customer_id", "customers", False),
-    ("leads", "linked_customer_id", "customers", False),
-    ("quotations", "lead_id", "leads", False),
-    ("quotations", "customer_id", "customers", False),
-    ("quotations", "booking_id", "bookings", False),
-    ("driver_payouts", "driver_id", "drivers", True),
-    ("driver_payouts", "approver_id", "users", False),
-    ("driver_payouts", "expense_id", "expenses", False),
-    ("subcharters", "booking_id", "bookings", True),
-    ("subcharters", "partner_id", "partners", True),
-    ("subcharters", "vehicle_id", "vehicles", False),
-    ("subcharters", "expense_id", "expenses", False),
-    ("partner_settlements", "partner_id", "partners", True),
-    ("partner_settlements", "subcharter_id", "subcharters", False),
-    ("vehicles", "partner_id", "partners", False),
-    # Bukti transfer pelanggan web → booking-nya WAJIB ada (tanpa itu uang tak bisa dicocokkan).
-    ("payment_proofs", "booking_id", "bookings", True),
-    ("payment_proofs", "media_id", "media_assets", False),
-    ("bookings", "route_id", "transfer_routes", False),
-]
-# Pengecualian "wajib" BER-KONDISI (bukan bypass): FK boleh kosong bila dokumen memenuhi
-# predikat di bawah. Sumber kebenaran = docs/03_DATA_MODEL.md.
-#
-# bookings.vehicle_id → docs/03_DATA_MODEL.md menulis eksplisit "nullable saat status=pending":
-# permintaan self-service dari situs publik (routers/public.py::public_booking_request, E19)
-# masuk sebagai `pending` TANPA armada; armada baru ditetapkan ops saat approve
-# (routers/bookings.py::approve_booking). Aturan lama (wajib tanpa syarat) MERAH begitu ada
-# satu permintaan publik nyata — jadi aturannya yang salah, bukan datanya.
-REQUIRED_EXEMPT = {
-    ("bookings", "vehicle_id"): (
-        lambda d: d.get("status") in ("pending", "draft", "cancelled"),
-        "status pending/draft/cancelled — armada ditetapkan saat approve (E19)",
-    ),
-}
+# FK — SSOT: `backend/services/relations.py` (L-75 / R2-09). Dulu daftar FK di sini bertentangan
+# dengan penjaga hapus di router: hapus sopir yang hanya punya booking SELESAI (sah, snapshot nama
+# tersimpan) memerahkan gate, sementara INV-25 hanya memeriksa booking aktif. Kini kebijakan tiap
+# relasi (restrict / restrict_active + snapshot) dibaca dari satu registri yang juga diuji terhadap
+# penjaga hapus (`backend/tests/test_fix_infra.py`).
+sys.path.insert(0, str(ROOT / "backend"))
+from services.relations import check as check_relations  # noqa: E402
+
 # field yang harus numerik bila ada
 NUMERIC = {
     "vehicles": ["capacity", "odometer"],
@@ -143,10 +92,6 @@ NUMERIC = {
 
 def line(tag, color, msg, detail=""):
     print(f"  {color}[{tag}]{X} {msg}" + (f"  {color}{detail}{X}" if detail else ""))
-
-
-async def get_ids(db, col):
-    return {d.get("id") for d in await db[col].find({}, {"_id": 0, "id": 1}).to_list(50000) if d.get("id")}
 
 
 async def run():
@@ -179,39 +124,32 @@ async def run():
             results["pass"] += 1
             line("PASS", G, f"{col}: semua id berprefiks '{pfx}' ({counts[col]} dok)")
 
-    # S2 — FK integrity
+    # S2 — FK integrity (kebijakan per relasi dari services/relations.py)
     print(f"\n{C}{B}S2 — FK REFERENTIAL INTEGRITY{X}")
-    ids_cache = {}
-    for col, field, ref, required in FK:
-        if counts.get(col, 0) == 0:
+    for row in await check_relations(db):
+        rel = row["rel"]
+        col, field, ref = rel.coll, rel.field, rel.target
+        if not row["checked"]:
             continue
-        if ref not in ids_cache:
-            ids_cache[ref] = await get_ids(db, ref)
-        ref_ids = ids_cache[ref]
-        docs = await db[col].find({}, {"_id": 0}).to_list(50000)
-        exempt = REQUIRED_EXEMPT.get((col, field))
-        dangling, missing_required, n_exempt = [], [], 0
-        for d in docs:
-            val = d.get(field)
-            if val in (None, "", []):
-                if required:
-                    if exempt and exempt[0](d):
-                        n_exempt += 1
-                    else:
-                        missing_required.append(d.get("id"))
-                continue
-            if val not in ref_ids:
-                dangling.append(f"{d.get('id')}.{field}={val}")
-        if dangling:
+        if row["dangling"]:
             results["fail"] += 1
-            line("FAIL", R, f"{col}.{field} → {ref}: {len(dangling)} referensi MENGGANTUNG", str(dangling[:3]))
-        elif missing_required:
+            line("FAIL", R, f"{col}.{field} → {ref}: {len(row['dangling'])} referensi MENGGANTUNG", str(row["dangling"][:3]))
+        elif row["missing_required"]:
             results["fail"] += 1
-            line("FAIL", R, f"{col}.{field} (→{ref}) wajib tapi kosong: {len(missing_required)}", str(missing_required[:3]))
+            line("FAIL", R, f"{col}.{field} (→{ref}) wajib tapi kosong: {len(row['missing_required'])}",
+                 str(row["missing_required"][:3]))
         else:
             results["pass"] += 1
-            note = f" [{n_exempt} dikecualikan: {exempt[1]}]" if n_exempt else ""
-            line("PASS", G, f"{col}.{field} → {ref} valid{note}")
+            notes = []
+            if row["exempt"]:
+                notes.append(f"{row['exempt']} dikecualikan: {rel.note or rel.required_unless}")
+            if row["history_ok"]:
+                notes.append(f"{row['history_ok']} riwayat ber-snapshot (target terhapus, sah)")
+            line("PASS", G, f"{col}.{field} → {ref} valid" + (f" [{'; '.join(notes)}]" if notes else ""))
+        if row["history_no_snapshot"]:
+            results["warn"] += 1
+            line("WARN", Y, f"{col}.{field} → {ref}: {len(row['history_no_snapshot'])} riwayat tanpa snapshot "
+                 f"'{rel.snapshot}'", str(row["history_no_snapshot"][:3]))
 
     # S3 — numeric sanity
     print(f"\n{C}{B}S3 — TYPE SANITY (numerik){X}")

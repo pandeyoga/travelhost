@@ -11,6 +11,10 @@
 from pymongo.errors import DuplicateKeyError
 
 from core_utils import money, new_id, now_iso, safe_doc
+from services.statuses import BOOKING_CLOSED
+
+
+MAX_TRIP_KM = 10000  # batas wajar jarak satu trip (R4-22)
 
 
 def compute_distance(odometer_start, odometer_end, est_distance_km=None):
@@ -51,7 +55,7 @@ async def _recent(db, trips, limit=25):
             "origin": bk.get("origin"), "destination": bk.get("destination") or t.get("dest_name"),
             "status": t.get("status"), "start_at": t.get("start_at"), "end_at": t.get("end_at"),
             "distance_km": round(float(t.get("distance_km") or 0), 1), "distance_basis": t.get("distance_basis"),
-            "revenue": round(float(t.get("revenue") or 0), 2),
+            "revenue": money(float(t.get("revenue") or 0)),
             "vehicle_id": t.get("vehicle_id"), "vehicle_name": veh.get(t.get("vehicle_id")),
             "driver_id": t.get("driver_id"), "driver_name": drv.get(t.get("driver_id")),
         })
@@ -65,7 +69,7 @@ def _totals(trips):
         "total_trips": total, "completed": completed,
         "completion_rate": round(completed / total * 100, 1) if total else 0.0,
         "total_km": round(sum(float(t.get("distance_km") or 0) for t in trips), 1),
-        "total_revenue": round(sum(float(t.get("revenue") or 0) for t in trips), 2),
+        "total_revenue": money(sum(float(t.get("revenue") or 0) for t in trips)),
     }
 
 
@@ -94,7 +98,7 @@ TERMINAL_TRIP_STATUSES = ("completed", "cancelled")
 _FORWARD = {"standby": ("to_pickup", "on_trip"), "to_pickup": ("on_trip",), "on_trip": ()}
 TRIP_LABEL = {"standby": "Terjadwal", "to_pickup": "Menjemput", "on_trip": "Dalam Perjalanan",
               "completed": "Selesai", "cancelled": "Dibatalkan"}
-CLOSED_BOOKING_STATUSES = ("completed", "cancelled")
+CLOSED_BOOKING_STATUSES = BOOKING_CLOSED  # SSOT kamus status (L-64)
 # Status armada yang TIDAK boleh ditimpa otomatis oleh trip (dulu assign/selesai trip menimpa
 # 'maintenance'/'inactive'/'sold' jadi on_trip/available → unit rusak/terjual tampak siap jalan).
 _TERMINAL_LABEL = {"completed": "selesai", "cancelled": "dibatalkan"}
@@ -168,7 +172,9 @@ async def release_vehicle(db, vehicle_id, *, odometer=None, exclude_trip_id=None
         return
     if odometer is not None:
         await db.vehicles.update_one({"id": vehicle_id}, {"$max": {"odometer": float(odometer)}})
-    q = {"vehicle_id": vehicle_id, "status": {"$in": _ACTIVE_TRIP_STATUSES}}
+    # L-41/E-31: hanya trip yang SUDAH BERJALAN menahan unit. Dulu trip `standby` (jadwal minggu depan)
+    # ikut dihitung → setelah trip A selesai unit tetap 'on_trip' sampai trip B selesai.
+    q = {"vehicle_id": vehicle_id, "status": {"$in": list(STARTED_TRIP_STATUSES)}}
     if exclude_trip_id:
         q["id"] = {"$ne": exclude_trip_id}
     if exclude_booking_id:
@@ -178,7 +184,23 @@ async def release_vehicle(db, vehicle_id, *, odometer=None, exclude_trip_id=None
                                      {"$set": {"status": "available"}})
 
 
+def _booking_lock(db, booking_id):
+    from services.availability import named_lock
+    return named_lock(db, f"booking:{booking_id}", "Booking sedang diproses permintaan lain, coba lagi sebentar")
+
+
 async def finalize_trip_completion(db, trip: dict, user=None, odometer_end=None, force=False) -> dict:
+    """L-45/R2-14: penyelesaian trip & pembatalan booking diserialkan per booking (kunci `booking:<id>`,
+    juga dipegang Batalkan booking) — dulu checkout ∥ batal bisa menghasilkan trip selesai + fee
+    terkredit untuk booking yang menjadi `cancelled`. Status trip dibaca ulang DI DALAM kunci."""
+    if not trip.get("booking_id"):
+        return await _finalize_trip_completion(db, trip, user, odometer_end, force)
+    async with _booking_lock(db, trip["booking_id"]):
+        fresh = await db.trips.find_one({"id": trip["id"]}, {"_id": 0}) or trip
+        return await _finalize_trip_completion(db, fresh, user, odometer_end, force)
+
+
+async def _finalize_trip_completion(db, trip: dict, user=None, odometer_end=None, force=False) -> dict:
     """Selesaikan trip dengan efek samping LENGKAP & KONSISTEN (satu jalur, anti split-brain):
       1) trip → completed + end_at + distance_km/basis (odometer > OSRM est).
       2) armada dibebaskan → available (kecuali masih ada trip aktif lain pd armada itu);
@@ -191,11 +213,14 @@ async def finalize_trip_completion(db, trip: dict, user=None, odometer_end=None,
     odometer & km → uang jalan per km bisa dimanipulasi). Trip yang belum dimulai (standby)
     ditolak kecuali `force` (ops menutup booking yang jadwalnya sudah lewat).
     """
-    from services.finance import recompute_booking_payment
+    from services.finance import refresh_payment_status
 
     await assert_trip_open(db, trip, "diselesaikan", allow_completed=True)
     trip_id = trip["id"]
     if trip.get("status") == "completed":
+        # L-15/R4-12: crash setelah trip `completed` dulu meninggalkan booking `ongoing` & fee sopir 0
+        # selamanya (panggilan ulang keluar di sini). Kini langkah sesudahnya diulang secara idempoten.
+        await _repair_completed(db, trip, user)
         return safe_doc(await db.trips.find_one({"id": trip_id}, {"_id": 0}))
     if trip.get("status") == "standby" and not force:
         raise TripStateError("Trip belum dimulai — sopir harus check-in (berangkat menjemput) dulu")
@@ -208,6 +233,11 @@ async def finalize_trip_completion(db, trip: dict, user=None, odometer_end=None,
         if floor_val is not None and float(odo_end) < float(floor_val):
             raise TripStateError(f"Odometer akhir ({float(odo_end):,.0f}) lebih kecil dari {floor_lbl} "
                                  f"({float(floor_val):,.0f}) — periksa angkanya".replace(",", "."))
+        # R4-22: salah ketik (mis. 5 → 9.000.000) dulu diterima → jarak 9 juta km, odometer armada &
+        # jadwal servis preventif ikut rusak. Satu trip > MAX_TRIP_KM dianggap salah input.
+        if floor_val is not None and float(odo_end) - float(floor_val) > MAX_TRIP_KM:
+            raise TripStateError(f"Odometer akhir ({float(odo_end):,.0f}) melonjak > {MAX_TRIP_KM:,} km dari "
+                                 f"{floor_lbl} ({float(floor_val):,.0f}) — periksa angkanya".replace(",", "."))
     dist, basis = compute_distance(trip.get("odometer_start"), odo_end, trip.get("est_distance_km"))
     set_fields = {"status": "completed"}
     if not trip.get("end_at"):
@@ -234,7 +264,7 @@ async def finalize_trip_completion(db, trip: dict, user=None, odometer_end=None,
         res = await db.bookings.update_one(
             {"id": bkid, "status": {"$in": ["ongoing", "confirmed"]}},
             {"$set": {"status": "completed"}})
-        await recompute_booking_payment(db, bkid)
+        await refresh_payment_status(db, bkid)  # R4-03: paid tak ditimpa recompute
         if res.modified_count:
             try:
                 from services.audit import record
@@ -263,40 +293,17 @@ async def finalize_trip_completion(db, trip: dict, user=None, odometer_end=None,
             except Exception:  # noqa: BLE001
                 pass
 
-    # (3b) Kredit FEE driver per keberangkatan (rate ditetapkan saat assign) — idempotent
-    # per trip: trip yang sama tidak pernah menambah saldo dua kali.
-    fresh = await db.trips.find_one({"id": trip_id}, {"_id": 0}) or trip
-    if fresh.get("driver_id") and float(fresh.get("driver_fee_rate") or 0) > 0:
-        dup = await db.driver_fee_entries.find_one({"trip_id": trip_id}, {"_id": 0, "id": 1})
-        if not dup:
-            bk_fee = await db.bookings.find_one({"id": fresh.get("booking_id")}, {"_id": 0, "code": 1}) or {}
-            drv_fee = await db.drivers.find_one({"id": fresh["driver_id"]}, {"_id": 0, "name": 1}) or {}
-            days = max(1, int(fresh.get("driver_fee_days") or 1))
-            rate = money(fresh.get("driver_fee_rate"))
-            amount = money(fresh.get("driver_fee_total") or rate * days)
-            entry = {
-                "id": new_id("dfe"), "driver_id": fresh["driver_id"],
-                "driver_name": drv_fee.get("name"), "trip_id": trip_id,
-                "booking_id": fresh.get("booking_id"), "booking_code": bk_fee.get("code"),
-                "rate": rate, "days": days, "amount": amount,
-                "status": "earned", "created_at": now_iso(),
-            }
-            try:  # unik per trip_id (index server.py) → finalize paralel tak mengkredit dua kali
-                await db.driver_fee_entries.insert_one(dict(entry))
-                # Biaya diakui SAAT DIPEROLEH (akrual, terkait trip & unit) — bukan saat dicairkan.
-                from services.driver_fee_ledger import accrue_fee
-                await accrue_fee(db, entry, fresh)
-            except DuplicateKeyError:
-                pass
+    # (3b) Kredit FEE driver per keberangkatan (rate ditetapkan saat assign) — idempotent per trip.
+    await _credit_driver_fee(db, trip_id, trip)
 
     await notify_ops(db, trip, "completed", f"Trip selesai: {await _trip_ref(db, trip)}",
                      f"Jarak {dist or 0:g} km ({basis or 'tanpa odometer'})." if dist else "Trip ditutup.")
 
-    # (4) Driver offline bila tak ada tugas aktif lain.
+    # (4) Driver offline bila tak ada tugas BERJALAN lain (L-41: tugas standby mendatang tak menahan 'online').
     did = trip.get("driver_id")
     if did:
         other_drv = await db.trips.find_one(
-            {"driver_id": did, "id": {"$ne": trip_id}, "status": {"$in": _ACTIVE_TRIP_STATUSES}},
+            {"driver_id": did, "id": {"$ne": trip_id}, "status": {"$in": list(STARTED_TRIP_STATUSES)}},
             {"_id": 0, "id": 1})
         if not other_drv:
             await db.drivers.update_one({"id": did}, {"$set": {"status": "offline"}})
@@ -311,6 +318,16 @@ async def apply_trip_status(db, trip: dict, new_status: str, user=None, extra=No
     """
     if new_status == "completed":
         return await finalize_trip_completion(db, trip, user)
+    if new_status in STARTED_TRIP_STATUSES and trip.get("booking_id"):
+        # L-45: mulai trip ∥ batal booking diserialkan (kunci booking) — dulu batal bisa menang di sela
+        # tulis trip & efek "mulai" → armada 'on_trip' untuk booking batal tanpa trip aktif.
+        async with _booking_lock(db, trip["booking_id"]):
+            fresh = await db.trips.find_one({"id": trip["id"]}, {"_id": 0}) or trip
+            return await _apply_trip_status(db, fresh, new_status, user, extra)
+    return await _apply_trip_status(db, trip, new_status, user, extra)
+
+
+async def _apply_trip_status(db, trip: dict, new_status: str, user=None, extra=None) -> dict:
     cur = trip.get("status")
     if new_status == cur and not extra:
         return safe_doc(trip)
@@ -438,6 +455,19 @@ async def reassign_trip_driver(db, booking: dict, driver: dict, user=None) -> in
     return moved
 
 
+async def unassign_trip_driver(db, booking: dict) -> int:
+    """L-42: "kosongkan sopir" di Booking ikut melepas sopir dari trip yang belum berjalan (dulu trip tetap
+    atas sopir lama → ia tetap melihat & menjalankan tugas, fee masuk ke dia). Trip yang sudah berjalan
+    (menjemput/dalam perjalanan) ditolak — selesaikan atau ganti sopir lewat Dispatch."""
+    trips = await db.trips.find({"booking_id": booking["id"], "status": {"$in": _ACTIVE_TRIP_STATUSES}},
+                                {"_id": 0}).to_list(10)
+    if any(t.get("status") in STARTED_TRIP_STATUSES for t in trips):
+        raise TripStateError("Perjalanan sudah dimulai — sopir tidak bisa dilepas di tengah trip")
+    res = await db.trips.update_many({"id": {"$in": [t["id"] for t in trips]}, "status": "standby"},
+                                     {"$set": {"driver_id": None, "driver_ack_at": None}})
+    return res.modified_count
+
+
 async def apply_geofence(db, trip: dict, lat: float, lng: float, user=None):
     """Evaluasi geofence untuk satu ping lokasi (HP driver & device GPS) → dict hasil / None."""
     from services.geofence import evaluate
@@ -479,15 +509,101 @@ async def release_booking_resources(db, booking):
     (Dipindah dari routers/bookings.py — SSOT pelepasan sumber daya kini satu file dgn
     finalize_trip_completion.)"""
     bkid = booking["id"]
-    active = ["standby", "to_pickup", "on_trip"]
     await db.trips.update_many(
         {"booking_id": bkid, "status": {"$nin": ["completed", "cancelled"]}},
         {"$set": {"status": "cancelled"}})
     await release_vehicle(db, booking.get("vehicle_id"), exclude_booking_id=bkid)
     did = booking.get("driver_id")
     if did:
-        other_drv = await db.trips.find_one(
-            {"driver_id": did, "booking_id": {"$ne": bkid}, "status": {"$in": active}},
+        other_drv = await db.trips.find_one(  # L-41: hanya tugas yang sedang berjalan menahan 'online'
+            {"driver_id": did, "booking_id": {"$ne": bkid}, "status": {"$in": list(STARTED_TRIP_STATUSES)}},
             {"_id": 0, "id": 1})
         if not other_drv:
             await db.drivers.update_one({"id": did}, {"$set": {"status": "offline"}})
+
+
+async def sync_trip_revenue(db, booking: dict) -> int:
+    """R4-28: `trips.revenue` = salinan total booking saat assign — dulu tak pernah diperbarui saat
+    harga berubah (jadwal ulang berharga baru: trip Rp1,95 jt padahal booking Rp8,4 jt → laba trip,
+    Fleet ROI & komisi % salah). Dipanggil setiap jalur yang mengubah total booking."""
+    from services.finance import recompute_trip_profit
+    if not booking:
+        return 0
+    total = money(booking.get("total_amount", 0))
+    n = 0
+    async for t in db.trips.find({"booking_id": booking["id"], "status": {"$ne": "cancelled"},
+                                  "revenue": {"$ne": total}}, {"_id": 0, "id": 1}):
+        await db.trips.update_one({"id": t["id"]}, {"$set": {"revenue": total}})
+        await recompute_trip_profit(db, t["id"])
+        n += 1
+    return n
+
+
+async def _credit_driver_fee(db, trip_id: str, trip: dict) -> None:
+    """Kredit fee sopir utk trip selesai — idempotent (unik per trip_id). Dipakai penyelesaian normal
+    DAN perbaikan trip yang selesai tetapi langkah sesudahnya terputus (L-15/R4-12)."""
+    fresh = await db.trips.find_one({"id": trip_id}, {"_id": 0}) or trip
+    if fresh.get("driver_id") and float(fresh.get("driver_fee_rate") or 0) > 0:
+        dup = await db.driver_fee_entries.find_one({"trip_id": trip_id}, {"_id": 0, "id": 1})
+        if not dup:
+            bk_fee = await db.bookings.find_one({"id": fresh.get("booking_id")}, {"_id": 0, "code": 1}) or {}
+            drv_fee = await db.drivers.find_one({"id": fresh["driver_id"]}, {"_id": 0, "name": 1}) or {}
+            days = max(1, int(fresh.get("driver_fee_days") or 1))
+            rate = money(fresh.get("driver_fee_rate"))
+            amount = money(fresh.get("driver_fee_total") or rate * days)
+            entry = {
+                "id": new_id("dfe"), "driver_id": fresh["driver_id"],
+                "driver_name": drv_fee.get("name"), "trip_id": trip_id,
+                "booking_id": fresh.get("booking_id"), "booking_code": bk_fee.get("code"),
+                "rate": rate, "days": days, "amount": amount,
+                "status": "earned", "created_at": now_iso(),
+            }
+            try:  # unik per trip_id (index server.py) → finalize paralel tak mengkredit dua kali
+                await db.driver_fee_entries.insert_one(dict(entry))
+                # Biaya diakui SAAT DIPEROLEH (akrual, terkait trip & unit) — bukan saat dicairkan.
+                from services.driver_fee_ledger import accrue_fee
+                await accrue_fee(db, entry, fresh)
+            except DuplicateKeyError:
+                pass
+
+
+async def _repair_completed(db, trip: dict, user=None) -> None:
+    """Lanjutkan efek penyelesaian yang terputus: armada dilepas, booking → completed (CAS), status bayar,
+    fee sopir. Semua langkah idempoten; aman dipanggil pada checkout ganda biasa."""
+    from services.finance import refresh_payment_status
+    trip_id = trip["id"]
+    await release_vehicle(db, trip.get("vehicle_id"), exclude_trip_id=trip_id)
+    bkid = trip.get("booking_id")
+    if bkid:
+        res = await db.bookings.update_one({"id": bkid, "status": {"$in": ["ongoing", "confirmed"]}},
+                                           {"$set": {"status": "completed"}})
+        await refresh_payment_status(db, bkid)
+        if res.modified_count:
+            from services.audit import record
+            await record(db, actor=user or {}, action="trip_complete", entity_type="booking", entity_id=bkid,
+                         summary="Perbaikan: trip sudah selesai → booking completed (penyelesaian sempat terputus)")
+    await _credit_driver_fee(db, trip_id, trip)
+
+
+async def refresh_trip_route(db, booking_id: str, *, destination=None, origin=None) -> int:
+    """L-63/R2-11: `trips.dest_*`/`origin_*` = turunan dgn penulis tunggal dari rute booking. Dulu ganti
+    tujuan di booking tidak menyentuh trip → geofence "tiba" & ETA memakai koordinat tujuan LAMA.
+    Trip aktif mendapat nama & koordinat baru (geocode best-effort; gagal → koordinat dikosongkan agar
+    geofence tidak memakai titik basi)."""
+    trips = await db.trips.find({"booking_id": booking_id, "status": {"$in": _ACTIVE_TRIP_STATUSES}},
+                                {"_id": 0, "id": 1}).to_list(10)
+    if not trips or (destination is None and origin is None):
+        return 0
+    from services.geocode import geocode
+    upd = {}
+    if destination is not None:
+        geo = await geocode(db, destination) if destination else None
+        upd.update({"dest_name": destination, "dest_lat": (geo or {}).get("lat"),
+                    "dest_lng": (geo or {}).get("lng"), "dest_display": (geo or {}).get("display_name")})
+    if origin is not None:
+        ogeo = await geocode(db, origin) if origin else None
+        upd.update({"origin_lat": (ogeo or {}).get("lat"), "origin_lng": (ogeo or {}).get("lng")})
+    upd["est_distance_km"] = None  # estimasi rute lama tak berlaku lagi
+    res = await db.trips.update_many({"id": {"$in": [t["id"] for t in trips]},
+                                      "status": {"$in": _ACTIVE_TRIP_STATUSES}}, {"$set": upd})
+    return res.modified_count

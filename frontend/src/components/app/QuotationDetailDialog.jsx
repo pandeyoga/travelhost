@@ -9,6 +9,9 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { formatCurrency, formatDate } from "@/utils/formatters";
+import DestinationSelect from "@/components/app/DestinationSelect";
+import PickupPointSelect from "@/components/app/PickupPointSelect";
+import { wibInputToIso } from "@/lib/wibTime";
 
 export const QUO = {
   draft: { l: "Draft", tone: "neutral" },
@@ -16,10 +19,14 @@ export const QUO = {
   accepted: { l: "Diterima", tone: "success" },
   rejected: { l: "Ditolak", tone: "danger" },
   expired: { l: "Kedaluwarsa", tone: "warning" },
+  converting: { l: "Sedang Dikonversi", tone: "info" },
   converted: { l: "Jadi Booking", tone: "purple" },
+  booking_cancelled: { l: "Booking Batal", tone: "danger" },
 };
 
-const toIso = (v) => (v ? new Date(v).toISOString() : null);
+// L-50: jam yang diketik = WIB (zona bisnis), dikirim ber-offset +07:00.
+const toIso = (v) => wibInputToIso(v) || null;
+const EMPTY_CV = { vehicle_id: "", vehicle_ids: [], driver_id: "", start: "", end: "", origin: "", destination: "" };
 
 function Info({ label, value }) {
   return <div><p className="text-[10.5px] uppercase text-[#8E8E93]">{label}</p><p className="font-semibold text-[#1C1C1E]">{value}</p></div>;
@@ -36,7 +43,7 @@ export default function QuotationDetailDialog({ quotationId, open, onOpenChange,
   const [convertOpen, setConvertOpen] = useState(false);
   const [vehicles, setVehicles] = useState([]);
   const [drivers, setDrivers] = useState([]);
-  const [cv, setCv] = useState({ vehicle_id: "", driver_id: "", start: "", end: "" });
+  const [cv, setCv] = useState(EMPTY_CV);
   const [editOpen, setEditOpen] = useState(false);
   const [delOpen, setDelOpen] = useState(false);
 
@@ -56,7 +63,7 @@ export default function QuotationDetailDialog({ quotationId, open, onOpenChange,
     apiClient.get(`/quotations/${quotationId}`).then((r) => setQuo(r.data)).catch(() => setQuo(null)).finally(() => setLoading(false));
   }, [quotationId]);
   useEffect(() => {
-    if (open) { load(); setConvertOpen(false); setCv({ vehicle_id: "", driver_id: "", start: "", end: "" }); }
+    if (open) { load(); setConvertOpen(false); setCv(EMPTY_CV); }
   }, [open, load]);
   useEffect(() => {
     if (!convertOpen) return;
@@ -80,15 +87,27 @@ export default function QuotationDetailDialog({ quotationId, open, onOpenChange,
     } catch (e) { toast.error("Gagal mengunduh PDF"); }
   };
 
+  const units = Math.max(1, Number(quo?.units) || 1);
+  const multi = units > 1;
+  const setUnitVehicle = (idx, v) => setCv((s) => {
+    const ids = Array.from({ length: units }, (_, i) => s.vehicle_ids[i] || "");
+    ids[idx] = v;
+    return { ...s, vehicle_ids: ids };
+  });
   const convert = async () => {
-    if (!cv.vehicle_id || !cv.start || !cv.end) { toast.message("Pilih armada & jadwal."); return; }
+    const vids = multi ? Array.from({ length: units }, (_, i) => cv.vehicle_ids[i] || "") : [cv.vehicle_id];
+    if (vids.some((v) => !v) || !cv.start || !cv.end) { toast.message(multi ? `Pilih ${units} armada & jadwal.` : "Pilih armada & jadwal."); return; }
+    if (!(cv.origin || quo?.origin)) { toast.message("Pilih titik jemput."); return; }
     setBusy(true);
     try {
       const { data } = await apiClient.post(`/quotations/${quotationId}/convert`, {
-        vehicle_id: cv.vehicle_id, driver_id: cv.driver_id || null,
+        ...(multi ? { vehicle_ids: vids } : { vehicle_id: vids[0], driver_id: cv.driver_id || null }),
+        origin: cv.origin || quo?.origin || null,
+        destination: cv.destination || quo?.destination || null,
         start_datetime: toIso(cv.start), end_datetime: toIso(cv.end),
       });
-      toast.success(`Booking ${data.booking.code} dibuat dari penawaran`);
+      toast.success(data.group ? `Booking multi-unit ${data.group.code} (${units} unit) dibuat dari penawaran`
+        : `Booking ${data.booking.code} dibuat dari penawaran`);
       load(); onChanged && onChanged();
     } catch (e) { toast.error(e?.response?.data?.detail || "Konversi gagal"); }
     finally { setBusy(false); }
@@ -116,6 +135,7 @@ export default function QuotationDetailDialog({ quotationId, open, onOpenChange,
               <Info label="Destinasi" value={quo.destination || "-"} />
               <Info label="Tanggal Trip" value={formatDate(quo.trip_date)} />
               <Info label="Pax" value={String(quo.pax || "-")} />
+              <Info label="Jumlah Unit" value={String(quo.units || 1)} />
               <Info label="Berlaku s/d" value={formatDate(quo.valid_until)} />
             </div>
             <div className="rounded-lg border border-[#E5E5EA]">
@@ -133,7 +153,7 @@ export default function QuotationDetailDialog({ quotationId, open, onOpenChange,
 
             <div className="flex flex-wrap gap-2">
               <button className="secondary-button" onClick={downloadPdf} data-testid="qd-pdf"><Download size={14} /> PDF</button>
-              {["draft", "sent"].includes(quo.status) ? <button className="secondary-button" onClick={() => setEditOpen(true)} disabled={busy} data-testid="qd-edit"><Pencil size={14} /> Edit</button> : null}
+              {["draft", "sent", "expired"].includes(quo.status) ? <button className="secondary-button" onClick={() => setEditOpen(true)} disabled={busy} data-testid="qd-edit"><Pencil size={14} /> Edit</button> : null}
               {["draft", "sent", "rejected", "expired"].includes(quo.status) && !quo.booking_id ? <button className="secondary-button !text-[#A8221A]" onClick={() => setDelOpen(true)} disabled={busy} data-testid="qd-delete"><Trash2 size={14} /> Hapus</button> : null}
               {["draft", "sent"].includes(quo.status) ? <button className="secondary-button" onClick={() => action("send", "Penawaran ditandai terkirim")} disabled={busy} data-testid="qd-send"><Send size={14} /> Kirim</button> : null}
               {["draft", "sent"].includes(quo.status) ? <button className="secondary-button" onClick={() => action("accept", "Penawaran diterima")} disabled={busy} data-testid="qd-accept"><CheckCircle2 size={14} /> Tandai Diterima</button> : null}
@@ -144,19 +164,33 @@ export default function QuotationDetailDialog({ quotationId, open, onOpenChange,
             {convertOpen && quo.status === "accepted" ? (
               <div className="space-y-2 rounded-lg border border-[#007AFF33] bg-[#007AFF08] p-3" data-testid="qd-convert-form">
                 <p className="text-[12px] font-semibold text-[#0058CC]">Detail Booking</p>
+                {multi ? <p className="text-[11.5px] text-[#6B6B73]" data-testid="qd-cv-multi-hint">Penawaran {units} unit → dibuat sebagai booking multi-unit (grup), harga dibagi rata per unit. Sopir ditugaskan lewat Dispatch.</p> : null}
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  <Fld label="Armada">
-                    <Select value={cv.vehicle_id} onValueChange={(v) => setCv((s) => ({ ...s, vehicle_id: v }))}>
-                      <SelectTrigger data-testid="qd-cv-vehicle"><SelectValue placeholder="Pilih armada…" /></SelectTrigger>
-                      <SelectContent>{vehicles.map((v) => <SelectItem key={v.id} value={v.id}>{v.name} · {v.plate}</SelectItem>)}</SelectContent>
-                    </Select>
-                  </Fld>
-                  <Fld label="Driver (opsional)">
-                    <Select value={cv.driver_id || "none"} onValueChange={(v) => setCv((s) => ({ ...s, driver_id: v === "none" ? "" : v }))}>
-                      <SelectTrigger data-testid="qd-cv-driver"><SelectValue placeholder="Pilih driver…" /></SelectTrigger>
-                      <SelectContent><SelectItem value="none">— Tanpa driver —</SelectItem>{drivers.map((d) => <SelectItem key={d.id} value={d.id}>{d.name}</SelectItem>)}</SelectContent>
-                    </Select>
-                  </Fld>
+                  {multi ? Array.from({ length: units }, (_, i) => (
+                    <Fld key={i} label={`Armada unit #${i + 1}`}>
+                      <Select value={cv.vehicle_ids[i] || ""} onValueChange={(v) => setUnitVehicle(i, v)}>
+                        <SelectTrigger data-testid={`qd-cv-vehicle-${i}`}><SelectValue placeholder="Pilih armada…" /></SelectTrigger>
+                        <SelectContent>{vehicles.filter((v) => v.id === cv.vehicle_ids[i] || !cv.vehicle_ids.includes(v.id)).map((v) => <SelectItem key={v.id} value={v.id}>{v.name} · {v.plate}</SelectItem>)}</SelectContent>
+                      </Select>
+                    </Fld>
+                  )) : (
+                    <>
+                      <Fld label="Armada">
+                        <Select value={cv.vehicle_id} onValueChange={(v) => setCv((s) => ({ ...s, vehicle_id: v }))}>
+                          <SelectTrigger data-testid="qd-cv-vehicle"><SelectValue placeholder="Pilih armada…" /></SelectTrigger>
+                          <SelectContent>{vehicles.map((v) => <SelectItem key={v.id} value={v.id}>{v.name} · {v.plate}</SelectItem>)}</SelectContent>
+                        </Select>
+                      </Fld>
+                      <Fld label="Driver (opsional)">
+                        <Select value={cv.driver_id || "none"} onValueChange={(v) => setCv((s) => ({ ...s, driver_id: v === "none" ? "" : v }))}>
+                          <SelectTrigger data-testid="qd-cv-driver"><SelectValue placeholder="Pilih driver…" /></SelectTrigger>
+                          <SelectContent><SelectItem value="none">— Tanpa driver —</SelectItem>{drivers.map((d) => <SelectItem key={d.id} value={d.id}>{d.name}</SelectItem>)}</SelectContent>
+                        </Select>
+                      </Fld>
+                    </>
+                  )}
+                  <Fld label="Titik jemput"><PickupPointSelect value={cv.origin || quo.origin || ""} onChange={(v) => setCv((s) => ({ ...s, origin: v }))} testId="qd-cv-origin" /></Fld>
+                  <Fld label="Destinasi"><DestinationSelect value={cv.destination || quo.destination || ""} onChange={(v) => setCv((s) => ({ ...s, destination: v }))} testId="qd-cv-destination" /></Fld>
                   <Fld label="Mulai"><Input type="datetime-local" value={cv.start} onChange={(e) => setCv((s) => ({ ...s, start: e.target.value }))} data-testid="qd-cv-start" /></Fld>
                   <Fld label="Selesai"><Input type="datetime-local" value={cv.end} onChange={(e) => setCv((s) => ({ ...s, end: e.target.value }))} data-testid="qd-cv-end" /></Fld>
                 </div>

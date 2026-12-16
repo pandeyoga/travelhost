@@ -8,6 +8,7 @@ import AppShell from "@/components/app/AppShell";
 import Login from "@/features/app/Login";
 import Dashboard from "@/features/app/Dashboard";
 import Bookings from "@/features/app/Bookings";
+import BookingGroupDetail from "@/features/app/BookingGroupDetail";
 import DepartureCalendar from "@/features/app/DepartureCalendar";
 import Dispatch from "@/features/app/Dispatch";
 import DriverWorkspace from "@/features/app/DriverWorkspace";
@@ -52,6 +53,7 @@ import Quotation from "@/features/public/Quotation";
 import BookingRequest from "@/features/public/BookingRequest";
 import BookingWizard from "@/features/public/BookingWizard";
 import BookingStatus from "@/features/public/BookingStatus";
+import GroupStatus from "@/features/public/GroupStatus";
 import ThankYou from "@/features/public/ThankYou";
 import Blog from "@/features/public/Blog";
 import BlogDetail from "@/features/public/BlogDetail";
@@ -83,6 +85,8 @@ function App() {
             <Route path="/quotation" element={<Quotation />} />
             <Route path="/booking" element={<BookingWizard />} />
             <Route path="/booking/status" element={<BookingStatus />} />
+            {/* H-11 — status pesanan GRUP multi-unit (tautan ber-token HMAC dari WA) */}
+            <Route path="/booking/group" element={<GroupStatus />} />
             {/* Jalur lama "minta penawaran tanpa unit" (paket wisata / lepas kunci / kebutuhan khusus) */}
             <Route path="/booking/permintaan" element={<BookingRequest />} />
             <Route path="/thank-you" element={<ThankYou />} />
@@ -99,6 +103,8 @@ function App() {
               <Route index element={<Navigate to="/app/dashboard" replace />} />
               <Route path="dashboard" element={<Dashboard />} />
               <Route path="bookings" element={<RoleGuard section="bookings"><Bookings /></RoleGuard>} />
+              {/* Multi-unit (grup GRP-xxxx) — kelola uang/status grup = manajer (section finance). */}
+              <Route path="bookings/groups/:groupId" element={<RoleGuard section="finance"><BookingGroupDetail /></RoleGuard>} />
               <Route path="calendar" element={<RoleGuard section="calendar"><DepartureCalendar /></RoleGuard>} />
               <Route path="dispatch" element={<RoleGuard section="dispatch"><Dispatch /></RoleGuard>} />
               <Route path="driver-workspace" element={<RoleGuard section="driver-workspace"><DriverWorkspace /></RoleGuard>} />

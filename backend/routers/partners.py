@@ -6,7 +6,7 @@ Urutan rute: literal sebelum /{partner_id} berparameter.
 """
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from core_utils import new_id, now_iso, safe_doc
+from core_utils import money, new_id, now_iso, safe_doc
 from db import get_db
 from dependencies import require_section
 from schemas_partner import PartnerCreate, PartnerUpdate, SettlementCreate
@@ -118,12 +118,30 @@ async def create_settlement(partner_id: str, body: SettlementCreate, user=Depend
     if float(body.amount) <= 0:
         raise HTTPException(status_code=400, detail="Nominal pelunasan harus lebih dari 0")
     sub_id = body.subcharter_id or None
-    if sub_id and not await db.subcharters.find_one(
-            {"id": sub_id, "partner_id": partner_id}, {"_id": 1}):
-        raise HTTPException(status_code=400, detail="Sub-charter tidak ditemukan untuk mitra ini")
+    from services.availability import named_lock
+    async with named_lock(db, f"partner-ap:{partner_id}", "Pelunasan mitra sedang diproses, coba lagi sebentar"):
+        return await _create_settlement(db, partner, partner_id, sub_id, body, user)
+
+
+async def _create_settlement(db, partner, partner_id, sub_id, body, user):
+    amount = money(body.amount)
+    # L-12/E-10 (sisa): pelunasan manual dibatasi SISA utang (dulu tanpa batas → AP negatif, mitra dibayar lebih).
+    if sub_id:
+        sc = await db.subcharters.find_one({"id": sub_id, "partner_id": partner_id}, {"_id": 0})
+        if not sc:
+            raise HTTPException(status_code=400, detail="Sub-charter tidak ditemukan untuk mitra ini")
+        if sc.get("status") != "confirmed":
+            raise HTTPException(status_code=400, detail="Pelunasan parsial hanya untuk order berstatus 'confirmed'")
+        paid = sum(money(x.get("amount")) for x in await db.partner_settlements.find(
+            {"subcharter_id": sub_id}, {"_id": 0, "amount": 1}).to_list(None))
+        remaining = money(sc.get("cost")) - paid
+    else:
+        remaining = money((await partner_ap(db, partner_id))["ap_outstanding"])
+    if amount > remaining:
+        raise HTTPException(status_code=400, detail=f"Melebihi sisa utang ke mitra (sisa Rp {max(remaining, 0):,})".replace(",", "."))
     doc = {
         "id": new_id("pst"), "partner_id": partner_id, "partner_name": partner.get("name"),
-        "subcharter_id": sub_id, "amount": float(body.amount),
+        "subcharter_id": sub_id, "amount": amount,  # L-70: rupiah bulat
         "method": body.method or "transfer", "note": body.note or "",
         "paid_at": body.paid_at or now_iso(), "recorded_by": user.get("id"), "created_at": now_iso(),
     }

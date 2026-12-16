@@ -21,9 +21,10 @@ from core_utils import now_iso
 from services.calendar_export import period_label
 from services.geo import BUSINESS_TZ
 from services.pricing import VEHICLE_TYPE_LABELS
+from services.statuses import BOOKING_STATUSES
 
 SCOPES = ("upcoming", "month", "range", "all")
-SHAREABLE_STATUSES = ("pending", "hold", "confirmed", "ongoing", "completed", "cancelled")
+SHAREABLE_STATUSES = BOOKING_STATUSES  # SSOT kamus status (L-64)
 DEFAULT_STATUSES = ["hold", "confirmed", "ongoing", "completed"]
 VISIBILITY_KEYS = ("customer", "driver", "driver_phone", "payment", "notes")
 DEFAULT_VISIBILITY = {"customer": True, "driver": True, "driver_phone": False, "payment": False, "notes": False}
@@ -114,19 +115,27 @@ def scope_label(scope: dict, now: datetime = None) -> str:
     return "Semua keberangkatan"
 
 
+def overlap_filter(lo, hi) -> dict:
+    """SSOT filter "booking memakai unit di periode [lo, hi)": mulai < hi DAN selesai > lo. Booking
+    tanpa jam selesai (data lama/permintaan) dinilai dari jam mulainya saja."""
+    q = {}
+    if hi:
+        q["start_datetime"] = {"$lt": hi.isoformat()}
+    if lo:
+        q["$or"] = [{"end_datetime": {"$gt": lo.isoformat()}},
+                    {"end_datetime": {"$in": [None, ""]}, "start_datetime": {"$gte": lo.isoformat()}}]
+    return q
+
+
 def build_query(share: dict, now: datetime = None) -> dict:
     """Query `bookings` dari kriteria tautan (dipakai endpoint publik & hitungan di ERP)."""
     q = {"status": {"$in": list(share.get("statuses") or DEFAULT_STATUSES)}}
     if share.get("vehicle_ids"):
         q["vehicle_id"] = {"$in": list(share["vehicle_ids"])}
+    # Booking yang MEMAKAI unit di periode (beririsan), bukan hanya yang berangkat di periode:
+    # sewa 28 Nov–3 Des tampil di tautan "Desember" dan di "jadwal mendatang" selama masih berjalan.
     lo, hi = period_bounds(share.get("scope") or {"type": "all"}, now)
-    rng = {}
-    if lo:
-        rng["$gte"] = lo.isoformat()
-    if hi:
-        rng["$lt"] = hi.isoformat()
-    if rng:
-        q["start_datetime"] = rng
+    q.update(overlap_filter(lo, hi))
     return q
 
 

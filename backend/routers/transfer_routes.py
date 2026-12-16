@@ -13,6 +13,7 @@ RBAC: tarif = permukaan Pengaturan (owner), sama seperti `pricing_rules`. Pembac
 pengunjung web lewat `/api/public/booking/config` (tanpa auth, hanya field yang perlu).
 """
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pymongo.errors import DuplicateKeyError
 
 from core_utils import money, new_id, now_iso, safe_doc
 from db import get_db
@@ -40,7 +41,7 @@ def _clean_rates(raw) -> dict:
 
 def _public(doc: dict) -> dict:
     rates = doc.get("rates") or {}
-    return {**safe_doc(doc),
+    return {"code": "", **safe_doc(doc),
             "rate_rows": [{"vehicle_type": k, "label": type_label(k), "amount": money(v)}
                           for k, v in sorted(rates.items(), key=lambda kv: money(kv[1]))],
             "from_price": min([money(v) for v in rates.values() if money(v) > 0] or [0])}
@@ -70,8 +71,10 @@ async def create_route(body: TransferRouteUpsert, user=Depends(SETTINGS)):
     code = (body.code or "").strip().upper()[:24]
     if code and await db.transfer_routes.find_one({"code": code}, {"_id": 0, "id": 1}):
         raise HTTPException(status_code=409, detail=f"Kode rute '{code}' sudah dipakai")
+    # L-71/B-20: kode kosong TIDAK disimpan sebagai "" — indeks unik-sparse `code` menganggap "" sebuah
+    # nilai, sehingga rute kedua tanpa kode dulu DuplicateKeyError → HTTP 500.
     doc = {
-        "id": new_id("trt"), "code": code, "name": body.name.strip()[:120],
+        "id": new_id("trt"), **({"code": code} if code else {}), "name": body.name.strip()[:120],
         "from_label": body.from_label.strip()[:120], "to_label": body.to_label.strip()[:120],
         "airport_code": (body.airport_code or "").strip().upper()[:8],
         "rates": rates, "duration_minutes": int(body.duration_minutes or 180),
@@ -79,7 +82,10 @@ async def create_route(body: TransferRouteUpsert, user=Depends(SETTINGS)):
         "position": int(body.position or 0),
         "created_at": now_iso(), "updated_at": now_iso(),
     }
-    await db.transfer_routes.insert_one(dict(doc))
+    try:
+        await db.transfer_routes.insert_one(dict(doc))
+    except DuplicateKeyError:  # kode yang sama dikirim paralel
+        raise HTTPException(status_code=409, detail=f"Kode rute '{code}' sudah dipakai")
     await record(db, actor=user, action="create", entity_type="transfer_route",
                  entity_id=doc["id"], after=doc, summary=f"Tambah rute antar-jemput {doc['name']}")
     return _public(doc)
@@ -99,14 +105,19 @@ async def update_route(route_id: str, body: TransferRouteUpsert, user=Depends(SE
                                                  {"_id": 0, "id": 1}):
         raise HTTPException(status_code=409, detail=f"Kode rute '{code}' sudah dipakai")
     patch = {
-        "code": code, "name": body.name.strip()[:120],
+        "name": body.name.strip()[:120],
         "from_label": body.from_label.strip()[:120], "to_label": body.to_label.strip()[:120],
         "airport_code": (body.airport_code or "").strip().upper()[:8], "rates": rates,
         "duration_minutes": int(body.duration_minutes or 180), "notes": (body.notes or "")[:400],
         "active": bool(body.active is not False), "position": int(body.position or 0),
         "updated_at": now_iso(),
     }
-    await db.transfer_routes.update_one({"id": route_id}, {"$set": patch})
+    if code:
+        patch["code"] = code
+    try:
+        await db.transfer_routes.update_one({"id": route_id}, {"$set": patch, **({} if code else {"$unset": {"code": ""}})})
+    except DuplicateKeyError:
+        raise HTTPException(status_code=409, detail=f"Kode rute '{code}' sudah dipakai")
     after = await db.transfer_routes.find_one({"id": route_id}, {"_id": 0})
     await record(db, actor=user, action="update", entity_type="transfer_route",
                  entity_id=route_id, before=before, after=after,

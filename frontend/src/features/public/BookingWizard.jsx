@@ -17,6 +17,7 @@ import {
 } from "@/services/bookingApi";
 import { useLangValue } from "@/hooks/useLang";
 import { bi } from "@/lib/i18n";
+import { wibInputToIso } from "@/lib/wibTime";  // L-50: jam yang diketik = WIB, dikirim ber-offset +07:00
 
 // BookingWizard — alur pemesanan online 3 langkah: Cari → Pilih Unit → Data & Konfirmasi.
 //
@@ -89,8 +90,8 @@ export default function BookingWizard() {
 
   const searchPayload = useCallback((extra = {}) => ({
     service: search.service,
-    start_datetime: new Date(search.start).toISOString(),
-    end_datetime: isTransfer ? "" : new Date(search.end).toISOString(),
+    start_datetime: wibInputToIso(search.start),
+    end_datetime: isTransfer ? "" : wibInputToIso(search.end),
     pax: Number(search.pax) || 1,
     vehicle_type: isTransfer ? "" : (search.vehicle_type || ""),
     route_id: isTransfer ? search.route_id : "",
@@ -124,8 +125,8 @@ export default function BookingWizard() {
     try {
       const data = await getQuote({
         service: search.service, vehicle_id: option.vehicle.id,
-        start_datetime: new Date(search.start).toISOString(),
-        end_datetime: isTransfer ? "" : new Date(search.end).toISOString(),
+        start_datetime: wibInputToIso(search.start),
+        end_datetime: isTransfer ? "" : wibInputToIso(search.end),
         route_id: isTransfer ? search.route_id : "",
         pax: Number(search.pax) || 1, promo_code: code || "",
       });
@@ -166,8 +167,8 @@ export default function BookingWizard() {
       const res = await submitBooking({
         service: search.service, vehicle_id: picked.vehicle.id,
         route_id: isTransfer ? search.route_id : "",
-        start_datetime: new Date(search.start).toISOString(),
-        end_datetime: isTransfer ? "" : new Date(search.end).toISOString(),
+        start_datetime: wibInputToIso(search.start),
+        end_datetime: isTransfer ? "" : wibInputToIso(search.end),
         pax: Number(search.pax) || 1,
         name: booker.name.trim(), phone: booker.phone.trim(), email: booker.email,
         origin: search.origin, destination: search.destination,
@@ -368,8 +369,8 @@ export default function BookingWizard() {
                     onCodeInput={() => setPromo((p) => (p.error ? { ...p, error: "" } : p))}
                     promoContext={picked ? {
                       service: search.service, vehicle_id: picked.vehicle.id,
-                      start_datetime: new Date(search.start).toISOString(),
-                      end_datetime: isTransfer ? "" : new Date(search.end).toISOString(),
+                      start_datetime: wibInputToIso(search.start),
+                      end_datetime: isTransfer ? "" : wibInputToIso(search.end),
                       route_id: isTransfer ? search.route_id : "",
                       pax: Number(search.pax) || 1,
                     } : null}

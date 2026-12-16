@@ -209,10 +209,12 @@ def _surcharge_for_date(rules, when, holidays):
 
 
 def _round(amount, rounding):
+    # L-70: setengah ke atas (sama dgn frontend) — dulu half-to-even: 1.502.500 → 1.502.000.
+    from core_utils import round_half_up
     step = int(_num(rounding) or 0)
     if step > 0:
-        return int(round(amount / step) * step)
-    return int(round(amount))
+        return int(round_half_up(amount / step) * step)
+    return int(round_half_up(amount))
 
 
 def dp_amount_for(total, dp_percent, rounding) -> int:

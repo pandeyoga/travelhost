@@ -13,13 +13,16 @@ import LanguageSwitch from "@/components/public/LanguageSwitch";
 import SelectField from "@/components/shared/SelectField";
 import CalendarMonthGrid from "@/components/app/calendar/CalendarMonthGrid";
 import {
-  MONTHS, STATUS_TONE, TONE_DOT, buildGrid, dayKey, dayKeyOfIso, ymOf,
+  MONTHS, STATUS_TONE, TONE_DOT, bucketByDay, buildGrid, dayKey, dayKeyOfIso, spanDayKeys, ymOf,
 } from "@/components/app/calendar/calendarCore";
 import ScheduleTable, { dayTitle } from "@/components/public/schedule/ScheduleTable";
 import ScheduleDetailDialog from "@/components/public/schedule/ScheduleDetailDialog";
 import { formatDateTime, formatQty } from "@/utils/formatters";
 import { useLangValue } from "@/hooks/useLang";
 import { bi } from "@/lib/i18n";
+
+// Hari pemakaian unit (booking multi-hari tampil di setiap tanggalnya, sama dengan kalender ERP).
+const daysOf = (i) => spanDayKeys(i.start_datetime, i.end_datetime);
 
 const REFRESH_MS = 120000;
 const ERROR_EN = {
@@ -91,7 +94,7 @@ export default function PublicSchedule() {
   }), [items, vehicle, query]);
 
   const todayKey = dayKey(new Date());
-  const upcoming = items.filter((i) => (dayKeyOfIso(i.start_datetime) || "") >= todayKey).length;
+  const upcoming = items.filter((i) => (daysOf(i).slice(-1)[0] || dayKeyOfIso(i.start_datetime) || "") >= todayKey).length;
 
   // Bulan awal tampilan kalender: hari ini bila masuk periode, selain itu bulan jadwal pertama.
   useEffect(() => {
@@ -105,11 +108,7 @@ export default function PublicSchedule() {
   }, [data, items, todayKey, viewDate]);
 
   const calEvents = useMemo(() => filtered.map((i) => ({ ...i, id: i.ref, code: i.ref })), [filtered]);
-  const byDay = useMemo(() => {
-    const m = {};
-    calEvents.forEach((e) => { const k = dayKeyOfIso(e.start_datetime); if (k) (m[k] = m[k] || []).push(e); });
-    return m;
-  }, [calEvents]);
+  const byDay = useMemo(() => bucketByDay(calEvents), [calEvents]);
   const cells = useMemo(() => (viewDate ? buildGrid(viewDate) : []), [viewDate]);
   const monthLabel = viewDate ? `${(lang === "en" ? MONTHS_EN : MONTHS)[viewDate.getMonth()]} ${viewDate.getFullYear()}` : "";
   const stepMonth = (d) => { setViewDate((v) => new Date(v.getFullYear(), v.getMonth() + d, 1)); setSelectedDay(null); };
@@ -118,8 +117,8 @@ export default function PublicSchedule() {
 
   const viewYm = viewDate ? ymOf(viewDate) : "";
   const tableItems = useMemo(() => {
-    if (selectedDay) return filtered.filter((i) => dayKeyOfIso(i.start_datetime) === selectedDay);
-    if (tableScope === "month") return filtered.filter((i) => (dayKeyOfIso(i.start_datetime) || "").startsWith(viewYm));
+    if (selectedDay) return filtered.filter((i) => daysOf(i).includes(selectedDay));
+    if (tableScope === "month") return filtered.filter((i) => daysOf(i).some((k) => k.startsWith(viewYm)));
     return filtered;
   }, [filtered, selectedDay, tableScope, viewYm]);
   const tableLabel = selectedDay ? dayTitle(selectedDay, lang)
@@ -211,7 +210,7 @@ export default function PublicSchedule() {
                     <CalendarMonthGrid cells={cells} viewDate={viewDate} byDay={byDay} selectedDay={selectedDay} todayKey={todayKey}
                       colorMode="status" colorOf={(e) => TONE_DOT[STATUS_TONE[e.status] || "neutral"]} riskOf={() => null}
                       onSelectDay={(dk) => setSelectedDay((cur) => (cur === dk ? null : dk))} onOpenEvent={(dk, ref) => openRef(ref)}
-                      loading={false} total={cells.reduce((n, c) => n + (byDay[dayKey(c)]?.length || 0), 0)} riskHint={false} />
+                      loading={false} total={cells.reduce((n, c) => n + (byDay[dayKey(c)]?.length || 0), 0)} riskHint={false} lang={lang} />
                   </div>
                 </div>
               </section>

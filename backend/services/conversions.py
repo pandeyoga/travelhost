@@ -353,11 +353,20 @@ async def _mark_failure(db, ev, attempts, http_status, error):
 
 async def dispatch_pending(db, cfgs, *, limit=50, sender=None):
     now = datetime.now(timezone.utc).isoformat()
+    stuck = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
     query = {"$or": [{"status": "pending"},
-                     {"status": "failed", "next_retry_at": {"$lte": now}}]}
+                     {"status": "failed", "next_retry_at": {"$lte": now}},
+                     {"status": "sending", "updated_at": {"$lte": stuck}}]}  # klaim yatim (crash)
     docs = await db[COLL].find(query, {"_id": 0}).sort("created_at", 1).to_list(limit)
     out = {"success": 0, "failed": 0, "skipped": 0, "dead": 0}
     for ev in docs:
+        # R4-20: KLAIM per event sebelum kirim — dispatcher paralel dulu mengirim tiap konversi 2×
+        # (ROAS & optimasi iklan terdistorsi). Yang kalah klaim melewati event ini.
+        won = await db[COLL].update_one({"id": ev["id"], "status": ev.get("status"),
+                                         "updated_at": ev.get("updated_at")},
+                                        {"$set": {"status": "sending", "updated_at": now_iso()}})
+        if not won.modified_count:
+            continue
         status, _ = await dispatch_one(db, ev, cfgs, sender=sender)
         out[status] = out.get(status, 0) + 1
     return out

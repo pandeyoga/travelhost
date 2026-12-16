@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Banknote, Loader2, Wallet, FileCheck2, XCircle, ExternalLink } from "lucide-react";
 import { toast } from "sonner";
 import apiClient from "@/services/apiClient";
+import { useAuth } from "@/context/AuthContext";
 import {
   Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter,
 } from "@/components/ui/dialog";
@@ -17,6 +18,8 @@ const td = "px-3 py-2.5 text-[12.5px]";
 // DriverWithdrawalsPanel — sisi FINANCE: saldo fee per driver + proses pencairan.
 // Bayar WAJIB unggah bukti transfer → otomatis tercatat sebagai expense gaji_driver (paid).
 export default function DriverWithdrawalsPanel({ onChanged }) {
+  const { user } = useAuth();
+  const isOwner = user?.role === "owner";
   const [balances, setBalances] = useState([]);
   const [wds, setWds] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -75,6 +78,22 @@ export default function DriverWithdrawalsPanel({ onChanged }) {
     } finally { setBusy(false); }
   };
 
+  // S-11/K-02: rekening tujuan pencairan = data master sopir, hanya owner yang mengubah (tercatat audit).
+  const editBank = async (b) => {
+    const bank = window.prompt(`Bank rekening pencairan ${b.driver_name}:`);
+    if (!bank) return;
+    const number = window.prompt("Nomor rekening:");
+    if (!number) return;
+    const name = window.prompt("Nama pemilik rekening:");
+    if (!name) return;
+    try {
+      await apiClient.put(`/drivers/${b.driver_id}/bank-account`, { bank_name: bank.trim(), account_number: number.trim(), account_name: name.trim() });
+      toast.success("Rekening master sopir disimpan");
+    } catch (e) {
+      toast.error(e?.response?.data?.detail || "Gagal menyimpan rekening");
+    }
+  };
+
   if (loading) return <LoadingState testId="fees-panel-loading" />;
   if (error) return <ErrorState message={error} onRetry={load} />;
 
@@ -97,7 +116,7 @@ export default function DriverWithdrawalsPanel({ onChanged }) {
               <thead><tr className="border-b border-[#EFF0F2]">
                 <th className={th}>Driver</th><th className={`${th} text-right`}>Total Fee</th>
                 <th className={`${th} text-right`}>Dicairkan</th><th className={`${th} text-right`}>Diajukan</th>
-                <th className={`${th} text-right`}>Saldo Tersedia</th></tr></thead>
+                <th className={`${th} text-right`}>Saldo Tersedia</th>{isOwner ? <th className={`${th} text-right`}>Rekening</th> : null}</tr></thead>
               <tbody data-testid="fee-balances-table">
                 {balances.map((b) => (
                   <tr key={b.driver_id} className="border-b border-[#F6F6F8]" data-testid={`fee-balance-${b.driver_id}`}>
@@ -106,6 +125,11 @@ export default function DriverWithdrawalsPanel({ onChanged }) {
                     <td className={`${td} text-right tabular-nums text-[#6B6B73]`}>{formatCurrency(b.paid_total)}</td>
                     <td className={`${td} text-right tabular-nums text-[#B8860B]`}>{formatCurrency(b.requested_total)}</td>
                     <td className={`${td} text-right tabular-nums font-bold text-[#0F5227]`}>{formatCurrency(b.available)}</td>
+                    {isOwner ? (
+                      <td className={`${td} text-right`}>
+                        <button className="text-[12px] font-semibold text-[#007AFF]" onClick={() => editBank(b)} data-testid={`fee-bank-${b.driver_id}`}>Atur rekening</button>
+                      </td>
+                    ) : null}
                   </tr>
                 ))}
               </tbody>
@@ -137,7 +161,12 @@ export default function DriverWithdrawalsPanel({ onChanged }) {
                     <tr key={w.id} className="border-b border-[#F6F6F8] align-top" data-testid={`wd-row-${w.id}`}>
                       <td className={`${td} font-semibold text-[#1C1C1E]`}>{w.driver_name}{w.note ? <span className="block text-[11px] font-normal text-[#8E8E93]">{w.note}</span> : null}</td>
                       <td className={`${td} text-right tabular-nums font-semibold`}>{formatCurrency(w.amount)}</td>
-                      <td className={td}><span className="block">{w.bank_name} · {w.account_number}</span><span className="block text-[11px] text-[#8E8E93]">a.n. {w.account_name}</span></td>
+                      <td className={td}>
+                        <span className="block">{w.bank_name} · {w.account_number}</span><span className="block text-[11px] text-[#8E8E93]">a.n. {w.account_name}</span>
+                        {w.account_source === "request" ? <span className="mt-0.5 block text-[11px] font-semibold text-[#8C4A00]" data-testid={`wd-acct-unverified-${w.id}`}>Rekening dari pengajuan — master sopir kosong, periksa dulu</span> : null}
+                        {w.account_source === "override" ? <span className="mt-0.5 block text-[11px] font-semibold text-[#A8221A]">Rekening ditimpa owner (beda dari master)</span> : null}
+                        {w.requested_by_name ? <span className="block text-[11px] text-[#8E8E93]">Diajukan oleh {w.requested_by_name}</span> : null}
+                      </td>
                       <td className={`${td} tabular-nums text-[#6B6B73]`}>{formatDateTime(w.created_at)}</td>
                       <td className={td}>
                         <span className={`status-pill tone-${st[1]}`}>{st[0]}</span>
@@ -187,7 +216,7 @@ export default function DriverWithdrawalsPanel({ onChanged }) {
               <Input value={note} onChange={(e) => setNote(e.target.value)} placeholder="No. referensi transfer, dll." data-testid="wd-pay-note" />
             </div>
             <p className="rounded-lg bg-[#F3FBF5] px-3 py-2 text-[11.5px] text-[#0F5227]">
-            Setelah dibayar: saldo driver berkurang & otomatis tercatat sebagai pengeluaran kategori <b>Gaji/Komisi Driver</b> (lunas) di P&L.
+            Setelah dibayar: saldo driver berkurang & biaya fee sopir terkait (sudah diakui saat trip selesai) ditandai lunas. Pembayar harus orang lain dari pengaju (kecuali owner).
             </p>
           </div>
           <DialogFooter className="mt-2">

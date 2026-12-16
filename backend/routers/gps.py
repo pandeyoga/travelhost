@@ -60,12 +60,24 @@ async def gps_webhook(request: Request, token: str = Query(default=None),
 
 @router.get("/live")
 async def gps_live(user=Depends(GPS_SEC)):
-    return await gps_svc.live_positions(get_db())
+    db = get_db()
+    rows = await gps_svc.live_positions(db)
+    return await _driver_only_own(db, user, rows)
 
 
 @router.get("/devices")
 async def gps_devices(user=Depends(GPS_SEC)):
-    return await gps_svc.list_devices(get_db())
+    db = get_db()
+    return await _driver_only_own(db, user, await gps_svc.list_devices(db))
+
+
+async def _driver_only_own(db, user, rows):
+    """R3-02: sopir hanya melihat armada trip aktifnya (dulu posisi & IMEI seluruh armada)."""
+    if user.get("role") != "driver":
+        return rows
+    from services.rbac_scope import driver_trip_scope
+    mine = (await driver_trip_scope(db, user))["vehicles"]
+    return [r for r in rows if r.get("vehicle_id") in mine]
 
 
 @router.get("/summary")

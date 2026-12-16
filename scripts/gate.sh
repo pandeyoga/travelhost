@@ -76,6 +76,8 @@ run_gate "check_nav_map (navigasi vs SSOT)" "python scripts/check_nav_map.py"
 # ============ GUARDRAIL v2 — STATIK (preventif lintas-kelas-bug; lihat memory/INVARIANTS.md) ============
 run_gate "guard:numeric_bounds (INV-NUM-01)" "python scripts/guardrails/verify_numeric_bounds.py"
 run_gate "guard:reservation_locks (INV-RACE-01)" "python scripts/guardrails/verify_reservation_locks.py"
+# Multi-unit (audit H-20): koleksi grup & penanda baris grup hanya ditulis modul grup (lease/CAS/idempoten).
+run_gate "guard:group_writers (INV-GROUP-01)" "python scripts/guardrails/verify_group_writers.py"
 run_gate "guard:rbac (INV-RBAC-01/02/03/04/05)" "python scripts/guardrails/verify_rbac_guards.py"
 run_gate "guard:registry (INV-META-01)" "python scripts/guardrails/verify_guardrail_registry.py"
 run_gate "guard:auth_coverage (INV-AUTH-01)" "python scripts/guardrails/verify_auth_coverage.py"

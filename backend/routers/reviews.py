@@ -38,9 +38,11 @@ async def reviews_summary(user=Depends(CMS)):
         {"status": review_svc.STATUS_SUBMITTED})
     waiting = await db[review_svc.COLLECTION].count_documents(
         {"status": review_svc.STATUS_SENT})
+    skipped = await db[review_svc.COLLECTION].count_documents(  # L-56: tak terkirim (jujur)
+        {"status": review_svc.STATUS_SKIPPED})
     rate = round((submitted / requests_total) * 100, 1) if requests_total else 0.0
     return {**summary, "requests": requests_total, "submitted": submitted,
-            "waiting": waiting, "response_rate": rate, "channel": "whatsapp_mock"}
+            "waiting": waiting, "skipped": skipped, "response_rate": rate, "channel": "whatsapp_mock"}
 
 
 @router.get("/reviews/requests")

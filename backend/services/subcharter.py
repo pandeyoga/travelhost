@@ -9,7 +9,7 @@ Logika inti sub-charter (menyewa unit dari travel mitra):
 - Payload WA ke MITRA: `phone` = telepon mitra (bukan pelanggan) agar event subcharter.*
   mengirim pesan ke mitra via Automation Engine (provider MOCK).
 """
-from core_utils import new_id, now_iso
+from core_utils import money, new_id, now_iso
 from services.finance import recompute_trip_profit
 
 ACTIVE_STATUSES = ("requested", "confirmed")
@@ -29,8 +29,8 @@ async def partner_ap(db, partner_id):
     ap_total = await _agg(db, "subcharters",
                           {"partner_id": partner_id, "status": {"$in": list(LIABLE_STATUSES)}}, "cost")
     ap_paid = await _agg(db, "partner_settlements", {"partner_id": partner_id}, "amount")
-    return {"ap_total": round(ap_total, 2), "ap_paid": round(ap_paid, 2),
-            "ap_outstanding": round(ap_total - ap_paid, 2)}
+    return {"ap_total": money(ap_total), "ap_paid": money(ap_paid),
+            "ap_outstanding": money(ap_total - ap_paid)}
 
 
 async def enrich_partner(db, partner):
@@ -78,7 +78,7 @@ async def build_partner_payload(db, subcharter, partner=None, booking=None):
         "vehicle_label": subcharter.get("vehicle_label") or subcharter.get("vehicle_name") or "unit",
         "start_datetime": subcharter.get("start_datetime") or "",
         "end_datetime": subcharter.get("end_datetime") or "",
-        "cost": float(subcharter.get("cost", 0) or 0),
+        "cost": money(subcharter.get("cost", 0)),
         "booking_code": booking.get("code"),
         "destination": booking.get("destination"),
         "origin": booking.get("origin"),
@@ -97,7 +97,7 @@ async def book_cogs_expense(db, subcharter, user):
     exp = {
         "id": new_id("exp"), "booking_id": subcharter.get("booking_id"),
         "trip_id": trip_id, "category": "sewa_mitra",
-        "amount": float(subcharter.get("cost", 0) or 0),
+        "amount": money(subcharter.get("cost", 0)),
         "note": f"Sewa armada mitra {subcharter.get('partner_name') or ''} — {subcharter.get('code')}",
         "subcharter_id": subcharter.get("id"), "recorded_by": user.get("id"),
         "created_at": now_iso(),

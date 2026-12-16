@@ -231,12 +231,13 @@ async def emit_booking_confirmed(db, booking, source="bookings", *, overrides=No
     """
     from services.events import emit
     from services.pricing import get_dp_percent
+    from services.identity import booking_contact_phone
     cust = await db.customers.find_one({"id": booking.get("customer_id")}, {"_id": 0, "phone": 1, "name": 1}) or {}
     dp_pct = booking.get("dp_percent") if booking.get("dp_percent") is not None else await get_dp_percent(db)
     payload = {
         "booking_id": booking["id"], "code": booking.get("code"),
         "customer_name": booking.get("customer_name") or cust.get("name"),
-        "phone": cust.get("phone") or booking.get("contact_phone"),
+        "phone": await booking_contact_phone(db, booking) or cust.get("phone"),  # L-59: satu fungsi nomor
         "total_amount": float(booking.get("total_amount", 0) or 0), "dp_percent": dp_pct,
         "vehicle_name": booking.get("vehicle_name"), "start_datetime": booking.get("start_datetime"),
         "paid_amount": float(money(booking.get("paid_amount"))),

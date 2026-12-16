@@ -4,6 +4,7 @@ Koleksi `conversations` + `messages`. Thread chat, status pesan (sent/delivered/
 assign agen, catatan internal, filter (unassigned/mine/all), web-chat (kanal web) +
 WA SIMULASI. Akses owner/ops_admin (section 'crm'). Urutan rute: literal sebelum param.
 """
+import re
 import base64
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
@@ -52,9 +53,9 @@ async def list_conversations(status: str = Query(default=None), assigned: str = 
     elif assigned == "unassigned":
         query["assigned_to"] = None
     if q:
-        query["$or"] = [{"contact_name": {"$regex": q, "$options": "i"}},
-                        {"contact_phone": {"$regex": q, "$options": "i"}},
-                        {"subject": {"$regex": q, "$options": "i"}}]
+        query["$or"] = [{"contact_name": {"$regex": re.escape(str(q)), "$options": "i"}},
+                        {"contact_phone": {"$regex": re.escape(str(q)), "$options": "i"}},
+                        {"subject": {"$regex": re.escape(str(q)), "$options": "i"}}]
     docs = await db.conversations.find(query, {"_id": 0}).sort("last_message_at", -1).to_list(limit)
     umap = await _users_map(db)
     return [_enrich(d, umap) for d in docs]

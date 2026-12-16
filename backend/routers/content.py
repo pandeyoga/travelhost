@@ -125,6 +125,17 @@ def _clean(cfg, data: dict) -> dict:
     return out
 
 
+async def _promo_guard(db, resource: str, merged: dict, user: dict) -> None:
+    """S-16: promo persen di atas batas (bawaan 50%) hanya boleh oleh owner."""
+    if resource != "promos":
+        return
+    from services import promos as promo_svc
+    try:
+        await promo_svc.assert_discount_allowed(db, merged, user)
+    except promo_svc.PromoError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
+
+
 def _resource_of(cfg: dict) -> str:
     for name, conf in RESOURCES.items():
         if conf is cfg:
@@ -323,6 +334,7 @@ async def create_content(resource: str, body: dict = Body(...), user=Depends(CMS
     cfg = _cfg(resource)
     db = get_db()
     doc = _clean(cfg, body)
+    await _promo_guard(db, resource, doc, user)
     await _ensure_unique_slug(db, resource, cfg, doc)  # G1
     # CMS-05: satu tempat penentu status terbit (draft/scheduled/published) + sinkron boolean lama.
     doc = cp.apply_status(resource, doc, {})
@@ -346,6 +358,7 @@ async def update_content(resource: str, item_id: str, body: dict = Body(...), us
     if not existing:
         raise HTTPException(status_code=404, detail="Konten tidak ditemukan")
     updates = _clean(cfg, body)
+    await _promo_guard(db, resource, {**existing, **updates}, user)
     # G1: cek unik slug kalau slug/code ikut ter-update.
     if cfg.get("slug_field") in updates:
         await _ensure_unique_slug(db, resource, cfg, updates, exclude_id=item_id)
@@ -654,6 +667,7 @@ async def restore_version(resource: str, item_id: str, version_id: str, user=Dep
         updates.pop(key, None)
     if not updates:
         raise HTTPException(status_code=400, detail="Versi ini tidak memuat field yang bisa dipulihkan")
+    await _promo_guard(db, resource, {**existing, **updates}, user)
     sf = cfg.get("slug_field")
     if sf and sf in updates:
         try:

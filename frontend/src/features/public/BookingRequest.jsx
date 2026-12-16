@@ -6,8 +6,9 @@ import apiClient from "@/services/apiClient";
 import PageHero from "@/components/public/PageHero";
 import SelectField from "@/components/shared/SelectField";
 import { getAttribution } from "@/utils/attribution";
-import { getBookingConfig, rememberBooking } from "@/services/bookingApi";
+import { getBookingConfig, newIdempotencyKey, rememberBooking } from "@/services/bookingApi";
 import { trackBeginCheckout, trackLead } from "@/lib/tracking";
+import { wibInputToIso } from "@/lib/wibTime";
 import { useLangValue } from "@/hooks/useLang";
 import { bi } from "@/lib/i18n";
 
@@ -16,11 +17,8 @@ import { bi } from "@/lib/i18n";
 // maupun unitnya, sehingga permintaan masuk dengan tipe yang tak bisa dipenuhi ops dan harga
 // jatuh diam-diam ke tarif default. Satu-satunya sumber kebenaran = armada yang benar-benar ada.
 
-function toIso(localValue) {
-  if (!localValue) return "";
-  const d = new Date(localValue);
-  return Number.isNaN(d.getTime()) ? "" : d.toISOString();
-}
+// L-50: jam yang diketik = WIB (zona operasional), dikirim ber-offset +07:00 — bukan zona perangkat.
+const toIso = wibInputToIso;
 
 export default function BookingRequest() {
   const lang = useLangValue();
@@ -39,6 +37,9 @@ export default function BookingRequest() {
   });
   const [consent, setConsent] = useState(true);
   const [saving, setSaving] = useState(false);
+  // L-58: satu kunci per pengisian formulir — klik ganda/coba ulang jaringan mengembalikan
+  // pesanan YANG SAMA (dulu tiap kiriman membuat booking pending baru).
+  const [idemKey] = useState(newIdempotencyKey);
   const set = (k, v) => setForm((f) => ({ ...f, [k]: v }));
   // Pengunjung mulai mengisi formulir = tahap checkout pada funnel iklan.
   useEffect(() => { trackBeginCheckout({ value: 0 }); }, []);
@@ -64,7 +65,7 @@ export default function BookingRequest() {
         origin: form.origin, destination: form.destination,
         start_datetime: toIso(form.start), end_datetime: toIso(form.end),
         pax: Number(form.pax) || 1, vehicle_type: form.vehicle_type, message: form.message, hp: form.hp,
-        attribution: getAttribution(), marketing_consent: consent,
+        attribution: getAttribution(), marketing_consent: consent, idempotency_key: idemKey,
       });
       // event_id memakai ID bisnis yang SAMA dengan konversi server-side (Meta men-dedup 48 jam).
       trackLead({ eventKey: `lead_${res.data.id || res.data.code}`, source: "booking_request" });

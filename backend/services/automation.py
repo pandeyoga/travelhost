@@ -14,8 +14,18 @@ Model `automation_runs` (id `arn_`):
   actions: [{type, status, detail}], dedupe_key, message, created_at
 
 Setiap (rule, event) hanya dieksekusi sekali (dedupe_key = rule_id:event_id).
+
+L-57 (R1-02): run DIKLAIM DULU (insert `status=running` ber-dedupe_key unik) baru aksi dijalankan,
+lalu run diperbarui ke hasil akhirnya. Dulu aksi (kirim WA) berjalan SEBELUM klaim: event yang
+diproses ulang (penyapu outbox / dua worker) mengirim WA ganda, dan crash setelah kirim tak
+meninggalkan catatan. Run yang macet `running` (proses mati) ditandai `interrupted` oleh
+`reap_stuck_runs` — tidak dikirim ulang otomatis (hindari WA ganda); WA yang GAGAL terkirim tetap
+dicoba ulang terjadwal oleh services.whatsapp.retry_failed (pesan `failed` + `retry_at`).
 """
 import logging
+from datetime import datetime, timedelta, timezone
+
+from pymongo.errors import DuplicateKeyError
 
 from core_utils import new_id, now_iso
 from services.events import render_template
@@ -177,10 +187,15 @@ async def _do_enroll_sequence(db, params, payload, rule):
             "detail": seq.get("name") if enr else "sudah aktif"}
 
 
-async def _execute_action(db, action, payload, rule, event):
+async def _execute_action(db, action, payload, rule, event, damp=None):
     t = (action.get("type") or "").lower()
     params = action.get("params") or {}
     if t == "send_wa":
+        if damp and not params.get("to"):
+            # H-12/K-21: WA PELANGGAN per unit milik anak grup diredam — pelanggan menerima SATU WA per grup
+            # (event tingkat grup membawa `group_id`). WA ke nomor tetap (`to`, mis. sopir/internal) tetap jalan.
+            return {"type": "send_wa", "status": "skipped",
+                    "detail": f"diredam: unit grup {damp.get('group_code')} (WA dikirim per grup)"}
         return await _do_send_wa(db, params, payload, rule)
     if t == "create_notification":
         return await _do_notification(db, params, payload, rule, event, kind="automation")
@@ -201,39 +216,70 @@ async def process_event(db, event):
     payload = event.get("payload") or {}
     rules = await db.automation_rules.find(
         {"event_type": etype, "enabled": True}, {"_id": 0}).to_list(200)
+    from services.booking_groups import damp_target, on_child_event
+    damp = await damp_target(db, event)
     created = 0
     for rule in rules:
         dedupe = f"{rule['id']}:{event['id']}"
         if await db.automation_runs.find_one({"dedupe_key": dedupe}, {"_id": 1}):
             continue
         if not match_conditions(rule.get("conditions"), payload):
+            try:
+                await db.automation_runs.insert_one({
+                    "id": new_id("arn"), "rule_id": rule["id"], "rule_name": rule.get("name"),
+                    "event_id": event["id"], "event_type": etype, "status": "skipped",
+                    "actions": [], "dedupe_key": dedupe, "message": "Kondisi tidak terpenuhi",
+                    "created_at": now_iso(),
+                })
+            except DuplicateKeyError:
+                pass
+            continue
+        run_id = new_id("arn")
+        try:  # KLAIM DULU (indeks unik dedupe_key) — hanya pemenang yang menjalankan aksi
             await db.automation_runs.insert_one({
-                "id": new_id("arn"), "rule_id": rule["id"], "rule_name": rule.get("name"),
-                "event_id": event["id"], "event_type": etype, "status": "skipped",
-                "actions": [], "dedupe_key": dedupe, "message": "Kondisi tidak terpenuhi",
+                "id": run_id, "rule_id": rule["id"], "rule_name": rule.get("name"),
+                "event_id": event["id"], "event_type": etype, "status": "running",
+                "actions": [], "dedupe_key": dedupe, "message": "Sedang dijalankan",
                 "created_at": now_iso(),
             })
+        except DuplicateKeyError:
             continue
         results = []
         status = "success"
         for action in rule.get("actions") or []:
             try:
-                res = await _execute_action(db, action, payload, rule, event)
+                res = await _execute_action(db, action, payload, rule, event, damp)
             except Exception as exc:  # noqa: BLE001
                 res = {"type": action.get("type"), "status": "failed", "detail": str(exc)[:160]}
             results.append(res)
             if res.get("status") == "failed":
                 status = "failed"
-        await db.automation_runs.insert_one({
-            "id": new_id("arn"), "rule_id": rule["id"], "rule_name": rule.get("name"),
-            "event_id": event["id"], "event_type": etype, "status": status,
-            "actions": results, "dedupe_key": dedupe,
-            "message": f"{len(results)} aksi dijalankan", "created_at": now_iso(),
-        })
+        await db.automation_runs.update_one({"id": run_id}, {"$set": {
+            "status": status, "actions": results, "finished_at": now_iso(),
+            "message": f"{len(results)} aksi dijalankan"}})
         await db.automation_rules.update_one(
             {"id": rule["id"]}, {"$inc": {"run_count": 1}, "$set": {"last_run_at": now_iso()}})
         created += 1
+    if damp:  # agregasi: semua unit ditugaskan / keberangkatan per hari / semua selesai → satu event grup
+        try:
+            await on_child_event(db, event, damp)
+        except Exception as exc:  # noqa: BLE001 — otomasi tak boleh menggagalkan alur bisnis
+            logger.warning("agregasi event grup gagal utk %s: %s", etype, exc)
     return created
+
+
+RUN_STUCK_MINUTES = 15
+
+
+async def reap_stuck_runs(db) -> int:
+    """Run `running` yang tak selesai (proses mati di tengah aksi) → `interrupted` (terlihat di
+    monitoring otomasi). Tidak diulang otomatis: aksi WA mungkin sudah terkirim sebagian."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=RUN_STUCK_MINUTES)).isoformat()
+    res = await db.automation_runs.update_many(
+        {"status": "running", "created_at": {"$lt": cutoff}},
+        {"$set": {"status": "interrupted", "finished_at": now_iso(),
+                  "message": "Proses terhenti sebelum selesai — periksa aksi & jalankan manual bila perlu"}})
+    return res.modified_count
 
 
 # Teks bawaan LAMA yang diganti (migrasi sync_system_rules hanya menimpa rule yang teksnya masih
@@ -296,6 +342,9 @@ def default_rules():
         rule("Instruksi DP setelah disetujui", "WA nominal DP + batas waktu + tautan status saat ops ACC + Minta DP (dulu tak ada pesan).",
              "booking.hold_created",
              [{"type": "send_wa", "params": {"text": "Halo {customer_name}, pesanan {code} ({start_datetime}) sudah kami setujui dan unit {vehicle_name} kami tahan untuk Anda sampai {hold_expires_at}. Mohon transfer DP Rp {dp_amount}. {status_hint} Terima kasih, {company}."}}]),
+        rule("Info perpanjangan batas DP", "WA ke pelanggan saat ops memperpanjang batas hold/DP (grup: satu WA untuk semua unit).",
+             "booking.hold_extended",
+             [{"type": "send_wa", "params": {"text": "Halo {customer_name}, batas waktu DP pesanan {code} ({vehicle_name}) kami perpanjang sampai {hold_expires_at}. Sisa DP yang perlu ditransfer Rp {dp_amount}. {status_hint} Terima kasih, {company}."}}]),
         rule("Bukti DP masuk", "Notifikasi ops/keuangan saat pelanggan mengunggah bukti transfer.",
              "booking.payment_proof_uploaded",
              [{"type": "create_notification", "params": {"title": "Bukti DP masuk: {code}", "body": "{customer_name} — Rp {amount}. Verifikasi di Booking → Bukti Transfer."}}]),
@@ -346,7 +395,8 @@ def default_rules():
 
 # Rule sistem yang ditambahkan SETELAH instalasi awal — hanya ini yang dipasang sync_system_rules
 # pada DB lama yang belum punya penanda (rule lama yang tak ada berarti sengaja dihapus admin).
-SYNC_ADDED_RULES = {"Info hold hangus ke pelanggan", "Instruksi DP setelah disetujui", "Bukti DP masuk", "Bukti DP ditolak"}
+SYNC_ADDED_RULES = {"Info hold hangus ke pelanggan", "Instruksi DP setelah disetujui", "Bukti DP masuk", "Bukti DP ditolak",
+                    "Info perpanjangan batas DP"}
 _SYNC_KEY = "automation_system_rules"
 
 
@@ -361,9 +411,19 @@ async def sync_system_rules(db) -> dict:
     defaults = default_rules()
     keys = {r["name"]: f"{r['event_type']}|{r['name']}" for r in defaults}
     mark = await db.settings.find_one({"key": _SYNC_KEY}, {"_id": 0})
-    installed = set(((mark or {}).get("value") or {}).get("installed") or [])
-    if mark is None:
-        installed = {k for n, k in keys.items() if n not in SYNC_ADDED_RULES}
+    val = (mark or {}).get("value") or {}
+    installed = set(val.get("installed") or [])
+    if mark is None or val.get("v") != 2:
+        # E-20 (audit 2026-12-16): versi pertama penanda menganggap SEMUA rule lama "pernah terpasang"
+        # bahkan di instalasi BARU tanpa seed → hanya 4 dari 24 rule yang dipasang (tak ada WA
+        # konfirmasi, tanda terima, pengingat tagihan) dan restart tak pernah menambah. Kini rule lama
+        # hanya dianggap terpasang bila instalasi memang punya rule sistem lama (DB lama/seed demo).
+        legacy = await db.automation_rules.count_documents(
+            {"system": True, "name": {"$nin": list(SYNC_ADDED_RULES)}})
+        if not legacy:
+            installed = set()  # instalasi baru (atau terkena bug penanda v1) → pasang semua
+        elif mark is None:
+            installed = {k for n, k in keys.items() if n not in SYNC_ADDED_RULES}
     added = updated = 0
     for r in defaults:
         cur = await db.automation_rules.find_one({"event_type": r["event_type"], "name": r["name"]}, {"_id": 0})
@@ -385,6 +445,7 @@ async def sync_system_rules(db) -> dict:
         if changed:
             await db.automation_rules.update_one({"id": cur["id"]}, {"$set": {"actions": acts, "updated_at": now_iso()}})
             updated += 1
-    await db.settings.update_one({"key": _SYNC_KEY}, {"$set": {"value": {"installed": sorted(installed)}}}, upsert=True)
+    await db.settings.update_one({"key": _SYNC_KEY}, {"$set": {"value": {"installed": sorted(installed), "v": 2}}},
+                                 upsert=True)
     return {"added": added, "updated": updated}
 

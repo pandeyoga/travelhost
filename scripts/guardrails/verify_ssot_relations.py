@@ -9,7 +9,8 @@ dengan booking.
 
 Yang dikunci:
   STATIK : (1) `services/refs.py` punya `destination_or_400` (validator satu pintu),
-           (2) `routers/bookings.py` memanggilnya di jalur BUAT, ROMBONGAN, dan UBAH,
+           (2) `routers/bookings.py` memanggilnya di jalur BUAT dan UBAH; jalur ROMBONGAN di
+           `services/booking_groups.py` (POST /bookings/group mendelegasikan ke sana),
            (3) endpoint pilihan `GET /bookings/destination-options` tersedia utk FE.
   RUNTIME: POST /bookings dgn destinasi di luar master → WAJIB 400 dengan alasan destinasi
            (bukan alasan lain = hijau-palsu). Bila server malah MENERIMA (2xx), dokumen uji
@@ -31,6 +32,9 @@ REFS = BACKEND / "services" / "refs.py"
 BOOKINGS = BACKEND / "routers" / "bookings.py"
 LEADS = BACKEND / "routers" / "leads.py"
 PICKUPS = BACKEND / "routers" / "pickup_points.py"
+# Jalur ROMBONGAN kini satu pintu di services/booking_groups.create_group (grup GRP-xxxx);
+# POST /bookings/group di routers/bookings.py hanya mendelegasikan ke sana.
+GROUPS = BACKEND / "services" / "booking_groups.py"
 QUOTATIONS = BACKEND / "routers" / "quotations.py"
 PUBLIC = BACKEND / "routers" / "public.py"
 
@@ -76,9 +80,15 @@ def static_checks(g: Guard):
         g.add("services/refs.py: validator `destination_or_400` HILANG — destinasi kembali teks bebas.")
     src = read(BOOKINGS)
     g.bump()
-    if src.count("destination_or_400(") < 3:
-        g.add("routers/bookings.py: `destination_or_400` harus dipanggil di 3 jalur "
-              "(create, group, update) — ada jalur tulis destinasi yang lolos validasi master.")
+    grp_src = read(GROUPS)
+    if src.count("destination_or_400(") < 2 or "destination_or_400(" not in grp_src:
+        g.add("routers/bookings.py (create, update) + services/booking_groups.py (rombongan): "
+              "`destination_or_400` harus dipanggil di ketiga jalur — ada jalur tulis destinasi "
+              "yang lolos validasi master.")
+    g.bump()
+    if "@router.post(\"/bookings/group\")" in src and "create_group(" not in src:
+        g.add("routers/bookings.py: POST /bookings/group wajib mendelegasikan ke "
+              "services.booking_groups.create_group (satu pintu validasi destinasi/titik jemput).")
     g.bump()
     if "/bookings/destination-options" not in src:
         g.add("routers/bookings.py: endpoint `GET /bookings/destination-options` hilang — "
@@ -88,9 +98,10 @@ def static_checks(g: Guard):
     if "async def origin_or_400" not in refs:
         g.add("services/refs.py: validator `origin_or_400` HILANG — titik jemput kembali teks bebas.")
     g.bump()
-    if src.count("origin_or_400(") < 3:
-        g.add("routers/bookings.py: `origin_or_400` harus dipanggil di 3 jalur (create, group, "
-              "update) — ada jalur tulis titik jemput yang lolos validasi master.")
+    if src.count("origin_or_400(") < 2 or "origin_or_400(" not in grp_src:
+        g.add("routers/bookings.py (create, update) + services/booking_groups.py (rombongan): "
+              "`origin_or_400` harus dipanggil di ketiga jalur — ada jalur tulis titik jemput "
+              "yang lolos validasi master.")
     leads_src = read(LEADS)
     g.bump()
     if leads_src.count("destination_or_400(") < 2:

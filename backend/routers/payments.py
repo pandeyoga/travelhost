@@ -4,18 +4,13 @@ INV-2: total pembayaran tidak melebihi total tagihan booking.
 INV-3: payment_status booking diturunkan ulang setelah tiap pembayaran.
 Akses section 'finance' (owner/ops_admin). Router thin; logika di services/finance.py.
 """
-from fastapi import APIRouter, Depends, HTTPException, Query
-from pymongo import ReturnDocument
-from pymongo.errors import DuplicateKeyError
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 
-from core_utils import money, new_id, now_iso, safe_doc
+from core_utils import safe_doc
 from db import get_db
 from dependencies import require_section
 from schemas import PaymentCreate
-from services.audit import record
-from services.refs import PAYMENT_METHODS, PAYMENT_TYPES, must_be_choice
-from services.events import emit
-from services.finance import derive_payment_status, sum_payments
+from services import payments_core
 
 router = APIRouter(prefix="/api", tags=["payments"])
 FIN = require_section("finance")
@@ -32,117 +27,16 @@ async def list_payments(booking_id: str = Query(default=None), limit: int = Quer
 
 
 @router.post("/payments")
-async def create_payment(body: PaymentCreate, user=Depends(FIN)):
+async def create_payment(body: PaymentCreate, user=Depends(FIN),
+                         idempotency_key: str = Header(default=None, alias="Idempotency-Key")):
     db = get_db()
-    booking = await db.bookings.find_one({"id": body.booking_id}, {"_id": 0})
-    if not booking:
-        raise HTTPException(status_code=400, detail="Booking tidak ditemukan")
-    # RC-05: pembayaran DILARANG untuk booking yang dibatalkan.
-    if booking.get("status") == "cancelled":
-        raise HTTPException(status_code=400, detail="Booking dibatalkan — pembayaran ditolak")
-    amount = money(body.amount)  # RC-11: rupiah integer (bebas drift float)
-    if amount <= 0:
-        raise HTTPException(status_code=400, detail="Nominal pembayaran harus lebih dari 0")
-    # IDEMPOTENCY (anti double-submit / retry jaringan / klik-ganda): bila client mengirim
-    # idempotency_key & pembayaran dgn key itu SUDAH ada → replay (kembalikan yg lama, TANPA
-    # menambah paid_amount / membuat catatan ganda). Tanpa ini, retry menggandakan pembayaran.
-    idem = (body.idempotency_key or "").strip() or None
-    if idem:
-        prior = await db.payments.find_one({"idempotency_key": idem}, {"_id": 0})
-        if prior:
-            return safe_doc(prior)
-    # RC-01: cek-sisa + tambah paid_amount jadi SATU operasi ATOMIK (anti-TOCTOU/race).
-    # find_one_and_update dgn guard $expr: paid_amount + amount <= total_amount (+toleransi).
-    # MongoDB menjamin atomicity level-dokumen → request paralel di-serialize, tak bisa overpay.
-    # AFTER: kembalikan dokumen SETELAH $inc agar paid_amount hasil reservasi terbaca.
-    guarded = await db.bookings.find_one_and_update(
-        {
-            "id": body.booking_id,
-            "status": {"$ne": "cancelled"},
-            "$expr": {"$lte": [
-                {"$add": [{"$ifNull": ["$paid_amount", 0]}, amount]},
-                {"$add": [{"$ifNull": ["$total_amount", 0]}, 0.01]},
-            ]},
-        },
-        {"$inc": {"paid_amount": amount}},
-        return_document=ReturnDocument.AFTER,
-    )
-    if not guarded:
-        # Guard gagal → melebihi sisa (atau status berubah di tengah balapan).
-        paid_now = await sum_payments(db, body.booking_id)
-        remaining = max(money(booking.get("total_amount", 0)) - int(round(paid_now)), 0)
-        raise HTTPException(
-            status_code=400,
-            detail=f"Pembayaran melebihi sisa tagihan (sisa Rp {remaining:,})".replace(",", "."),
-        )
-    doc = {
-        "id": new_id("pay"), "booking_id": body.booking_id, "amount": amount,
-        # INV-REF-01: jenis & metode pembayaran menggerakkan DP-gate, laporan kas, dan
-        # rekonsiliasi. Nilai di luar daftar membuat DP tidak dikenali sebagai DP.
-        "type": must_be_choice(body.type, PAYMENT_TYPES, field_label="Jenis pembayaran",
-                               default="settlement"),
-        "method": must_be_choice(body.method, PAYMENT_METHODS, field_label="Metode pembayaran",
-                                 default="transfer"),
-        "note": body.note or "", "recorded_by": user.get("id"), "paid_at": now_iso(),
-        "idempotency_key": idem,
-    }
-    try:
-        await db.payments.insert_one(doc)
-    except DuplicateKeyError:
-        # Replay KONKUREN: dua retry identik lolos pre-check bersamaan; salah satu kalah di
-        # unique-index. Batalkan $inc yang barusan kita lakukan agar paid_amount tidak dobel,
-        # lalu kembalikan pembayaran pemenang (idempotent).
-        await db.bookings.update_one({"id": body.booking_id}, {"$inc": {"paid_amount": -amount}})
-        cur = await db.bookings.find_one({"id": body.booking_id}, {"_id": 0, "paid_amount": 1, "total_amount": 1}) or {}
-        await db.bookings.update_one(
-            {"id": body.booking_id},
-            {"$set": {"payment_status": derive_payment_status(
-                money(cur.get("paid_amount", 0)), money(cur.get("total_amount", 0)))}})
-        winner = await db.payments.find_one({"idempotency_key": idem}, {"_id": 0})
-        return safe_doc(winner or doc)
-    # RC-01 (perbaikan race): paid_amount adalah SSOT ATOMIK hasil $inc. JANGAN di-overwrite
-    # dgn recompute Σpayments di jalur ini — di tengah balapan Σpayments bisa lagging (insert
-    # belum semua landing) sehingga mereset reservasi & membuka celah overpay. Cukup turunkan
-    # payment_status dari nilai `after`. (Jalur lain spt trip-complete tetap boleh recompute.)
-    new_paid = money(guarded.get("paid_amount", 0))
-    total = money(guarded.get("total_amount", 0))
-    ps = derive_payment_status(new_paid, total)
-    await db.bookings.update_one({"id": body.booking_id}, {"$set": {"payment_status": ps}})
-    # Invoice DP/pelunasan booking ini ikut berubah status (partial/paid) — satu sumber angka.
-    from services.documents import sync_invoice_status
-    await sync_invoice_status(db, body.booking_id)
-    await record(db, actor=user, action="create", entity_type="payment", entity_id=doc["id"],
-                 after=doc,
-                 summary=f"Catat pembayaran Rp {int(doc['amount']):,} untuk booking {booking.get('code') or body.booking_id}".replace(",", "."))
-    cust = await db.customers.find_one({"id": booking.get("customer_id")}, {"_id": 0, "phone": 1}) or {}
-    await emit(db, "payment.recorded", {
-        "payment_id": doc["id"], "booking_id": body.booking_id, "code": booking.get("code"),
-        "customer_name": booking.get("customer_name"), "phone": cust.get("phone"),
-        "amount": float(doc["amount"]), "type": doc["type"],
-        # label manusiawi utk WA (dulu "(settlement)"/"(dp)" mentah) + sisa tagihan
-        "type_label": {"dp": "DP", "settlement": "pelunasan", "penalty": "denda",
-                       "refund": "pengembalian"}.get(doc["type"], doc["type"]),
-        "outstanding": float(max(total - new_paid, 0)),
-        "outstanding_note": "Pembayaran Anda sudah lunas." if new_paid >= total > 0 else
-        f"Sisa tagihan Rp {max(total - new_paid, 0):,}.".replace(",", "."),
-    }, source="payments", ref_type="booking", ref_id=body.booking_id,
-        dedupe_key=f"payment.recorded:{doc['id']}")
-    # E18: DP-gate — bila booking 'hold' & DP tercukupi → promote ke 'confirmed' (idempotent via
-    # filter status:'hold') + emit booking.confirmed (WA konfirmasi + instruksi pelunasan).
-    if guarded.get("status") == "hold":
-        dp_amount = money(guarded.get("dp_amount") or 0)
-        if dp_amount <= 0:
-            dp_amount = money(total * float(guarded.get("dp_percent", 30) or 30) / 100.0)
-        if new_paid >= dp_amount:
-            promoted = await db.bookings.find_one_and_update(
-                {"id": body.booking_id, "status": "hold"},
-                {"$set": {"status": "confirmed", "dp_met_at": now_iso()}},
-                return_document=ReturnDocument.AFTER,
-            )
-            if promoted:
-                await record(db, actor=user, action="update", entity_type="booking",
-                             entity_id=body.booking_id,
-                             summary=f"DP tercukupi → booking {promoted.get('code')} dikonfirmasi (hold→confirmed)")
-                from services import booking_flow as bf
-                await bf.emit_booking_confirmed(db, promoted, source="payments")
-    return safe_doc(doc)
+    bk = await db.bookings.find_one({"id": body.booking_id},
+                                    {"_id": 0, "group_code": 1, "group_finance_mode": 1, "status": 1})
+    from services.booking_groups import is_group_finance  # rombongan lama (per_unit_legacy) tetap per unit
+    if bk and is_group_finance(bk) and bk.get("status") != "cancelled":
+        # Multi-unit: pembayaran anak grup dicatat di level GRUP (alokasi DP-dulu + gerbang DP grup);
+        # pembayaran per unit akan memecah grup (unit dikonfirmasi satu per satu). Sisa denda pembatalan
+        # per unit (booking batal) tetap lewat sini.
+        raise HTTPException(status_code=409, detail=(
+            f"Booking ini bagian dari grup {bk['group_code']} — catat pembayaran di halaman grup"))
+    return await payments_core.record_payment(db, body, user, idempotency_key=idempotency_key)

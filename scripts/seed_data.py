@@ -58,6 +58,14 @@ async def run():
         from motor.motor_asyncio import AsyncIOMotorClient
     db = AsyncIOMotorClient(MONGO_URL)[DB_NAME]
 
+    # E-21/K-11 (audit 2026-12-16): seed MENGOSONGKAN koleksi di bawah — termasuk users & transaksi.
+    # Tolak berjalan bila DB berisi akun non-demo (instalasi asli), kecuali dipaksa sadar.
+    real_users = await db.users.count_documents({"email": {"$not": {"$regex": r"@demo\.local$"}}})
+    if real_users and os.environ.get("SEED_FORCE") != "1":
+        print(f"[SEED DITOLAK] DB '{DB_NAME}' berisi {real_users} akun non-demo — seed akan menghapus "
+              "data asli. Jalankan hanya di DB kosong/demo, atau set SEED_FORCE=1 bila memang disengaja.")
+        sys.exit(2)
+
     COLLECTIONS = ["users", "sessions", "vehicles", "drivers", "customers", "leads",
                    "lead_activities", "conversations", "messages", "bookings", "trips", "locations",
                    "trip_shares", "schedule_shares", "payments", "expenses", "invoices", "notification_tasks", "broadcasts",
@@ -90,7 +98,36 @@ async def run():
                    # Pemesanan online publik (rute antar-jemput + bukti transfer pelanggan)
                    "transfer_routes", "payment_proofs", "pickup_points",
                    # INV-REF-02 batch 5: master kota (relasi customers.city & partners.city)
-                   "cities"]
+                   "cities",
+                   # L-77 / E-65 (audit 2026-12-16): data AKTIVITAS yang dulu tertinggal setelah seed ulang →
+                   # yatim (fee sopir & pencairan menunjuk sopir/trip yang sudah lenyap, grup booking tanpa
+                   # anak, kunci/riwayat login lama, sentuhan iklan & lead platform demo, hasil pemantauan
+                   # integritas & kunci idempotensi milik data lama).
+                   "driver_fee_entries", "driver_withdrawals", "booking_groups", "group_payments", "group_ops",
+                   "booking_locks", "login_failures", "ad_touches", "ads_sync_runs", "audience_syncs",
+                   "platform_leads", "ga4_identities", "integrity_runs"]
+    # Aset PRIVAT (bukti transfer & bukti pencairan) milik transaksi yang dihapus di atas: dokumen &
+    # berkasnya ikut dibuang — dulu tertinggal yatim (E-65). Aset pustaka/konten TIDAK disentuh.
+    try:
+        from services import media_lib as _ml, media_store as _ms
+        async for a in db[_ml.MEDIA].find({"source": {"$in": list(_ml.PRIVATE_SOURCES)}},
+                                          {"_id": 0, "storage_path": 1, "thumb_path": 1, "storage_backend": 1}):
+            for pth in (a.get("storage_path"), a.get("thumb_path")):
+                if pth:
+                    _ms.remove(pth, backend=a.get("storage_backend") or "")
+        await db[_ml.MEDIA].delete_many({"source": {"$in": list(_ml.PRIVATE_SOURCES)}})
+    except Exception as exc:  # noqa: BLE001 — penyimpanan tak terjangkau: dokumen tetap dibersihkan
+        print(f"{Y}[seed] aset privat lama tak bisa dibersihkan sepenuhnya: {exc}{X}")
+        await db.media_assets.delete_many({"source": {"$in": ["payment_proof", "withdrawal"]}})
+    # Foto POD milik trip lama (berkas di uploads/pod, dirujuk trips.pod.photo_url).
+    try:
+        _pod_dir = Path(os.environ.get("UPLOAD_DIR", str(ROOT / "backend" / "uploads"))) / "pod"
+        async for t in db.trips.find({"pod.photo_url": {"$regex": "^/api/uploads/pod/"}}, {"_id": 0, "pod": 1}):
+            _f = _pod_dir / Path(str(t["pod"]["photo_url"])).name
+            if _f.is_file():
+                _f.unlink()
+    except Exception as exc:  # noqa: BLE001
+        print(f"{Y}[seed] foto POD lama tak bisa dibersihkan: {exc}{X}")
     for c in COLLECTIONS:
         await db[c].delete_many({})
 
@@ -515,15 +552,17 @@ async def run():
             d.update(extra)
         return d
 
+    # S-14 (audit 2026-12-16): siaran/kampanye WA hanya ke kontak ber-persetujuan promosi TERCATAT.
+    _consent = {"marketing_consent": True, "consent_at": now_iso(), "consent_source": "seed:form_website"}
     leads = [
         _lead("Budi Santoso", "08150001111", "budi@mail.com", "website", "new", ops_id, "Bali", 20, 10,
-              "Mau sewa Hiace untuk wisata keluarga", 0),
+              "Mau sewa Hiace untuk wisata keluarga", 0, dict(_consent)),
         _lead("PT Sinar Event", "08151002222", "event@sinar.id", "manual", "contacted", ops_id, "Yogyakarta", 6, 25,
               "Gathering kantor 25 orang", 12000000, {"contacted_at": now_iso()}),
         _lead("Rina Wedding Organizer", "08152003333", "rina@wo.id", "whatsapp", "quoted", ops_id, "Gunung Bromo", 3, 14,
-              "Antar-jemput tamu acara", 8500000, {"contacted_at": now_iso()}),
+              "Antar-jemput tamu acara", 8500000, {"contacted_at": now_iso(), **_consent}),
         _lead("Komunitas Goes Bandung", "08153004444", "goes@komunitas.id", "website", "negotiation", owner_id, "Dataran Tinggi Dieng", 1, 30,
-              "Trip komunitas sepeda, butuh 2 unit", 15000000, {"contacted_at": now_iso()}),
+              "Trip komunitas sepeda, butuh 2 unit", 15000000, {"contacted_at": now_iso(), **_consent}),
         _lead("CV Sentosa Wisata", "08154005555", "sales@sentosa.id", "manual", "won", ops_id, "Bandung", 12, 19,
               "Repeat order rombongan", 20000000,
               {"contacted_at": now_iso(), "won_at": now_iso(),
@@ -544,7 +583,7 @@ async def run():
          "text": "Sudah dihubungi via WA, menunggu konfirmasi tanggal.", "from_stage": None, "to_stage": None, "created_at": now_iso()},
     ])
 
-    _quoted = sum(1 for x in leads if x["stage"] == "quoted")
+    _quoted = sum(1 for x in leads if x["stage"] == "quoted" and x.get("marketing_consent"))
     await db.broadcasts.insert_one({"id": new_id("brd"), "title": "Promo Akhir Pekan",
         "message": "Diskon 10% untuk sewa Hiace Premio akhir pekan ini. Balas YA untuk penawaran.",
         "segment": {"stage": "quoted", "source": None}, "scheduled_at": None, "status": "draft",

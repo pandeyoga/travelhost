@@ -50,7 +50,7 @@ def _tag():
 
 
 def _hold_booking(tag, **extra):
-    return {"id": f"bk_{tag}", "code": f"TST-{tag}", "status": "hold", "customer_name": "Uji R6b",
+    return {"id": f"bk_{tag}", "code": f"TST-{tag}".upper(), "status": "hold", "customer_name": "Uji R6b",
             "start_datetime": "2032-06-01T01:00:00+00:00", "end_datetime": "2032-06-02T01:00:00+00:00",
             "total_amount": 1000000, "dp_amount": 300000, "paid_amount": 0, "payment_status": "belum_bayar",
             "hold_expires_at": "2026-01-01T00:00:00+00:00", "public_token": f"tok{tag}xxxxxxxxxx",
@@ -304,3 +304,157 @@ def test_done_maintenance_status_is_terminal():
         assert db.maintenance_records.find_one({"id": f"mnt_{tag}"})["status"] == "done"
     finally:
         db.maintenance_records.delete_one({"id": f"mnt_{tag}"})
+
+
+# ======================= R4 — jalur tidak bahagia (uang & konkurensi) =======================
+
+def test_completion_does_not_overwrite_paid_amount():
+    """R4-03: selesai-trip memanggil recompute Σpayments → menimpa reservasi `$inc` pembayaran yang
+    sedang berjalan (paid mundur → lebih bayar). Kini hanya payment_status yang diturunkan."""
+    from services.finance import refresh_payment_status
+    db = _db()
+    tag = _tag()
+    db.bookings.insert_one({"id": f"bk_{tag}", "code": f"TST-{tag}", "status": "confirmed",
+                            "total_amount": 1000000, "paid_amount": 600000, "payment_status": "belum_bayar"})
+    try:
+        _run(lambda d: refresh_payment_status(d, f"bk_{tag}"))
+        doc = db.bookings.find_one({"id": f"bk_{tag}"})
+        assert doc["paid_amount"] == 600000 and doc["payment_status"] == "dp"
+    finally:
+        _cleanup(db, f"bk_{tag}")
+
+
+def test_second_pending_proof_upload_rejected():
+    """R4-04: unggah bukti 2× → 2 bukti pending → keduanya disahkan → satu transfer = DP ganda."""
+    db = _db()
+    tag = _tag()
+    bk = _hold_booking(tag, hold_expires_at="2099-01-01T00:00:00+00:00")
+    db.bookings.insert_one(dict(bk))
+    png = (b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89"
+           b"\x00\x00\x00\rIDATx\x9cc\xf8\xff\xff?\x00\x05\xfe\x02\xfe\xa7V\xbd\xfa\x00\x00\x00\x00IEND\xaeB`\x82")
+    try:
+        send = lambda: requests.post(f"{API}/public/booking/{bk['code']}/proof", timeout=20,  # noqa: E731
+                                     data={"token": bk["public_token"], "amount": "300000"},
+                                     files={"image": ("bukti.png", png, "image/png")})
+        first = send()
+        assert first.status_code == 200, first.text
+        assert send().status_code == 400
+        assert db.payment_proofs.count_documents({"booking_id": bk["id"], "status": "pending"}) == 1
+    finally:
+        mids = [p.get("media_id") for p in db.payment_proofs.find({"booking_id": bk["id"]})]
+        db.media_assets.delete_many({"id": {"$in": mids}})
+        _cleanup(db, bk["id"])
+
+
+def test_idempotency_key_reused_for_other_booking_conflicts():
+    """R4-05: kunci idempoten global — permintaan utk booking B dibalas 200 dgn pembayaran booking A."""
+    db = _db()
+    owner = _login("owner@demo.local")
+    tag = _tag()
+    for i in (1, 2):
+        db.bookings.insert_one({"id": f"bk_{tag}{i}", "code": f"TST-{tag}{i}", "status": "confirmed",
+                                "total_amount": 1000000, "paid_amount": 0, "customer_name": "Uji R6b"})
+    try:
+        key = f"idem-{tag}"
+        r1 = requests.post(f"{API}/payments", headers={**owner, "Idempotency-Key": key}, timeout=20,
+                           json={"booking_id": f"bk_{tag}1", "amount": 100000, "type": "dp"})
+        assert r1.status_code == 200, r1.text
+        again = requests.post(f"{API}/payments", headers={**owner, "Idempotency-Key": key}, timeout=20,
+                              json={"booking_id": f"bk_{tag}1", "amount": 100000, "type": "dp"})
+        assert again.status_code == 200 and again.json()["id"] == r1.json()["id"]
+        other = requests.post(f"{API}/payments", headers={**owner, "Idempotency-Key": key}, timeout=20,
+                              json={"booking_id": f"bk_{tag}2", "amount": 100000, "type": "dp"})
+        assert other.status_code == 409
+        assert db.bookings.find_one({"id": f"bk_{tag}1"})["paid_amount"] == 100000
+    finally:
+        for i in (1, 2):
+            db.payments.delete_many({"booking_id": f"bk_{tag}{i}"})
+            _cleanup(db, f"bk_{tag}{i}")
+
+
+def test_parallel_payroll_generate_creates_one_payout_and_rejects_bad_dates():
+    """R4-07: generate payroll ×5 paralel → 5 payout periode sama. R4-22: '2027-02-30' diterima."""
+    from concurrent.futures import ThreadPoolExecutor
+    db = _db()
+    owner = _login("owner@demo.local")
+    drv = db.drivers.find_one({}, {"_id": 0, "id": 1})
+    if not drv:
+        pytest.skip("seed tanpa sopir")
+    start, end = "2041-03-01", "2041-03-31"
+    body = {"driver_id": drv["id"], "period_type": "monthly", "period_start": start, "period_end": end}
+    try:
+        bad = requests.post(f"{API}/payroll/payouts/generate", headers=owner, timeout=20,
+                            json={**body, "period_start": "2041-02-30"})
+        assert bad.status_code == 400
+        with ThreadPoolExecutor(5) as ex:
+            codes = list(ex.map(lambda _: requests.post(f"{API}/payroll/payouts/generate", headers=owner,
+                                                        json=body, timeout=30).status_code, range(5)))
+        assert codes.count(200) == 1, codes
+        assert db.driver_payouts.count_documents({"driver_id": drv["id"], "period_start": start}) == 1
+    finally:
+        db.driver_payouts.delete_many({"driver_id": drv["id"], "period_start": start})
+
+
+def test_campaign_send_claims_once():
+    """R4-20/E-37: kirim kampanye paralel → blast WA ganda (22 kiriman utk 11 pelanggan)."""
+    from services.campaigns import send_campaign
+    db = _db()
+    tag = _tag()
+    camp = {"id": f"cmp_{tag}", "name": "Uji R6b", "status": "draft", "audience": "customer",
+            "segment_snapshot": {"audience": "customer", "criteria": {"q": f"tidak-ada-{tag}"}}, "message": "x"}
+    db.campaigns.insert_one(dict(camp))
+    try:
+        async def both(d):
+            return await asyncio.gather(send_campaign(d, dict(camp)), send_campaign(d, dict(camp)))
+        res = _run(both)
+        assert sum(1 for r in res if r.get("error")) == 1
+        assert db.campaigns.find_one({"id": camp["id"]})["status"] == "sent"
+    finally:
+        db.campaigns.delete_one({"id": camp["id"]})
+        db.campaign_recipients.delete_many({"campaign_id": camp["id"]})
+
+
+def test_excel_export_defuses_formulas():
+    """R4-30: nama `=HYPERLINK(...)` dulu tersimpan sebagai rumus aktif di ekspor Excel."""
+    from openpyxl import Workbook
+
+    from services.xlsx_safe import defuse_formulas
+    from services.hold_report import _csv_safe
+    wb = Workbook()
+    wb.active.append(["=HYPERLINK(\"http://x\",\"klik\")", "Budi"])
+    assert wb.active["A1"].data_type == "f"
+    assert defuse_formulas(wb) == 1 and wb.active["A1"].data_type == "s"
+    assert _csv_safe("=1+1").startswith("'") and _csv_safe("Budi") == "Budi"
+
+
+def test_reschedule_price_updates_trip_revenue():
+    """R4-28: jadwal ulang berharga baru → trips.revenue tetap angka lama (laba trip & ROI salah)."""
+    from services.trips import sync_trip_revenue
+    db = _db()
+    tag = _tag()
+    db.bookings.insert_one({"id": f"bk_{tag}", "code": f"TST-{tag}", "status": "confirmed", "total_amount": 8400000})
+    db.trips.insert_one({"id": f"trp_{tag}", "booking_id": f"bk_{tag}", "status": "standby", "revenue": 1950000})
+    try:
+        n = _run(lambda d: sync_trip_revenue(d, {"id": f"bk_{tag}", "total_amount": 8400000}))
+        assert n == 1
+        t = db.trips.find_one({"id": f"trp_{tag}"})
+        assert t["revenue"] == 8400000 and t["profit"] == 8400000
+    finally:
+        db.trips.delete_one({"id": f"trp_{tag}"})
+        _cleanup(db, f"bk_{tag}")
+
+
+def test_driver_with_fee_balance_cannot_be_deleted():
+    """R4-27: hapus sopir dgn saldo/pengajuan terbuka → utang ke sopir yatim."""
+    db = _db()
+    owner = _login("owner@demo.local")
+    tag = _tag()
+    did = f"drv_{tag}"
+    db.drivers.insert_one({"id": did, "name": "Uji R6b", "status": "offline"})
+    db.driver_fee_entries.insert_one({"id": f"dfe_{tag}", "driver_id": did, "amount": 70000})
+    try:
+        assert requests.delete(f"{API}/drivers/{did}", headers=owner, timeout=20).status_code == 400
+        assert db.drivers.find_one({"id": did})
+    finally:
+        db.driver_fee_entries.delete_many({"driver_id": did})
+        db.drivers.delete_one({"id": did})

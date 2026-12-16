@@ -268,6 +268,13 @@ def _wib(value) -> str:
     return dt.astimezone(BUSINESS_TZ).strftime("%d/%m/%Y %H:%M") if dt else ""
 
 
+def _csv_safe(value) -> str:
+    """R4-30 (OWASP CSV injection): sel teks berawalan = + - @ TAB CR diawali apostrof agar tidak
+    dieksekusi sbg formula saat dibuka di Excel/Sheets (nama pelanggan berasal dari formulir publik)."""
+    s = str(value if value is not None else "")
+    return "'" + s if s[:1] in ("=", "+", "-", "@", "\t", "\r") else s
+
+
 def to_csv(data: dict) -> str:
     """CSV untuk tindak lanjut ops (dibuka di Excel/Sheets). Titik-koma = pemisah id-ID."""
     head = ["Kode", "Pelanggan", "WhatsApp", "Unit", "Layanan", "Jadwal jalan", "Dibuat",
@@ -282,5 +289,5 @@ def to_csv(data: dict) -> str:
                  str(int(money(r.get("total_amount")))), str(int(money(r.get("dp_amount")))),
                  r.get("source_label", ""), str(r.get("proofs") or 0),
                  r.get("last_proof_status", ""), r.get("rebooked_code", "")]
-        lines.append(";".join('"' + str(c).replace('"', "'") + '"' for c in cells))
+        lines.append(";".join('"' + _csv_safe(c).replace('"', "'") + '"' for c in cells))
     return "\n".join(lines)

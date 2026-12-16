@@ -28,7 +28,7 @@ from services.audit import record
 from services.availability import (assert_vehicle_bookable, find_conflicts, find_driver_conflicts,
                                    find_maintenance_conflicts, vehicle_lock)
 from services.events import emit
-from services.finance import derive_payment_status, recompute_booking_payment
+from services.finance import derive_payment_status, refresh_payment_status
 from services.geo import parse_iso
 
 router = APIRouter(prefix="/api", tags=["booking-lifecycle"])
@@ -136,7 +136,8 @@ async def reject_booking(booking_id: str, body: Optional[RejectBooking] = None, 
                             "verifikasi atau tolak buktinya dulu")
     reason = ((body.reason if body else "") or "").strip()
     won = await db.bookings.find_one_and_update(
-        {"id": booking_id, "status": {"$in": ["pending", "hold"]}},
+        {"id": booking_id, "status": {"$in": ["pending", "hold"]},
+         "paid_amount": {"$in": [0, 0.0, None]}},  # R4-01: bayar ∥ tolak → jangan batal dgn uang
         {"$set": {"status": "cancelled", "cancelled_at": now_iso(), "rejected_at": now_iso(),
                   "cancelled_by": user.get("id"), "cancellation_reason": reason or "Permintaan ditolak"}})
     if not won:
@@ -178,7 +179,7 @@ async def complete_booking(booking_id: str, user=Depends(MANAGER)):
     else:
         await db.bookings.update_one({"id": booking_id, "status": {"$in": list(COMPLETABLE)}},
                                      {"$set": {"status": "completed"}})
-        await recompute_booking_payment(db, booking_id)  # RC-02: derivasi jujur, bukan 'selesai'
+        await refresh_payment_status(db, booking_id)  # RC-02/R4-03: status jujur, paid tak ditimpa
         await release_vehicle(db, booking.get("vehicle_id"), exclude_booking_id=booking_id)
     res = await db.bookings.find_one({"id": booking_id}, {"_id": 0})
     await record(db, actor=user, action="complete", entity_type="booking", entity_id=booking_id,

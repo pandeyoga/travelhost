@@ -27,7 +27,12 @@ async def send_campaign(db, campaign):
     if campaign.get("status") in ("sending", "sent"):
         return {"error": "Kampanye sudah dikirim/sedang berjalan"}
     cid = campaign["id"]
-    await db.campaigns.update_one({"id": cid}, {"$set": {"status": "sending"}})
+    # E-37/R4-20: KLAIM atomik — dulu cek-lalu-set: klik ganda / penjadwal ∥ tombol = blast WA ganda
+    # (22 kiriman utk 11 pelanggan; risiko nomor bisnis diblokir).
+    claimed = await db.campaigns.update_one({"id": cid, "status": {"$nin": ["sending", "sent"]}},
+                                            {"$set": {"status": "sending", "sending_at": now_iso()}})
+    if not claimed.modified_count:
+        return {"error": "Kampanye sudah dikirim/sedang berjalan"}
     _, members = await _members_for(db, campaign)
     from services.whatsapp import send_wa
     stats = {"total": len(members), "sent": 0, "failed": 0, "skipped": 0, "cost": 0.0}

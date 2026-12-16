@@ -415,6 +415,11 @@ async def attach_proof(db, booking: dict, *, data: bytes, content_type: str, fil
                                 "(jpg/png/webp). Berkas PDF belum didukung.")
     if money(amount_claimed) < 0:
         raise BookingPublicError("Nominal transfer tidak boleh negatif")
+    # R4-04: satu bukti MENUNGGU per pesanan. Dulu unggah 2× → 2 bukti pending → keduanya diverifikasi
+    # → satu transfer tercatat dua kali sebagai DP (kunci idempoten per bukti, bukan per transfer).
+    if await db.payment_proofs.find_one({"booking_id": booking["id"], "status": "pending"}, {"_id": 1}):
+        raise BookingPublicError("Bukti transfer sebelumnya masih kami verifikasi. Bila salah unggah, "
+                                "hubungi kami via WhatsApp.")
     try:
         meta = ms.upload_bytes(data, content_type, filename=filename or "bukti-bayar",
                               folder="bukti-bayar")
@@ -434,7 +439,11 @@ async def attach_proof(db, booking: dict, *, data: bytes, content_type: str, fil
         "verified_by": "", "verified_at": None, "reject_reason": "",
         "created_at": now_iso(),
     }
-    await db.payment_proofs.insert_one(dict(doc))
+    try:
+        await db.payment_proofs.insert_one(dict(doc))
+    except DuplicateKeyError:  # unggah paralel — indeks unik parsial (booking_id, status=pending)
+        await db[ml.MEDIA].update_one({"id": asset["id"]}, {"$set": {"deleted": True}})
+        raise BookingPublicError("Bukti transfer sebelumnya masih kami verifikasi.") from None
     await db.bookings.update_one({"id": booking["id"]},
                                 {"$set": {"proof_status": "pending",
                                           "proof_uploaded_at": now_iso()}})

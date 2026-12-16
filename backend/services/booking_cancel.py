@@ -11,7 +11,7 @@ jadi tiap langkah di sini berjalan sekali per booking (dulu cancel paralel me-re
 from core_utils import money, new_id, now_iso
 from services import documents as docs
 from services import numbering as nb
-from services.finance import recompute_booking_payment
+from services.finance import refresh_payment_status
 
 
 async def apply_cancel_effects(db, booking: dict, *, ts: str = None,
@@ -83,8 +83,10 @@ async def post_cancellation(db, booking: dict, *, reason: str, cfee: float, refu
                 "paid_at": ts,
             }
             await db.payments.insert_one(pay_doc)
-            # Recompute paid_amount + payment_status (INV-2 & INV-3 tetap konsisten).
-            await recompute_booking_payment(db, booking_id)
+            # R4-03/R1-01: paid_amount digerakkan `$inc` (satu semantik dgn pembayaran), bukan
+            # recompute Σ yang bisa menimpa pembayaran lain yang sedang berjalan.
+            await db.bookings.update_one({"id": booking_id}, {"$inc": {"paid_amount": -money(refund)}})
+            await refresh_payment_status(db, booking_id)
     # E26: auto-invoice DENDA sbg paper trail revenue (idempotent per booking).
     # Revenue sudah terekam via Σ payments (denda = paid_amount - refund_amount setelah cancel);
     # TIDAK double-count di P&L. Status JUJUR: 'paid' hanya bila uang yang ditahan (terbayar −

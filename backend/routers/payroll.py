@@ -4,6 +4,7 @@ Kompensasi driver (embedded `drivers.comp`) + payout per periode (koleksi `drive
 dengan alur draft → approved → paid + integrasi Finance (expenses kategori gaji_driver).
 Akses section 'finance' (owner/ops_admin). Logika akrual di services/payroll.py.
 """
+from datetime import date
 from io import BytesIO
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -66,29 +67,41 @@ async def list_payouts(driver_id: str = Query(default=None), status: str = Query
     return safe_doc(docs)
 
 
+def _valid_period(start: str, end: str) -> None:
+    """R4-22: periode = tanggal kalender sah YYYY-MM-DD (dulu '2027-02-30' diterima sbg string)."""
+    try:
+        s, e = date.fromisoformat(str(start or "")[:10]), date.fromisoformat(str(end or "")[:10])
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Periode tidak valid — format tanggal YYYY-MM-DD") from None
+    if e < s or len(str(start)) != 10 or len(str(end)) != 10:
+        raise HTTPException(status_code=400, detail="Periode tidak valid (mulai ≤ selesai)")
+
+
 @router.post("/payroll/payouts/generate")
 async def generate_payout(body: PayoutGenerate, user=Depends(FIN)):
     db = get_db()
     if body.period_type not in pr.PERIOD_TYPES:
         raise HTTPException(status_code=400, detail="Tipe periode tidak valid (monthly/weekly/per_trip)")
-    if not body.period_start or not body.period_end or body.period_end < body.period_start:
-        raise HTTPException(status_code=400, detail="Periode tidak valid (mulai ≤ selesai)")
+    _valid_period(body.period_start, body.period_end)
     drv = await db.drivers.find_one({"id": body.driver_id}, {"_id": 0})
     if not drv:
         raise HTTPException(status_code=404, detail="Driver tidak ditemukan")
-    # RC-06: cegah payout dgn periode TUMPANG-TINDIH (bukan hanya kecocokan persis) untuk
-    # driver yang sama → trip yg sama tak dihitung di 2 payout (anti beban ganda P&L).
-    dup = await db.driver_payouts.find_one({
-        "driver_id": body.driver_id,
-        "period_start": {"$lte": body.period_end},
-        "period_end": {"$gte": body.period_start},
-    })
-    if dup:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Payout periode tumpang-tindih sudah ada ({dup.get('period_start')}—{dup.get('period_end')})")
-    payout = await pr.build_accrual(db, drv, body.period_type, body.period_start, body.period_end)
-    await db.driver_payouts.insert_one(dict(payout))
+    from services.availability import named_lock
+    # R4-07: cek tumpang-tindih + insert serial per sopir (dulu klik ganda = 5 payout periode sama).
+    async with named_lock(db, f"payroll:{body.driver_id}", "Payout sopir sedang dibuat, coba lagi sebentar"):
+        # RC-06: cegah payout dgn periode TUMPANG-TINDIH (bukan hanya kecocokan persis) untuk
+        # driver yang sama → trip yg sama tak dihitung di 2 payout (anti beban ganda P&L).
+        dup = await db.driver_payouts.find_one({
+            "driver_id": body.driver_id,
+            "period_start": {"$lte": body.period_end},
+            "period_end": {"$gte": body.period_start},
+        })
+        if dup:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Payout periode tumpang-tindih sudah ada ({dup.get('period_start')}—{dup.get('period_end')})")
+        payout = await pr.build_accrual(db, drv, body.period_type, body.period_start, body.period_end)
+        await db.driver_payouts.insert_one(dict(payout))
     await record(db, actor=user, action="create", entity_type="driver_payout", entity_id=payout["id"],
                  after=payout, summary=f"Generate payout {drv.get('name')} {body.period_start}—{body.period_end}")
     return safe_doc(payout)
@@ -99,8 +112,7 @@ async def generate_bulk(body: PayoutBulkGenerate, user=Depends(FIN)):
     db = get_db()
     if body.period_type not in pr.PERIOD_TYPES:
         raise HTTPException(status_code=400, detail="Tipe periode tidak valid (monthly/weekly/per_trip)")
-    if not body.period_start or not body.period_end or body.period_end < body.period_start:
-        raise HTTPException(status_code=400, detail="Periode tidak valid (mulai ≤ selesai)")
+    _valid_period(body.period_start, body.period_end)
     result = await pr.bulk_generate(db, body.period_type, body.period_start, body.period_end, body.driver_ids)
     await record(db, actor=user, action="create", entity_type="driver_payout", entity_id="bulk",
                  after={"period": f"{body.period_start}—{body.period_end}", **{k: result[k] for k in ("created_count", "skipped_count")}},

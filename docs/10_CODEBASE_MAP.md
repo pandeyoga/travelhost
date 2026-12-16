@@ -391,4 +391,8 @@ services/segments.py         _clean_criteria() — kriteria hanya skalar; regex 
 routers/booking_public.py    _booking_by_token() — token wajib & compare_digest
 routers/public.py            lead-ads wajib LEAD_ADS_WEBHOOK_SECRET (deploy: compose, install, update.sh)
 tests/test_audit_fixes_r6b.py BARU
+services/finance.py          refresh_payment_status() — status bayar tanpa menimpa paid_amount (R4-03)
+services/trips.py            sync_trip_revenue() (R4-28); MAX_TRIP_KM (R4-22)
+services/xlsx_safe.py BARU   defuse_formulas(wb) — dipanggil sebelum setiap wb.save() ekspor (R4-30)
+services/campaigns.py · conversions.py   klaim atomik sebelum kirim (R4-20)
 ```

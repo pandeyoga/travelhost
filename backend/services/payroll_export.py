@@ -12,6 +12,7 @@ from reportlab.lib.units import mm
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
+from services.xlsx_safe import defuse_formulas
 
 PERIOD_LABEL = {"monthly": "Bulanan", "weekly": "Mingguan", "per_trip": "Per Trip"}
 STATUS_LABEL = {"draft": "Draft", "approved": "Disetujui", "paid": "Dibayar"}
@@ -138,5 +139,6 @@ def slip_xlsx(payout: dict, company: dict = None) -> bytes:
     autosize(ws2)
 
     out = BytesIO()
+    defuse_formulas(wb)  # R4-30
     wb.save(out)
     return out.getvalue()

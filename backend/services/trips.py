@@ -13,6 +13,9 @@ from pymongo.errors import DuplicateKeyError
 from core_utils import money, new_id, now_iso, safe_doc
 
 
+MAX_TRIP_KM = 10000  # batas wajar jarak satu trip (R4-22)
+
+
 def compute_distance(odometer_start, odometer_end, est_distance_km=None):
     """(distance_km, basis) — basis: 'odometer' | 'osrm' | None."""
     if odometer_start is not None and odometer_end is not None:
@@ -191,7 +194,7 @@ async def finalize_trip_completion(db, trip: dict, user=None, odometer_end=None,
     odometer & km → uang jalan per km bisa dimanipulasi). Trip yang belum dimulai (standby)
     ditolak kecuali `force` (ops menutup booking yang jadwalnya sudah lewat).
     """
-    from services.finance import recompute_booking_payment
+    from services.finance import refresh_payment_status
 
     await assert_trip_open(db, trip, "diselesaikan", allow_completed=True)
     trip_id = trip["id"]
@@ -208,6 +211,11 @@ async def finalize_trip_completion(db, trip: dict, user=None, odometer_end=None,
         if floor_val is not None and float(odo_end) < float(floor_val):
             raise TripStateError(f"Odometer akhir ({float(odo_end):,.0f}) lebih kecil dari {floor_lbl} "
                                  f"({float(floor_val):,.0f}) — periksa angkanya".replace(",", "."))
+        # R4-22: salah ketik (mis. 5 → 9.000.000) dulu diterima → jarak 9 juta km, odometer armada &
+        # jadwal servis preventif ikut rusak. Satu trip > MAX_TRIP_KM dianggap salah input.
+        if floor_val is not None and float(odo_end) - float(floor_val) > MAX_TRIP_KM:
+            raise TripStateError(f"Odometer akhir ({float(odo_end):,.0f}) melonjak > {MAX_TRIP_KM:,} km dari "
+                                 f"{floor_lbl} ({float(floor_val):,.0f}) — periksa angkanya".replace(",", "."))
     dist, basis = compute_distance(trip.get("odometer_start"), odo_end, trip.get("est_distance_km"))
     set_fields = {"status": "completed"}
     if not trip.get("end_at"):
@@ -234,7 +242,7 @@ async def finalize_trip_completion(db, trip: dict, user=None, odometer_end=None,
         res = await db.bookings.update_one(
             {"id": bkid, "status": {"$in": ["ongoing", "confirmed"]}},
             {"$set": {"status": "completed"}})
-        await recompute_booking_payment(db, bkid)
+        await refresh_payment_status(db, bkid)  # R4-03: paid tak ditimpa recompute
         if res.modified_count:
             try:
                 from services.audit import record
@@ -491,3 +499,20 @@ async def release_booking_resources(db, booking):
             {"_id": 0, "id": 1})
         if not other_drv:
             await db.drivers.update_one({"id": did}, {"$set": {"status": "offline"}})
+
+
+async def sync_trip_revenue(db, booking: dict) -> int:
+    """R4-28: `trips.revenue` = salinan total booking saat assign — dulu tak pernah diperbarui saat
+    harga berubah (jadwal ulang berharga baru: trip Rp1,95 jt padahal booking Rp8,4 jt → laba trip,
+    Fleet ROI & komisi % salah). Dipanggil setiap jalur yang mengubah total booking."""
+    from services.finance import recompute_trip_profit
+    if not booking:
+        return 0
+    total = money(booking.get("total_amount", 0))
+    n = 0
+    async for t in db.trips.find({"booking_id": booking["id"], "status": {"$ne": "cancelled"},
+                                  "revenue": {"$ne": total}}, {"_id": 0, "id": 1}):
+        await db.trips.update_one({"id": t["id"]}, {"$set": {"revenue": total}})
+        await recompute_trip_profit(db, t["id"])
+        n += 1
+    return n

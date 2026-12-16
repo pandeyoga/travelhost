@@ -4,7 +4,7 @@ INV-2: total pembayaran tidak melebihi total tagihan booking.
 INV-3: payment_status booking diturunkan ulang setelah tiap pembayaran.
 Akses section 'finance' (owner/ops_admin). Router thin; logika di services/finance.py.
 """
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
@@ -32,7 +32,8 @@ async def list_payments(booking_id: str = Query(default=None), limit: int = Quer
 
 
 @router.post("/payments")
-async def create_payment(body: PaymentCreate, user=Depends(FIN)):
+async def create_payment(body: PaymentCreate, user=Depends(FIN),
+                         idempotency_key: str = Header(default=None, alias="Idempotency-Key")):
     db = get_db()
     booking = await db.bookings.find_one({"id": body.booking_id}, {"_id": 0})
     if not booking:
@@ -64,10 +65,14 @@ async def create_payment(body: PaymentCreate, user=Depends(FIN)):
     # IDEMPOTENCY (anti double-submit / retry jaringan / klik-ganda): bila client mengirim
     # idempotency_key & pembayaran dgn key itu SUDAH ada → replay (kembalikan yg lama, TANPA
     # menambah paid_amount / membuat catatan ganda). Tanpa ini, retry menggandakan pembayaran.
-    idem = (body.idempotency_key or "").strip() or None
+    # R4-05: header `Idempotency-Key` (draf IETF) diterima; kunci yang sama utk booking/nominal BERBEDA
+    # = konflik (dulu dibalas 200 dgn pembayaran booking lain → pembayaran baru hilang diam-diam).
+    idem = (body.idempotency_key or (idempotency_key if isinstance(idempotency_key, str) else "") or "").strip() or None
     if idem:
         prior = await db.payments.find_one({"idempotency_key": idem}, {"_id": 0})
         if prior:
+            if prior.get("booking_id") != body.booking_id or money(prior.get("amount")) != amount:
+                raise HTTPException(status_code=409, detail="Kunci idempoten sudah dipakai untuk pembayaran lain")
             return safe_doc(prior)
     # RC-01: cek-sisa + tambah paid_amount jadi SATU operasi ATOMIK (anti-TOCTOU/race).
     # find_one_and_update dgn guard $expr: paid_amount + amount <= total_amount (+toleransi).

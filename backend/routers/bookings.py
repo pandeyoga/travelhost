@@ -442,6 +442,9 @@ async def update_booking(booking_id: str, body: BookingUpdate, user=Depends(MANA
     if updates:
         await db.bookings.update_one({"id": booking_id}, {"$set": updates})
     doc = await db.bookings.find_one({"id": booking_id}, {"_id": 0})
+    if "total_amount" in updates:  # R4-28: pendapatan trip ikut total booking
+        from services.trips import sync_trip_revenue
+        await sync_trip_revenue(db, doc)
     return safe_doc(doc)
 
 
@@ -575,12 +578,18 @@ async def cancel_booking(booking_id: str, body: Optional[CancelBooking] = None, 
     }
     # CAS: hanya SATU permintaan cancel yang menang transisi → refund/denda diposting sekali
     # (dulu dua cancel paralel sama-sama lolos cek "sudah cancelled" lalu sama-sama refund).
+    # R4-01: CAS juga pada `paid_amount` yang divalidasi — pembayaran yang masuk di sela validasi
+    # (bayar ∥ batal) dulu membuat booking batal DENGAN uang tanpa refund/denda tercatat.
     won = await db.bookings.find_one_and_update(
-        {"id": booking_id, "status": {"$nin": ["cancelled", "completed"]}}, {"$set": cancel_meta})
+        {"id": booking_id, "status": {"$nin": ["cancelled", "completed"]},
+         "paid_amount": booking.get("paid_amount")}, {"$set": cancel_meta})
     if not won:
         cur = await db.bookings.find_one({"id": booking_id}, {"_id": 0}) or {}
         if cur.get("status") == "completed":
             raise HTTPException(status_code=400, detail="Booking sudah selesai — tidak bisa dibatalkan")
+        if cur.get("status") != "cancelled":
+            raise HTTPException(status_code=409, detail=(
+                "Ada pembayaran baru masuk saat membatalkan — muat ulang lalu tentukan refund/denda lagi"))
         return safe_doc(cur)
     # Pembukuan pembatalan (void tagihan terbuka, refund, invoice denda) — SEKALI, oleh pemenang CAS.
     from services.booking_cancel import post_cancellation
@@ -694,4 +703,6 @@ async def reschedule_booking(booking_id: str, body: BookingReschedule, user=Depe
     })
     await emit(db, "booking.rescheduled", payload, source="bookings", ref_type="booking",
                ref_id=booking_id, dedupe_key=f"booking.rescheduled:{booking_id}:{start_iso}")
+    from services.trips import sync_trip_revenue  # R4-28: harga baru → pendapatan trip ikut
+    await sync_trip_revenue(db, res)
     return safe_doc(res)

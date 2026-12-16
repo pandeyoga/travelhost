@@ -602,6 +602,19 @@ PATCH /api/maintenance/{id}              status done|cancelled terminal → 400;
 POST /api/users · PATCH /api/users/{id}  sandi minimal 8; reset sandi / nonaktif → semua sesi user dicabut (R3-05)
 POST /api/auth/login                     + batas kegagalan per AKUN (30/15 mnt, lintas IP); waktu respons
                                          email tak terdaftar disamakan (hash dummy) (R3-05)
+# Audit putaran 2 — R4 (jalur tidak bahagia):
+POST /api/bookings/{id}/cancel · /reject CAS juga pada paid_amount; pembayaran masuk di sela validasi → 409 (R4-01)
+paid_amount HANYA digerakkan $inc atomik (pembayaran & refund batal); selesai-trip/booking hanya
+                                         menurunkan payment_status (services.finance.refresh_payment_status) (R4-03)
+POST /api/payments                       + header `Idempotency-Key` (setara body idempotency_key); kunci sama utk
+                                         booking/nominal BERBEDA → 409 (R4-05)
+POST /api/public/booking/{code}/proof    satu bukti `pending` per booking (400; unik parsial payment_proofs) (R4-04)
+POST /api/payroll/payouts/generate[-bulk]   serial per sopir (named_lock); periode wajib tanggal sah (R4-07/22)
+POST /api/driver/checkout                odometer akhir melonjak > 10.000 km dari awal → 400 (R4-22)
+POST /api/crm/campaigns/{id}/send        klaim atomik draft/scheduled → sending (kirim paralel → 400) (R4-20)
+DELETE /api/drivers/{id}                 400 bila saldo fee / pengajuan pencairan / payout approved belum selesai (R4-27)
+POST /api/bookings/{id}/reschedule       trips.revenue (non-batal) ikut total baru + profit dihitung ulang (R4-28)
+Semua ekspor .xlsx: sel formula dinetralkan jadi teks; CSV hold-hangus: awalan = + - @ diberi apostrof (R4-30)
 PATCH /api/bookings/{id} driver_id       trip yang belum jalan IKUT pindah ke sopir baru (on_trip → 400)
 # Status trip (SSOT services/trips): standby → to_pickup → on_trip → completed; maju saja.
 POST /api/driver/checkout · /trips/{id}/status=completed  trip standby → 400; trip selesai = idempoten

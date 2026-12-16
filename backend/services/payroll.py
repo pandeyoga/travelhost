@@ -188,17 +188,20 @@ async def bulk_generate(db, period_type: str, start: str, end: str, driver_ids=N
     q = {} if not driver_ids else {"id": {"$in": list(driver_ids)}}
     drivers = await db.drivers.find(q, {"_id": 0}).to_list(5000)
     created, skipped = [], []
+    from services.availability import named_lock
     for drv in drivers:
-        # RC-06: lewati bila sudah ada payout periode TUMPANG-TINDIH (bukan exact-match).
-        dup = await db.driver_payouts.find_one({
-            "driver_id": drv["id"],
-            "period_start": {"$lte": end},
-            "period_end": {"$gte": start},
-        }, {"_id": 1})
-        if dup:
-            skipped.append({"driver_id": drv["id"], "driver_name": drv.get("name")})
-            continue
-        payout = await build_accrual(db, drv, period_type, start, end)
-        await db.driver_payouts.insert_one(dict(payout))
+        # R4-07: cek tumpang-tindih + insert serial per sopir (dulu generate paralel = payout ganda).
+        async with named_lock(db, f"payroll:{drv['id']}", "Payout sopir sedang dibuat, coba lagi sebentar"):
+            # RC-06: lewati bila sudah ada payout periode TUMPANG-TINDIH (bukan exact-match).
+            dup = await db.driver_payouts.find_one({
+                "driver_id": drv["id"],
+                "period_start": {"$lte": end},
+                "period_end": {"$gte": start},
+            }, {"_id": 1})
+            if dup:
+                skipped.append({"driver_id": drv["id"], "driver_name": drv.get("name")})
+                continue
+            payout = await build_accrual(db, drv, period_type, start, end)
+            await db.driver_payouts.insert_one(dict(payout))
         created.append({"id": payout["id"], "driver_id": drv["id"], "driver_name": drv.get("name"), "total": payout["total"]})
     return {"created": created, "skipped": skipped, "created_count": len(created), "skipped_count": len(skipped)}

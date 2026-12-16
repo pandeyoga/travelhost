@@ -20,6 +20,7 @@ from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, Tabl
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from services.geo import business_month, wib_month_expr
+from services.xlsx_safe import defuse_formulas
 
 # ekspresi bulan efektif trip: end_at → start_at → created_at (YYYY-MM)
 _EFF_MONTH = wib_month_expr(  # bulan WIB (E-27)
@@ -173,5 +174,6 @@ def report_xlsx(data: dict, company: dict = None) -> bytes:
                     r["km"], r["revenue"], r["revenue_per_trip"], r["avg_km_per_trip"]])
     autosize(ws); autosize(ws2)
     out = BytesIO()
+    defuse_formulas(wb)  # R4-30
     wb.save(out)
     return out.getvalue()

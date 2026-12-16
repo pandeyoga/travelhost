@@ -12,6 +12,7 @@ from reportlab.lib.units import mm
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
+from services.xlsx_safe import defuse_formulas
 
 
 def _rp(v):
@@ -196,5 +197,6 @@ def cockpit_xlsx(data: dict) -> bytes:
     autosize(ws7)
 
     out = BytesIO()
+    defuse_formulas(wb)  # R4-30
     wb.save(out)
     return out.getvalue()

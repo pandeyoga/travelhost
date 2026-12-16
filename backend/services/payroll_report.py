@@ -17,6 +17,7 @@ from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, Tabl
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from services.geo import business_month, month_range_wib, wib_month_expr
+from services.xlsx_safe import defuse_formulas
 
 STATUS_LABEL = {"draft": "Draft", "approved": "Disetujui", "paid": "Dibayar"}
 
@@ -202,5 +203,6 @@ def report_xlsx(data: dict, company: dict = None) -> bytes:
                     r["total"], r["ytd"], ", ".join(r["statuses"])])
     autosize(ws); autosize(ws2)
     out = BytesIO()
+    defuse_formulas(wb)  # R4-30
     wb.save(out)
     return out.getvalue()

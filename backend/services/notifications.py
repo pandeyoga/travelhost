@@ -12,6 +12,8 @@ via `dedupe_key` per skenario+hari) — dipanggil scheduler loop & endpoint /sca
 from datetime import datetime, timezone, timedelta
 import calendar
 
+from pymongo.errors import DuplicateKeyError
+
 from core_utils import new_id, now_iso
 from services.crm import OPEN_STAGES
 from services.events import emit
@@ -45,7 +47,10 @@ async def _upsert(db, dedupe_key, base):
         "target_role": None, "target_user_id": None, "booking_id": None, "lead_id": None,
     }
     doc.update(base)
-    await db.notification_tasks.insert_one(doc)
+    try:
+        await db.notification_tasks.insert_one(doc)
+    except DuplicateKeyError:  # R4-20: pemindai paralel — yang lain sudah membuat (dulu scan berhenti)
+        return 0
     return 1
 
 

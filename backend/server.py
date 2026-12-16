@@ -341,6 +341,10 @@ async def _startup():
         await _ix(db.partner_settlements.create_index("subcharter_id", unique=True,
                                                       partialFilterExpression={"subcharter_id": {"$type": "string"}}),
                   "partner_settlements.subcharter_id UNIK")
+        # R4-04: satu bukti transfer MENUNGGU per booking (unggah paralel → satu menang).
+        await _ix(db.payment_proofs.create_index("booking_id", unique=True, name="booking_id_pending_unique",
+                                                 partialFilterExpression={"status": "pending"}),
+                  "payment_proofs.booking_id UNIK (pending)")
     except Exception as exc:  # index opsional; jangan gagalkan boot
         logger.warning("index init skip: %s", exc)
     try:  # B-02: event lama dgn dedupe_key null memblokir event tanpa kunci berikutnya (indeks sparse)

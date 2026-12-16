@@ -18,6 +18,7 @@ from reportlab.platypus import (
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
+from services.xlsx_safe import defuse_formulas
 
 BRAND = colors.HexColor("#007AFF")
 INK = colors.HexColor("#1C1C1E")
@@ -251,6 +252,7 @@ def invoice_xlsx(inv: dict, org: str = COMPANY, items: list = None, kind_label: 
         ws.cell(row=r, column=4, value=int(round(float(val or 0)))).number_format = RP_FMT
     _autosize(ws)
     buf = BytesIO()
+    defuse_formulas(wb)  # R4-30
     wb.save(buf)
     return buf.getvalue()
 
@@ -306,5 +308,6 @@ def report_xlsx(data: dict) -> bytes:
     _autosize(ws4)
 
     buf = BytesIO()
+    defuse_formulas(wb)  # R4-30
     wb.save(buf)
     return buf.getvalue()

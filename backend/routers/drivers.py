@@ -180,6 +180,16 @@ async def delete_driver(driver_id: str, user=Depends(MANAGER)):
     if active:
         raise HTTPException(status_code=400,
                             detail="Driver masih ditugaskan ke booking aktif (pending/hold/confirmed/ongoing)")
+    # R4-27: utang ke sopir (saldo fee / pengajuan pencairan terbuka / payout belum dibayar) dulu jadi
+    # yatim "(sopir terhapus)". Lunasi/tolak dulu, atau nonaktifkan sopir alih-alih menghapus.
+    from routers.driver_fees import _fee_numbers
+    nums = await _fee_numbers(db, driver_id)
+    open_payout = await db.driver_payouts.find_one({"driver_id": driver_id, "status": "approved"},
+                                                   {"_id": 1})
+    if nums["available"] or nums["requested_total"] or open_payout:
+        raise HTTPException(status_code=400, detail=(
+            "Sopir masih punya saldo fee / pengajuan pencairan / payout yang belum selesai — "
+            "selesaikan dulu atau nonaktifkan sopir (status) alih-alih menghapus"))
     before = await db.drivers.find_one({"id": driver_id}, {"_id": 0})
     await db.drivers.delete_one({"id": driver_id})
     await record(db, actor=user, action="delete", entity_type="driver", entity_id=driver_id,

@@ -54,6 +54,23 @@ async def recompute_booking_payment(db, booking_id: str):
     return paid, ps
 
 
+async def refresh_payment_status(db, booking_id: str):
+    """R4-03/R1-01: turunkan payment_status dari paid_amount SAAT INI tanpa menimpa paid_amount.
+
+    paid_amount hanya digerakkan `$inc` atomik (pembayaran, refund). Dulu jalur selesai-trip memanggil
+    recompute Σpayments di tengah pembayaran yang sudah me-reservasi `$inc` tetapi belum menyisipkan
+    catatannya → paid_amount mundur → pembayaran berikutnya lolos guard → lebih bayar.
+    `recompute_booking_payment` tetap ada utk alat rekonsiliasi manual."""
+    b = await db.bookings.find_one({"id": booking_id}, {"_id": 0, "paid_amount": 1, "total_amount": 1})
+    if not b:
+        return None
+    ps = derive_payment_status(money(b.get("paid_amount")), money(b.get("total_amount")))
+    # CAS pada paid: bila pembayaran menyela, jalur pembayaran itu yang menurunkan status terbarunya.
+    await db.bookings.update_one({"id": booking_id, "paid_amount": b.get("paid_amount")},
+                                 {"$set": {"payment_status": ps}})
+    return ps
+
+
 # === Phase 5: agregasi keuangan (profit-loss, AR, invoice numbering) ===
 
 EXPENSE_CATEGORIES = ("bbm", "tol", "uang_jalan", "gaji_driver", "sewa_mitra", "other")

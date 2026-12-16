@@ -22,6 +22,7 @@ from schemas import (
     PickupPointUpdate,
 )
 from services.audit import record
+from services.xlsx_safe import defuse_formulas
 
 router = APIRouter(prefix="/api", tags=["master-data"])
 BOOKINGS = require_section("bookings")
@@ -416,6 +417,7 @@ async def master_export(user=Depends(MASTER)):
             width = max((len(str(c.value or "")) for c in col), default=8)
             sheet.column_dimensions[col[0].column_letter].width = min(width + 3, 42)
     buf = BytesIO()
+    defuse_formulas(wb)  # R4-30
     wb.save(buf)
     buf.seek(0)
     return StreamingResponse(

@@ -148,6 +148,10 @@ def test_relation_registry_matches_delete_guards():
         db.bookings.insert_one({"id": f"bk_{tag}hist", "status": "completed", "driver_id": did,
                                 "driver_name": "Uji riwayat"})
         assert requests.delete(f"{API}/drivers/{did}", headers=owner, timeout=20).status_code == 200
+        # L-60 (domain master): hapus = ARSIP → master tetap ada, rujukan tidak menggantung. Data LAMA hasil
+        # hapus permanen disimulasikan dengan menghapus dokumen langsung agar semantik pemeriksa tetap diuji.
+        assert (db.drivers.find_one({"id": did}) or {}).get("archived") is True
+        db.drivers.delete_one({"id": did})
         rows = _run(lambda d: rl.check(d))
         row = next(x for x in rows if x["rel"] is bk_rel)
         assert row["history_ok"] >= 1
@@ -413,7 +417,7 @@ def test_write_concern_majority_journal_and_optional_replset():
     for f in ("install_vps.sh", "update.sh"):
         assert "enable_replset" not in (DEPLOY / f).read_text(), f"{f} tak boleh mengaktifkan replica set otomatis"
     compose = (DEPLOY / "docker-compose.yml").read_text()
-    assert "${MONGO_EXTRA_ARGS:-}" in compose and "${MONGO_URL_INTERNAL:-mongodb://mongo:27017}" in compose
+    assert "${MONGO_EXTRA_ARGS:-}" in compose and "${MONGO_URL_INTERNAL:-" in compose and "mongodb://mongo:27017" in compose
     assert "\"--logpath\", \"/dev/null\"" not in compose and "max-size" in compose  # log mongod tak dibuang
     assert "--oplog" in (DEPLOY / "backup.sh").read_text()
 

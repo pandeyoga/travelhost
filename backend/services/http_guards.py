@@ -12,6 +12,10 @@ Satu middleware ASGI murni (tanpa BaseHTTPMiddleware → tidak memecah streaming
   body lain `MAX_BODY_BYTES` (bawaan 10 MB).
 * **Header keamanan dasar (S-17)** untuk respons API: `nosniff`, `X-Frame-Options: SAMEORIGIN`,
   `Referrer-Policy`. CSP/HSTS untuk situs ditambahkan di Caddy (`deploy/render_caddyfile.sh`).
+* **Redaksi kredensial di log akses (S-17 ronde 2).** Log akses uvicorn dulu mencatat URL lengkap:
+  `?token=` halaman status/GPS, `sig` media bertanda tangan, `key` webhook OpenWA, token path share/
+  ulasan/chat. Filter `AccessLogRedactor` mengganti nilainya dengan `REDACTED` (regex sama dgn filter
+  log Caddy di `deploy/render_caddyfile.sh`).
 * **Jejak audit yang dulu bolong (S-13)**, tanpa menyentuh router domain lain:
   - `POST /api/bookings` (buat booking ERP) dan `PATCH /api/bookings/{id}` (ganti sopir/rute/catatan)
     dicatat ke `audit_logs` setelah respons 2xx (sebelum/sesudah untuk PATCH);
@@ -51,6 +55,42 @@ _BULK_PII = re.compile(r"^/api/(customers|leads|conversations|bookings|payment-p
                        r"bookings/payment-proofs)/?$")
 _BULK_THROTTLE_SECONDS = 900
 _BULK_SEEN: dict = {}
+
+
+# S-17 ronde 2 — sinkron dgn REDACT_RE di deploy/render_caddyfile.sh.
+_REDACT_RE = re.compile(r"((?:[?&](?:token|t|sig|key|api_key|access_token|hub[.]verify_token)=)"
+                        r"|(?:/(?:chat|reviews?|track|schedule)/))[^&#/?\s\"]+", re.IGNORECASE)
+
+
+def redact_url(value: str) -> str:
+    """Ganti nilai kredensial di URL/path dengan REDACTED (untuk log)."""
+    return _REDACT_RE.sub(r"\1REDACTED", value) if isinstance(value, str) else value
+
+
+class AccessLogRedactor(logging.Filter):
+    """Filter logging: argumen string record (uvicorn.access: client, method, path, versi, status)
+    disaring `redact_url` sebelum diformat."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            if isinstance(record.args, tuple) and record.args:
+                record.args = tuple(redact_url(a) if isinstance(a, str) else a for a in record.args)
+            elif isinstance(record.msg, str):
+                record.msg = redact_url(record.msg)
+        except Exception:  # noqa: BLE001 — filter log tak boleh membuang baris log
+            pass
+        return True
+
+
+def install_log_redaction(names=("uvicorn.access",)) -> None:
+    """Pasang filter redaksi (idempoten). Dipanggil saat modul dimuat (setelah uvicorn mengatur logging)."""
+    for name in names:
+        lg = logging.getLogger(name)
+        if not any(isinstance(f, AccessLogRedactor) for f in lg.filters):
+            lg.addFilter(AccessLogRedactor())
+
+
+install_log_redaction()
 
 
 def body_limit_for(content_type: str) -> int:

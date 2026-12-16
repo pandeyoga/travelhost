@@ -583,13 +583,44 @@ def token_expired(booking: dict, now=None) -> bool:
 
 
 async def ensure_token(db, booking: dict) -> str:
-    """Booking lama (dibuat sebelum fitur ini) belum punya token — buatkan sekali."""
+    """Booking lama (dibuat sebelum fitur ini) belum punya token — buatkan sekali.
+
+    S-12 (ronde 2): `public_token` kini dibuang `safe_doc` dari semua respons. Pemanggil yang memegang
+    dokumen hasil `safe_doc` (tanpa token) dulu akan MENIMPA token lama → tautan WA pelanggan mati.
+    Sekarang token dibaca ulang dari DB dan hanya dibuat bila memang belum ada (atomik, dua pemanggil
+    paralel mendapat token yang sama)."""
     token = booking.get("public_token")
     if token:
         return token
+    cur = await db.bookings.find_one({"id": booking["id"]}, {"_id": 0, "public_token": 1}) or {}
+    if cur.get("public_token"):
+        return cur["public_token"]
+    token = bf.new_public_token()
+    await db.bookings.update_one({"id": booking["id"], "public_token": {"$in": [None, ""]}},
+                                 {"$set": {"public_token": token}})
+    cur = await db.bookings.find_one({"id": booking["id"]}, {"_id": 0, "public_token": 1}) or {}
+    return cur.get("public_token") or token
+
+
+async def rotate_token(db, booking: dict) -> str:
+    """S-12: cabut tautan status lama (mis. terkirim ke nomor salah) → token baru."""
     token = bf.new_public_token()
     await db.bookings.update_one({"id": booking["id"]}, {"$set": {"public_token": token}})
     return token
+
+
+async def admin_link(db, booking: dict) -> dict:
+    """Tautan halaman status untuk ops (pengganti `public_token` mentah di respons ERP)."""
+    from urllib.parse import quote
+    token = await ensure_token(db, booking)
+    code = str(booking.get("code") or "")
+    path = f"/booking/status?code={quote(code)}&token={quote(token)}"
+    exp_ref = parse_iso(booking.get("end_datetime")) or parse_iso(booking.get("start_datetime"))
+    if exp_ref is not None and exp_ref.tzinfo is None:
+        exp_ref = exp_ref.replace(tzinfo=timezone.utc)
+    return {"code": code, "token": token, "path": path, "url": await status_link(db, booking),
+            "expires_at": (exp_ref + timedelta(days=TOKEN_TTL_DAYS_AFTER_END)).isoformat() if exp_ref else None,
+            "expired": token_expired(booking)}
 
 
 async def hold_countdown_seconds(booking: dict) -> int:

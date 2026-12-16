@@ -137,3 +137,48 @@ async def failure_count_db(db, key: str, window: float = 300.0) -> int:
 async def clear_failures_db(db, key: str) -> None:
     """Bersihkan budget kegagalan (dipanggil saat login sukses)."""
     await db.login_failures.delete_many({"key": key})
+
+
+# === S-18 ronde 2: batas laju PUBLIK persisten (Mongo, koleksi `rate_limits` ber-TTL) ===
+# `allow()` di atas in-memory: hilang saat restart/deploy dan tidak berbagi antar-worker → penyerang
+# cukup menunggu restart (atau memukul worker lain) untuk mendapat kuota baru. Endpoint publik sensitif
+# (lookup pesanan, unggah bukti, lead, chat, ulasan) kini memakai penghitung jendela-geser di Mongo:
+# ember tetap per jendela (`$inc` atomik, upsert) + perkiraan geser dari ember sebelumnya
+# (estimasi = n_sebelumnya × sisa_porsi + n_sekarang). DB bermasalah → jatuh ke `allow()` in-memory
+# (fail-open terkendali, dicatat ERROR) agar formulir pelanggan tidak mati karena limiter.
+import logging as _logging_rl
+
+_rl_logger = _logging_rl.getLogger("travel_fleet.ratelimit")
+RATE_COLL = "rate_limits"
+
+
+async def allow_db(db, key: str, limit: int, window: float) -> bool:
+    """True bila `key` masih di bawah `limit` permintaan per `window` detik (persisten, lintas restart)."""
+    from pymongo import ReturnDocument
+    from pymongo.errors import DuplicateKeyError
+    w = max(1, int(window))
+    now = time.time()
+    bucket = int(now // w)
+    frac = (now - bucket * w) / w
+    expire = _dt_rl.fromtimestamp((bucket + 2) * w, tz=_tz_rl.utc)
+    try:
+        for attempt in (0, 1):
+            try:
+                cur = await db[RATE_COLL].find_one_and_update(
+                    {"_id": f"{key}|{w}|{bucket}"},
+                    {"$inc": {"n": 1}, "$setOnInsert": {"key": key, "expire_at": expire}},
+                    upsert=True, return_document=ReturnDocument.AFTER)
+                break
+            except DuplicateKeyError:  # dua upsert pertama bersamaan — ulangi sekali
+                if attempt:
+                    raise
+        prev = await db[RATE_COLL].find_one({"_id": f"{key}|{w}|{bucket - 1}"}, {"n": 1})
+        estimate = int((prev or {}).get("n") or 0) * (1.0 - frac) + int((cur or {}).get("n") or 0)
+        return estimate <= limit
+    except Exception as exc:  # noqa: BLE001
+        _rl_logger.error("rate limit DB gagal (%s) — pakai limiter in-memory: %s", key, exc)
+        return allow(key, limit, window)
+
+
+async def ensure_indexes(db):
+    await db[RATE_COLL].create_index("expire_at", expireAfterSeconds=0)

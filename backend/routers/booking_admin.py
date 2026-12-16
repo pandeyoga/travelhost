@@ -7,6 +7,7 @@ baru milik alur web:
   POST /api/bookings/{id}/proofs/{proof_id}/verify     — sahkan → catat pembayaran
   POST /api/bookings/{id}/proofs/{proof_id}/reject     — tolak + alasan (tamu bisa unggah ulang)
   POST /api/bookings/{id}/approve-hold                 — mode ops_approval: pending → hold + DP
+  GET  /api/bookings/{id}/public-link · POST …/rotate  — tautan status pelanggan utk ops (S-12)
 
 Keputusan penting: verifikasi bukti TIDAK menulis koleksi `payments` sendiri, melainkan
 MEMANGGIL `routers.payments.create_payment` — satu-satunya jalur pembayaran yang sudah
@@ -99,6 +100,33 @@ async def _proof_or_404(db, booking_id: str, proof_id: str):
     if not booking:
         raise HTTPException(status_code=404, detail="Booking tidak ditemukan")
     return proof, booking
+
+
+# S-12 (ronde 2): `public_token` tidak lagi dikirim di daftar/detail booking ERP. Ops yang perlu mengirim ulang
+# tautan status ke pelanggan memintanya di sini (beraudit, owner/ops saja — bukan sopir/marketing).
+@router.get("/bookings/{booking_id}/public-link")
+async def booking_public_link(booking_id: str, user=Depends(MANAGER)):
+    db = get_db()
+    booking = await db.bookings.find_one({"id": booking_id}, {"_id": 0})
+    if not booking:
+        raise HTTPException(status_code=404, detail="Booking tidak ditemukan")
+    link = await bp.admin_link(db, booking)
+    await record(db, actor=user, action="share_link", entity_type="booking", entity_id=booking_id,
+                 summary=f"Ambil tautan status pelanggan {booking.get('code')}")
+    return link
+
+
+@router.post("/bookings/{booking_id}/public-link/rotate")
+async def rotate_booking_public_link(booking_id: str, user=Depends(MANAGER)):
+    """Cabut tautan status lama (mis. terkirim ke nomor yang salah) → tautan baru."""
+    db = get_db()
+    booking = await db.bookings.find_one({"id": booking_id}, {"_id": 0})
+    if not booking:
+        raise HTTPException(status_code=404, detail="Booking tidak ditemukan")
+    booking["public_token"] = await bp.rotate_token(db, booking)
+    await record(db, actor=user, action="update", entity_type="booking", entity_id=booking_id,
+                 summary=f"Cabut & buat ulang tautan status pelanggan {booking.get('code')}")
+    return await bp.admin_link(db, booking)
 
 
 @router.post("/bookings/{booking_id}/proofs/{proof_id}/verify")

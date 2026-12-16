@@ -186,3 +186,26 @@ Matikan WA: set `COMPOSE_PROFILES=` (kosong) di `.env` lalu `docker compose up -
   `MAX_UPLOAD_BODY_BYTES`. Header keamanan (CSP dasar, `X-Frame-Options`, HSTS untuk domain) dipasang Caddy.
 - **Webhook WhatsApp Meta** wajib App Secret (tanda tangan `X-Hub-Signature-256`); verify token acak dibuat
   otomatis saat provider Meta dipilih (lihat ERP › Integrasi API).
+
+### Keamanan ronde 2 (audit 2026-12-16, S-07/S-09/S-13/S-17/S-18)
+- **Jaringan Docker terpisah (S-09).** `mongo` hanya di jaringan `data` (`internal: true`, tanpa internet);
+  `openwa` hanya di jaringan `wa`; `backend` tersambung ke `default` + `data` + `wa`; Caddy/frontend di `default`.
+  Akibatnya sidecar OpenWA (Chromium yang memproses pesan/media dari internet) **tidak bisa lagi menjangkau
+  Mongo**. Nama host (`mongo`, `openwa`, `backend`) & `MONGO_URL` tidak berubah. `update.sh` (`docker compose up -d`)
+  membuat jaringan `travel_data`/`travel_wa` dan memasang ulang container — tanpa sentuh volume data.
+  Cek: `docker compose exec openwa sh -c 'getent hosts mongo || echo TERISOLASI'` → `TERISOLASI`.
+  `restore_test.sh` otomatis memakai jaringan container mongo (`travel_data`).
+- **Log akses tanpa kredensial (S-17).** Caddy (mode domain) memakai `format filter`: `?token=`, `sig`, `key`,
+  `hub.verify_token`, token path `/track|/schedule|/review(s)|/chat/<token>` → `REDACTED` (juga di header
+  `Referer`). `render_caddyfile.sh` memvalidasi hasilnya dengan image `caddy:2`; bila versi caddy terpasang tak
+  mengenal filter, Caddyfile disusun ulang tanpa filter + peringatan (`LOG_REDACT=0` memaksa format lama).
+  Log akses uvicorn disaring dengan aturan yang sama. Log lama `/data/access.log` (volume `caddy_data`) masih
+  berisi token: hapus/rotasi setelah update bila perlu. Traccar: kirim token GPS lewat header `X-Gps-Token`.
+- **Batas laju publik persisten (S-18).** Lookup/unggah bukti/batal/submit pesanan, lead, chat, ulasan dihitung
+  di koleksi `rate_limits` (TTL) — tidak lagi reset saat restart/deploy.
+- **Rantai hash audit (S-13).** Owner: `GET /api/audit-logs/verify` (atau tombol *Verifikasi rantai* di Audit
+  Log). Catat `head.hash` hasil verifikasi secara berkala di luar server (jangkar) — pemegang akses tulis DB
+  bisa menulis ulang seluruh ekor rantai, jangkar luar mendeteksinya.
+- **MFA owner (S-07, default NONAKTIF).** Diaktifkan owner di Pengaturan › Keamanan akun (butuh kunci vault).
+  Kehilangan aplikasi autentikator DAN kode cadangan: `docker compose exec -T backend python /app/deploy/create_owner.py --reset-mfa`
+  (mematikan MFA akun `OWNER_EMAIL`; tercatat di audit).

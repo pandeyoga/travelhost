@@ -24,7 +24,11 @@ except Exception:  # pragma: no cover
 _SALT = "travel-fleet::"
 # S-16: `chat_token` = kredensial pengunjung web-chat (POST /api/public/chat menulis atas namanya) —
 # dulu ikut terkirim ke admin lewat GET /conversations & /customers. `token_hash` = hash sesi (S-07).
-_SENSITIVE = {"password_hash", "_id", "chat_token", "token_hash"}
+# S-12 (ronde 2): `public_token` = kredensial halaman status pelanggan (lihat/unggah bukti/batal) — dulu
+# ikut di GET /api/bookings & detail (juga ke sopir). Tautan untuk ops dibuat lewat
+# GET /api/bookings/{id}/public-link (beraudit). `mfa_*` = rahasia TOTP/kode cadangan owner (S-07).
+_SENSITIVE = {"password_hash", "_id", "chat_token", "token_hash", "public_token",
+              "mfa_secret_enc", "mfa_pending_enc", "mfa_backup_hashes", "mfa_last_step"}
 _BCRYPT_PREFIXES = ("$2a$", "$2b$", "$2y$")
 
 

@@ -34,7 +34,7 @@ from services.crm import auto_assign_agent, log_activity
 from services.events import emit
 from services.identity import normalize_email, normalize_phone
 from services.pricing import compute_quote, get_pricing_rules
-from services.ratelimit import allow, client_ip
+from services.ratelimit import allow, allow_db, client_ip
 
 router = APIRouter(prefix="/api/public", tags=["public"])
 
@@ -43,6 +43,12 @@ router = APIRouter(prefix="/api/public", tags=["public"])
 def _rate_guard(request: Request, bucket: str, limit: int, window: int):
     """Lindungi endpoint publik dari spam (sliding-window per IP)."""
     if not allow(f"{bucket}:{client_ip(request)}", limit, window):
+        raise HTTPException(status_code=429, detail="Terlalu banyak permintaan. Mohon coba lagi sebentar lagi.")
+
+
+async def _rate_guard_db(request: Request, bucket: str, limit: int, window: int):
+    """S-18 ronde 2: sama, tetapi penghitung di Mongo (tahan restart, lintas worker) — endpoint sensitif."""
+    if not await allow_db(get_db(), f"{bucket}:{client_ip(request)}", limit, window):
         raise HTTPException(status_code=429, detail="Terlalu banyak permintaan. Mohon coba lagi sebentar lagi.")
 
 
@@ -303,7 +309,7 @@ async def public_quotation(body: QuotationCreate, request: Request):
     """Form penawaran publik → buat lead (source=website, stage=new) → tampil di CRM.
     Auto-assignment round-robin (least-loaded) + catat aktivitas 'created'.
     A3: rate-limit per IP + honeypot anti-spam (silent drop)."""
-    _rate_guard(request, "quotation", 8, 60)
+    await _rate_guard_db(request, "quotation", 8, 60)
     db = get_db()
     if (body.hp or "").strip():  # bot terdeteksi → diam-diam tolak (tak tulis DB)
         return {"id": new_id("led"), "status": "received",
@@ -350,7 +356,7 @@ async def public_booking_request(body: PublicBookingCreate, request: Request):
     Hasilnya tetap `pending` tanpa armada — harga & unit ditetapkan ops saat menyetujui.
     Rate-limit per IP + honeypot anti-spam tetap berlaku.
     """
-    _rate_guard(request, "public-booking", 6, 60)
+    await _rate_guard_db(request, "public-booking", 6, 60)
     if (body.hp or "").strip():  # bot → silent drop (tak tulis DB)
         return {"status": "received", "message": "Permintaan pesanan diterima. Tim kami akan mengonfirmasi."}
     from services import booking_public as bp
@@ -434,7 +440,7 @@ async def public_trip_estimate(body: TripEstimateRequest, request: Request):
 async def public_chat(body: PublicChatCreate, request: Request):
     """Web-chat publik (tanpa login). Buat/lanjut percakapan kanal 'web' → masuk Inbox agen.
     A3: rate-limit per IP + honeypot anti-spam (silent drop)."""
-    _rate_guard(request, "chat", 20, 60)
+    await _rate_guard_db(request, "chat", 20, 60)
     db = get_db()
     if (body.hp or "").strip():  # bot terdeteksi → balas token throwaway tanpa tulis DB
         return {"token": secrets.token_urlsafe(18), "status": "received"}
@@ -561,7 +567,7 @@ async def public_landing_lead(slug: str, body: LandingLeadCreate, request: Reque
     ketat akan menolak lead SAH dari orang berbeda — itu berarti uang iklan hangus. Pengaman
     utama anti-spam di sini bukan IP, melainkan honeypot + dedup per nomor + persetujuan.
     """
-    _rate_guard(request, "landing-lead", 30, 60)
+    await _rate_guard_db(request, "landing-lead", 30, 60)
     db = get_db()
     page = await db.landing_pages.find_one({"slug": slug, "status": "published"}, {"_id": 0})
     if not page:
@@ -803,7 +809,7 @@ async def public_review_context(token: str, request: Request):
 @router.post("/reviews/{token}")
 async def public_review_submit(token: str, body: dict = Body(...), request: Request = None):
     """Kirim ulasan (rating 1–5 + kutipan) → masuk antrean moderasi CMS, belum tayang."""
-    _rate_guard(request, "review-submit", 10, 300)
+    await _rate_guard_db(request, "review-submit", 10, 300)
     try:
         doc = await review_svc.submit(
             get_db(), token,

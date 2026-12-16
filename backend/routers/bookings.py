@@ -71,7 +71,8 @@ async def list_bookings(status: str = Query(default=None), vehicle_id: str = Que
     # INV-RBAC-05: driver hanya melihat trip miliknya (SSOT docs/05_NAVIGATION_MAP.md §3).
     query = await scope_bookings_query(get_db(), user, query)
     db = get_db()
-    docs = await db.bookings.find(query, {"_id": 0}).sort("start_datetime", -1).skip(skip).to_list(limit)
+    # S-12: `public_token` (kredensial halaman status pelanggan) tidak pernah ikut daftar — juga dibuang safe_doc.
+    docs = await db.bookings.find(query, {"_id": 0, "public_token": 0}).sort("start_datetime", -1).skip(skip).to_list(limit)
     # UI: ikon "Kirim invoice WA" hanya utk booking yang punya invoice (dulu → 404 di klik).
     # Booking batal: hanya bila masih ada tagihan terbuka (denda belum lunas) — selaras
     # POST /bookings/{id}/send-invoice-wa yang memilih tagihan itu.

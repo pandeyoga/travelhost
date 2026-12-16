@@ -117,12 +117,14 @@ for i in $(seq 1 72); do
   [ "$i" = "72" ] && { docker compose logs --tail=80 backend; die "backend tidak sehat"; }
 done
 
-say "Akun owner"
-docker compose exec -T backend python /app/deploy/create_owner.py
+# Seed demo DULU, baru akun owner: seed_data.py mengosongkan `users` & `settings`, jadi dulu akun owner
+# asli yang baru dibuat ikut terhapus dan yang tersisa hanya akun demo (audit E-21).
 if [ "${SEED_DEMO:-false}" = "true" ]; then
   say "Isi data demo"
   docker compose exec -T backend python /app/scripts/seed_data.py
 fi
+say "Akun owner"
+docker compose exec -T backend python /app/deploy/create_owner.py
 
 say "Cron backup harian 02:00"
 CRON_LINE="0 2 * * * bash $DEPLOY_DIR/backup.sh >> /var/log/travel-backup.log 2>&1"

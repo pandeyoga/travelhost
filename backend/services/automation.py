@@ -361,9 +361,19 @@ async def sync_system_rules(db) -> dict:
     defaults = default_rules()
     keys = {r["name"]: f"{r['event_type']}|{r['name']}" for r in defaults}
     mark = await db.settings.find_one({"key": _SYNC_KEY}, {"_id": 0})
-    installed = set(((mark or {}).get("value") or {}).get("installed") or [])
-    if mark is None:
-        installed = {k for n, k in keys.items() if n not in SYNC_ADDED_RULES}
+    val = (mark or {}).get("value") or {}
+    installed = set(val.get("installed") or [])
+    if mark is None or val.get("v") != 2:
+        # E-20 (audit 2026-12-16): versi pertama penanda menganggap SEMUA rule lama "pernah terpasang"
+        # bahkan di instalasi BARU tanpa seed → hanya 4 dari 24 rule yang dipasang (tak ada WA
+        # konfirmasi, tanda terima, pengingat tagihan) dan restart tak pernah menambah. Kini rule lama
+        # hanya dianggap terpasang bila instalasi memang punya rule sistem lama (DB lama/seed demo).
+        legacy = await db.automation_rules.count_documents(
+            {"system": True, "name": {"$nin": list(SYNC_ADDED_RULES)}})
+        if not legacy:
+            installed = set()  # instalasi baru (atau terkena bug penanda v1) → pasang semua
+        elif mark is None:
+            installed = {k for n, k in keys.items() if n not in SYNC_ADDED_RULES}
     added = updated = 0
     for r in defaults:
         cur = await db.automation_rules.find_one({"event_type": r["event_type"], "name": r["name"]}, {"_id": 0})
@@ -385,6 +395,7 @@ async def sync_system_rules(db) -> dict:
         if changed:
             await db.automation_rules.update_one({"id": cur["id"]}, {"$set": {"actions": acts, "updated_at": now_iso()}})
             updated += 1
-    await db.settings.update_one({"key": _SYNC_KEY}, {"$set": {"value": {"installed": sorted(installed)}}}, upsert=True)
+    await db.settings.update_one({"key": _SYNC_KEY}, {"$set": {"value": {"installed": sorted(installed), "v": 2}}},
+                                 upsert=True)
     return {"added": added, "updated": updated}
 

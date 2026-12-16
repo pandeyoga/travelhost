@@ -50,6 +50,8 @@ async def apply_cancel_effects(db, booking: dict, *, ts: str = None,
     if trip_ids:
         await db.trip_shares.update_many({"trip_id": {"$in": trip_ids}, "revoked": {"$ne": True}},
                                          {"$set": {"revoked": True, "revoked_at": ts}})
+    from services.quotations import sync_on_booking_cancel  # L-67: penawaran & lead ikut nasib booking
+    await sync_on_booking_cancel(db, booking, ts=ts)
     return {"invoices_voided": inv.modified_count, "subcharters_cancelled": sc.modified_count,
             "subcharters_live": live}
 

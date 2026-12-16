@@ -463,15 +463,17 @@ class QuotationItemIn(APIModel):
 class QuotationDraftCreate(APIModel):
     """Buat penawaran (QUO-xxxx) — dari lead/customer atau manual.
     Bila `items` kosong → dibangun otomatis dari Pricing Engine (B1)."""
-    lead_id: Optional[str] = None
-    customer_id: Optional[str] = None
-    customer_name: Optional[str] = ""
+    lead_id: Optional[str] = Field(default=None, max_length=64)
+    customer_id: Optional[str] = Field(default=None, max_length=64)
+    customer_name: Optional[str] = Field(default="", max_length=120)  # L-69
     phone: Optional[str] = Field(default="", max_length=24)
     email: Optional[str] = Field(default="", max_length=160)
+    origin: Optional[str] = Field(default="", max_length=160)  # L-37: titik jemput (master pickup_points)
     destination: Optional[str] = Field(default="", max_length=160)
-    trip_date: Optional[str] = None
+    trip_date: Optional[str] = Field(default=None, max_length=40)
     pax: Optional[int] = Field(default=None, ge=0)
-    vehicle_type: Optional[str] = None
+    units: Optional[int] = Field(default=1, ge=1, le=30)  # L-66: jumlah unit armada (>1 = rombongan → grup)
+    vehicle_type: Optional[str] = Field(default=None, max_length=40)
     days: Optional[int] = Field(default=1, ge=0)
     distance_km: Optional[float] = Field(default=0, ge=0)
     items: Optional[List[QuotationItemIn]] = None
@@ -480,66 +482,74 @@ class QuotationDraftCreate(APIModel):
 
 
 class QuotationDraftUpdate(APIModel):
-    customer_name: Optional[str] = None
+    customer_name: Optional[str] = Field(default=None, max_length=120)
     phone: Optional[str] = Field(default=None, max_length=24)
     email: Optional[str] = Field(default=None, max_length=160)
+    origin: Optional[str] = Field(default=None, max_length=160)
     destination: Optional[str] = Field(default=None, max_length=160)
-    trip_date: Optional[str] = None
+    trip_date: Optional[str] = Field(default=None, max_length=40)
     pax: Optional[int] = Field(default=None, ge=0)
+    units: Optional[int] = Field(default=None, ge=1, le=30)
     items: Optional[List[QuotationItemIn]] = None
     notes: Optional[str] = Field(default=None, max_length=2000)
-    valid_until: Optional[str] = None
+    valid_until: Optional[str] = Field(default=None, max_length=40)
 
 
 class QuotationConvert(APIModel):
-    """Konversi penawaran diterima → booking (butuh armada + jadwal)."""
-    vehicle_id: str = Field(min_length=1)
-    driver_id: Optional[str] = None
-    start_datetime: str
-    end_datetime: str
+    """Konversi penawaran diterima → booking (butuh armada + jadwal + titik jemput).
+    L-66: penawaran rombongan (`units` > 1) → isi `vehicle_ids` (satu per unit) → booking multi-unit (grup)."""
+    vehicle_id: Optional[str] = Field(default="", max_length=64)
+    driver_id: Optional[str] = Field(default=None, max_length=64)
+    vehicle_ids: Optional[List[str]] = Field(default=None, max_length=30)
+    driver_ids: Optional[List[Optional[str]]] = Field(default=None, max_length=30)
+    origin: Optional[str] = Field(default=None, max_length=160)       # L-37: titik jemput wajib saat konversi
+    destination: Optional[str] = Field(default=None, max_length=160)  # override destinasi penawaran (master)
+    start_datetime: str = Field(max_length=40)
+    end_datetime: str = Field(max_length=40)
 
 
 # === Phase 4: CRM Internal (pipeline, assignment, activities, broadcast) ===
 class LeadCreate(APIModel):
-    customer_name: str = Field(min_length=1)
+    # L-69/E-58: batas panjang (INV-STR-01) — dulu nama/teks aktivitas tanpa batas.
+    customer_name: str = Field(min_length=1, max_length=120)
     phone: Optional[str] = Field(default="", max_length=24)
     email: Optional[str] = Field(default="", max_length=160)
-    source: Optional[str] = "manual"  # website | whatsapp | manual
+    source: Optional[str] = Field(default="manual", max_length=40)  # website | whatsapp | manual
     destination: Optional[str] = Field(default="", max_length=160)
-    trip_date: Optional[str] = None
+    trip_date: Optional[str] = Field(default=None, max_length=40)
     pax: Optional[int] = Field(default=1, ge=0)
     message: Optional[str] = Field(default="", max_length=4000)
     value: Optional[float] = Field(default=0, ge=0)
-    stage: Optional[str] = "new"
-    assigned_to: Optional[str] = None
+    stage: Optional[str] = Field(default="new", max_length=20)
+    assigned_to: Optional[str] = Field(default=None, max_length=64)
     marketing_consent: Optional[bool] = False  # S-14: persetujuan promosi TERCATAT (tidak diasumsikan)
 
 
 class LeadUpdate(APIModel):
     marketing_consent: Optional[bool] = None  # S-14
-    customer_name: Optional[str] = None
+    customer_name: Optional[str] = Field(default=None, max_length=120)
     phone: Optional[str] = Field(default=None, max_length=24)
     email: Optional[str] = Field(default=None, max_length=160)
     destination: Optional[str] = Field(default=None, max_length=160)
-    trip_date: Optional[str] = None
+    trip_date: Optional[str] = Field(default=None, max_length=40)
     pax: Optional[int] = Field(default=None, ge=0)
     message: Optional[str] = Field(default=None, max_length=4000)
     value: Optional[float] = Field(default=None, ge=0)
-    assigned_to: Optional[str] = None
+    assigned_to: Optional[str] = Field(default=None, max_length=64)
 
 
 class LeadStageUpdate(APIModel):
-    stage: str
-    lost_reason: Optional[str] = ""
+    stage: str = Field(max_length=20)
+    lost_reason: Optional[str] = Field(default="", max_length=400)
 
 
 class LeadAssign(APIModel):
-    assigned_to: Optional[str] = None  # None → auto round-robin
+    assigned_to: Optional[str] = Field(default=None, max_length=64)  # None → auto round-robin
 
 
 class LeadActivityCreate(APIModel):
     type: Optional[str] = Field(default="note", max_length=40)  # note | call
-    text: str = Field(min_length=1)
+    text: str = Field(min_length=1, max_length=4000)
 
 
 class LeadConvert(APIModel):

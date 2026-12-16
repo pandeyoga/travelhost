@@ -25,6 +25,7 @@ from services import booking_flow as bf
 from services import booking_public as bp
 from services import booking_search as bs
 from services.audit import record
+from services.ops_integrity import actor_fields
 from services.availability import (assert_vehicle_bookable, find_conflicts, find_maintenance_conflicts, vehicle_lock)
 from services.events import emit
 from services.pricing import get_dp_percent, get_pricing_rules
@@ -217,7 +218,7 @@ async def approve_hold(booking_id: str, body: ApproveHoldRequest, user=Depends(M
             {"$set": {"status": "hold", "vehicle_id": vehicle_id,
                       "vehicle_name": vehicle.get("name"),
                       "requested_vehicle_type": vehicle.get("type"),
-                      "approved_at": now_iso(), "approved_by": user.get("email") or user.get("id"),
+                      "approved_at": now_iso(), **actor_fields(user, "approved"),  # L-68: user id + nama
                       **price_set, **hold}})
     if not updated:
         raise HTTPException(status_code=400, detail="Status permintaan sudah berubah — muat ulang")

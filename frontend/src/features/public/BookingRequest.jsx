@@ -8,6 +8,7 @@ import SelectField from "@/components/shared/SelectField";
 import { getAttribution } from "@/utils/attribution";
 import { getBookingConfig, newIdempotencyKey, rememberBooking } from "@/services/bookingApi";
 import { trackBeginCheckout, trackLead } from "@/lib/tracking";
+import { wibInputToIso } from "@/lib/wibTime";
 import { useLangValue } from "@/hooks/useLang";
 import { bi } from "@/lib/i18n";
 
@@ -16,11 +17,8 @@ import { bi } from "@/lib/i18n";
 // maupun unitnya, sehingga permintaan masuk dengan tipe yang tak bisa dipenuhi ops dan harga
 // jatuh diam-diam ke tarif default. Satu-satunya sumber kebenaran = armada yang benar-benar ada.
 
-function toIso(localValue) {
-  if (!localValue) return "";
-  const d = new Date(localValue);
-  return Number.isNaN(d.getTime()) ? "" : d.toISOString();
-}
+// L-50: jam yang diketik = WIB (zona operasional), dikirim ber-offset +07:00 — bukan zona perangkat.
+const toIso = wibInputToIso;
 
 export default function BookingRequest() {
   const lang = useLangValue();

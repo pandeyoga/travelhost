@@ -69,14 +69,14 @@ class MaintenanceCreate(APIModel):
     vehicle_id: str = Field(min_length=1)
     type: Optional[str] = Field(default="servis", max_length=40)  # servis | kir | pajak | perbaikan | lainnya
     title: Optional[str] = Field(default="", max_length=200)
-    description: Optional[str] = ""
+    description: Optional[str] = Field(default="", max_length=2000)  # L-69/E-58
     scheduled_date: Optional[str] = None
     start_date: Optional[str] = None  # window mulai (memblok availability)
     end_date: Optional[str] = None    # window selesai
     odometer: Optional[float] = Field(default=0, ge=0)
     cost: Optional[float] = Field(default=0, ge=0)
-    workshop: Optional[str] = ""
-    workshop_id: Optional[str] = None  # E8: ref ke koleksi workshops (master vendor/bengkel)
+    workshop: Optional[str] = Field(default="", max_length=120)
+    workshop_id: Optional[str] = Field(default=None, max_length=64)  # E8: ref ke koleksi workshops (master vendor/bengkel)
     status: Optional[str] = Field(default="scheduled", max_length=32)  # scheduled | in_progress | done | cancelled
     note: Optional[str] = Field(default="", max_length=1000)
 
@@ -84,14 +84,14 @@ class MaintenanceCreate(APIModel):
 class MaintenanceUpdate(APIModel):
     type: Optional[str] = Field(default=None, max_length=40)
     title: Optional[str] = Field(default=None, max_length=200)
-    description: Optional[str] = None
+    description: Optional[str] = Field(default=None, max_length=2000)
     scheduled_date: Optional[str] = None
     start_date: Optional[str] = None
     end_date: Optional[str] = None
     odometer: Optional[float] = Field(default=None, ge=0)
     cost: Optional[float] = Field(default=None, ge=0)
-    workshop: Optional[str] = None
-    workshop_id: Optional[str] = None  # E8: ref ke koleksi workshops
+    workshop: Optional[str] = Field(default=None, max_length=120)
+    workshop_id: Optional[str] = Field(default=None, max_length=64)  # E8: ref ke koleksi workshops
     status: Optional[str] = Field(default=None, max_length=32)
     note: Optional[str] = Field(default=None, max_length=1000)
 

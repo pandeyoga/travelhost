@@ -40,7 +40,7 @@ from services.availability import (
 )
 from services.counters import next_booking_code
 from services.events import emit
-from services.geo import parse_iso
+from services.geo import parse_input_dt, parse_iso
 from services.identity import ensure_customer, normalize_email, normalize_phone
 from services.pricing import dp_amount_for, get_dp_percent, get_pricing_rules, span_days
 from services.refs import (
@@ -133,7 +133,7 @@ async def create_booking(db, payload: dict, *, ip: str = "") -> dict:
     if len(normalize_phone(phone)) < 9:
         raise BookingPublicError("Nomor WhatsApp tidak valid")
 
-    start_dt = parse_iso(payload.get("start_datetime"))
+    start_dt = parse_input_dt(payload.get("start_datetime"))  # L-50: waktu tanpa zona = WIB
     if not start_dt:
         raise BookingPublicError("Format tanggal mulai tidak valid")
     route = None
@@ -141,7 +141,7 @@ async def create_booking(db, payload: dict, *, ip: str = "") -> dict:
         route = await route_or_error(db, payload.get("route_id"))
         end_dt = transfer_window(route, flow, start_dt)
     else:
-        end_dt = parse_iso(payload.get("end_datetime"))
+        end_dt = parse_input_dt(payload.get("end_datetime"))
         if not end_dt:
             raise BookingPublicError("Format tanggal selesai tidak valid")
     if end_dt <= start_dt:
@@ -486,6 +486,7 @@ def _cancel_blocked_reason(status, proof_waiting, paid) -> str:
 
 async def cancel_public(db, booking: dict, reason: str = "") -> dict:
     """Pembatalan oleh pelanggan — hanya selama belum dikonfirmasi (hold/pending)."""
+    from services.ops_integrity import CUSTOMER_ACTOR, cancel_fields
     if booking.get("status") not in ("hold", "pending"):
         raise BookingPublicError("Pesanan ini tidak bisa dibatalkan sendiri. "
                                 "Hubungi kami via WhatsApp untuk bantuan.")
@@ -501,9 +502,8 @@ async def cancel_public(db, booking: dict, reason: str = "") -> dict:
         # CAS paid_amount: pembayaran yang masuk di sela cek di atas membatalkan pembatalan ini.
         {"id": booking["id"], "status": {"$in": ["hold", "pending"]},
          "paid_amount": {"$in": [0, 0.0, None]}},
-        {"$set": {"status": "cancelled", "cancelled_at": now_iso(),
-                  "cancel_reason": str(reason or "Dibatalkan pelanggan")[:240],
-                  "cancelled_by": "pelanggan"}})
+        # L-68: bentuk seragam (`cancellation_reason`, bukan `cancel_reason`; aktor "pelanggan").
+        {"$set": cancel_fields("customer", str(reason or "Dibatalkan pelanggan")[:240], actor=CUSTOMER_ACTOR)})
     if not res:
         raise BookingPublicError("Pesanan sudah berubah status. Muat ulang halaman ini.")
     if booking.get("promo_id"):

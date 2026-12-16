@@ -10,21 +10,12 @@ import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
 import { formatCurrency, formatDateTime } from "@/utils/formatters";
+import { isoToWibInput, wibInputToIso } from "@/lib/wibTime";
 
-function toIso(localValue) {
-  if (!localValue) return "";
-  const d = new Date(localValue);
-  return Number.isNaN(d.getTime()) ? "" : d.toISOString();
-}
-
-// ISO (UTC) -> nilai untuk <input type=datetime-local> (waktu lokal browser).
-function toLocalInput(iso) {
-  if (!iso) return "";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "";
-  const local = new Date(d.getTime() - d.getTimezoneOffset() * 60000);
-  return local.toISOString().slice(0, 16);
-}
+// L-50: form jadwal ulang = jam dinding WIB (zona bisnis), dikirim ber-offset +07:00; isian awal juga WIB
+// (dulu zona browser → laptop ber-zona lain menggeser jam).
+const toIso = wibInputToIso;
+const toLocalInput = isoToWibInput;
 
 export default function BookingRescheduleDialog({ open, onOpenChange, booking, onSaved }) {
   const [vehicles, setVehicles] = useState([]);

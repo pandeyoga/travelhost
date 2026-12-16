@@ -35,7 +35,7 @@ from services.availability import (assert_vehicle_bookable, driver_lock, find_co
 from services.counters import next_booking_code, next_free_code
 from services.events import emit
 from services.finance import derive_payment_status
-from services.geo import parse_iso
+from services.geo import parse_input_dt
 from services.pricing import compute_quote, get_dp_percent, get_pricing_rules, span_days
 
 GROUP_MIN_UNITS, GROUP_MAX_UNITS = 2, 30
@@ -81,7 +81,7 @@ async def _prepare_units(db, units) -> list:
             driver = await db.drivers.find_one({"id": u.driver_id}, {"_id": 0})
             if not driver:
                 raise GroupError(f"{label}: driver tidak ditemukan")
-        s_dt, e_dt = parse_iso(u.start_datetime), parse_iso(u.end_datetime)
+        s_dt, e_dt = parse_input_dt(u.start_datetime), parse_input_dt(u.end_datetime)  # L-50: naif = WIB
         if not s_dt or not e_dt:
             raise GroupError(f"{label}: format tanggal tidak valid")
         if e_dt <= s_dt:
@@ -500,6 +500,7 @@ async def cancel_group(db, gid: str, reason: str, user) -> dict:
     """Batalkan SEMUA unit yang belum berjalan — hanya bila belum ada uang masuk. Grup yang sudah dibayar
     dibatalkan per unit (denda/refund tercatat per unit lewat Batalkan booking)."""
     from services.booking_cancel import apply_cancel_effects
+    from services.ops_integrity import cancel_fields  # L-68: bentuk pembatalan seragam
     from services.trips import release_booking_resources
     async with named_lock(db, f"group:{gid}", "Grup sedang diproses, coba lagi sebentar"):
         g = await group_or_404(db, gid)
@@ -514,8 +515,7 @@ async def cancel_group(db, gid: str, reason: str, user) -> dict:
             won = await db.bookings.find_one_and_update(
                 {"id": k["id"], "status": {"$in": ["pending", "hold", "confirmed"]},
                  "paid_amount": {"$in": [0, 0.0, None]}},
-                {"$set": {"status": "cancelled", "cancelled_at": ts, "cancelled_by": (user or {}).get("id"),
-                          "cancellation_reason": reason or f"Grup {g.get('code')} dibatalkan"}})
+                {"$set": cancel_fields("group", reason or f"Grup {g.get('code')} dibatalkan", user=user, ts=ts)})
             if won:
                 n += 1
                 await release_booking_resources(db, k)
@@ -539,7 +539,7 @@ async def availability_matrix(db, start: str, end: str) -> dict:
     """Semua armada aktif untuk satu periode: tersedia/bentrok/perawatan + estimasi tarif & DP."""
     from services.availability import BLOCKED_VEHICLE_STATUSES
     from services.pricing import dp_amount_for
-    s_dt, e_dt = parse_iso(start), parse_iso(end)
+    s_dt, e_dt = parse_input_dt(start), parse_input_dt(end)  # L-50
     if not s_dt or not e_dt or e_dt <= s_dt:
         raise GroupError("Periode tidak valid (selesai harus setelah mulai)")
     s_iso, e_iso = s_dt.isoformat(), e_dt.isoformat()

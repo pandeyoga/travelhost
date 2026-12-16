@@ -172,7 +172,9 @@ async def release_vehicle(db, vehicle_id, *, odometer=None, exclude_trip_id=None
         return
     if odometer is not None:
         await db.vehicles.update_one({"id": vehicle_id}, {"$max": {"odometer": float(odometer)}})
-    q = {"vehicle_id": vehicle_id, "status": {"$in": _ACTIVE_TRIP_STATUSES}}
+    # L-41/E-31: hanya trip yang SUDAH BERJALAN menahan unit. Dulu trip `standby` (jadwal minggu depan)
+    # ikut dihitung → setelah trip A selesai unit tetap 'on_trip' sampai trip B selesai.
+    q = {"vehicle_id": vehicle_id, "status": {"$in": list(STARTED_TRIP_STATUSES)}}
     if exclude_trip_id:
         q["id"] = {"$ne": exclude_trip_id}
     if exclude_booking_id:
@@ -182,7 +184,23 @@ async def release_vehicle(db, vehicle_id, *, odometer=None, exclude_trip_id=None
                                      {"$set": {"status": "available"}})
 
 
+def _booking_lock(db, booking_id):
+    from services.availability import named_lock
+    return named_lock(db, f"booking:{booking_id}", "Booking sedang diproses permintaan lain, coba lagi sebentar")
+
+
 async def finalize_trip_completion(db, trip: dict, user=None, odometer_end=None, force=False) -> dict:
+    """L-45/R2-14: penyelesaian trip & pembatalan booking diserialkan per booking (kunci `booking:<id>`,
+    juga dipegang Batalkan booking) — dulu checkout ∥ batal bisa menghasilkan trip selesai + fee
+    terkredit untuk booking yang menjadi `cancelled`. Status trip dibaca ulang DI DALAM kunci."""
+    if not trip.get("booking_id"):
+        return await _finalize_trip_completion(db, trip, user, odometer_end, force)
+    async with _booking_lock(db, trip["booking_id"]):
+        fresh = await db.trips.find_one({"id": trip["id"]}, {"_id": 0}) or trip
+        return await _finalize_trip_completion(db, fresh, user, odometer_end, force)
+
+
+async def _finalize_trip_completion(db, trip: dict, user=None, odometer_end=None, force=False) -> dict:
     """Selesaikan trip dengan efek samping LENGKAP & KONSISTEN (satu jalur, anti split-brain):
       1) trip → completed + end_at + distance_km/basis (odometer > OSRM est).
       2) armada dibebaskan → available (kecuali masih ada trip aktif lain pd armada itu);
@@ -281,11 +299,11 @@ async def finalize_trip_completion(db, trip: dict, user=None, odometer_end=None,
     await notify_ops(db, trip, "completed", f"Trip selesai: {await _trip_ref(db, trip)}",
                      f"Jarak {dist or 0:g} km ({basis or 'tanpa odometer'})." if dist else "Trip ditutup.")
 
-    # (4) Driver offline bila tak ada tugas aktif lain.
+    # (4) Driver offline bila tak ada tugas BERJALAN lain (L-41: tugas standby mendatang tak menahan 'online').
     did = trip.get("driver_id")
     if did:
         other_drv = await db.trips.find_one(
-            {"driver_id": did, "id": {"$ne": trip_id}, "status": {"$in": _ACTIVE_TRIP_STATUSES}},
+            {"driver_id": did, "id": {"$ne": trip_id}, "status": {"$in": list(STARTED_TRIP_STATUSES)}},
             {"_id": 0, "id": 1})
         if not other_drv:
             await db.drivers.update_one({"id": did}, {"$set": {"status": "offline"}})
@@ -300,6 +318,16 @@ async def apply_trip_status(db, trip: dict, new_status: str, user=None, extra=No
     """
     if new_status == "completed":
         return await finalize_trip_completion(db, trip, user)
+    if new_status in STARTED_TRIP_STATUSES and trip.get("booking_id"):
+        # L-45: mulai trip ∥ batal booking diserialkan (kunci booking) — dulu batal bisa menang di sela
+        # tulis trip & efek "mulai" → armada 'on_trip' untuk booking batal tanpa trip aktif.
+        async with _booking_lock(db, trip["booking_id"]):
+            fresh = await db.trips.find_one({"id": trip["id"]}, {"_id": 0}) or trip
+            return await _apply_trip_status(db, fresh, new_status, user, extra)
+    return await _apply_trip_status(db, trip, new_status, user, extra)
+
+
+async def _apply_trip_status(db, trip: dict, new_status: str, user=None, extra=None) -> dict:
     cur = trip.get("status")
     if new_status == cur and not extra:
         return safe_doc(trip)
@@ -427,6 +455,19 @@ async def reassign_trip_driver(db, booking: dict, driver: dict, user=None) -> in
     return moved
 
 
+async def unassign_trip_driver(db, booking: dict) -> int:
+    """L-42: "kosongkan sopir" di Booking ikut melepas sopir dari trip yang belum berjalan (dulu trip tetap
+    atas sopir lama → ia tetap melihat & menjalankan tugas, fee masuk ke dia). Trip yang sudah berjalan
+    (menjemput/dalam perjalanan) ditolak — selesaikan atau ganti sopir lewat Dispatch."""
+    trips = await db.trips.find({"booking_id": booking["id"], "status": {"$in": _ACTIVE_TRIP_STATUSES}},
+                                {"_id": 0}).to_list(10)
+    if any(t.get("status") in STARTED_TRIP_STATUSES for t in trips):
+        raise TripStateError("Perjalanan sudah dimulai — sopir tidak bisa dilepas di tengah trip")
+    res = await db.trips.update_many({"id": {"$in": [t["id"] for t in trips]}, "status": "standby"},
+                                     {"$set": {"driver_id": None, "driver_ack_at": None}})
+    return res.modified_count
+
+
 async def apply_geofence(db, trip: dict, lat: float, lng: float, user=None):
     """Evaluasi geofence untuk satu ping lokasi (HP driver & device GPS) → dict hasil / None."""
     from services.geofence import evaluate
@@ -468,15 +509,14 @@ async def release_booking_resources(db, booking):
     (Dipindah dari routers/bookings.py — SSOT pelepasan sumber daya kini satu file dgn
     finalize_trip_completion.)"""
     bkid = booking["id"]
-    active = ["standby", "to_pickup", "on_trip"]
     await db.trips.update_many(
         {"booking_id": bkid, "status": {"$nin": ["completed", "cancelled"]}},
         {"$set": {"status": "cancelled"}})
     await release_vehicle(db, booking.get("vehicle_id"), exclude_booking_id=bkid)
     did = booking.get("driver_id")
     if did:
-        other_drv = await db.trips.find_one(
-            {"driver_id": did, "booking_id": {"$ne": bkid}, "status": {"$in": active}},
+        other_drv = await db.trips.find_one(  # L-41: hanya tugas yang sedang berjalan menahan 'online'
+            {"driver_id": did, "booking_id": {"$ne": bkid}, "status": {"$in": list(STARTED_TRIP_STATUSES)}},
             {"_id": 0, "id": 1})
         if not other_drv:
             await db.drivers.update_one({"id": did}, {"$set": {"status": "offline"}})
@@ -543,3 +583,27 @@ async def _repair_completed(db, trip: dict, user=None) -> None:
             await record(db, actor=user or {}, action="trip_complete", entity_type="booking", entity_id=bkid,
                          summary="Perbaikan: trip sudah selesai → booking completed (penyelesaian sempat terputus)")
     await _credit_driver_fee(db, trip_id, trip)
+
+
+async def refresh_trip_route(db, booking_id: str, *, destination=None, origin=None) -> int:
+    """L-63/R2-11: `trips.dest_*`/`origin_*` = turunan dgn penulis tunggal dari rute booking. Dulu ganti
+    tujuan di booking tidak menyentuh trip → geofence "tiba" & ETA memakai koordinat tujuan LAMA.
+    Trip aktif mendapat nama & koordinat baru (geocode best-effort; gagal → koordinat dikosongkan agar
+    geofence tidak memakai titik basi)."""
+    trips = await db.trips.find({"booking_id": booking_id, "status": {"$in": _ACTIVE_TRIP_STATUSES}},
+                                {"_id": 0, "id": 1}).to_list(10)
+    if not trips or (destination is None and origin is None):
+        return 0
+    from services.geocode import geocode
+    upd = {}
+    if destination is not None:
+        geo = await geocode(db, destination) if destination else None
+        upd.update({"dest_name": destination, "dest_lat": (geo or {}).get("lat"),
+                    "dest_lng": (geo or {}).get("lng"), "dest_display": (geo or {}).get("display_name")})
+    if origin is not None:
+        ogeo = await geocode(db, origin) if origin else None
+        upd.update({"origin_lat": (ogeo or {}).get("lat"), "origin_lng": (ogeo or {}).get("lng")})
+    upd["est_distance_km"] = None  # estimasi rute lama tak berlaku lagi
+    res = await db.trips.update_many({"id": {"$in": [t["id"] for t in trips]},
+                                      "status": {"$in": _ACTIVE_TRIP_STATUSES}}, {"$set": upd})
+    return res.modified_count

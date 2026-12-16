@@ -20,7 +20,7 @@ from services.rbac_scope import can_view_booking, scope_bookings_query
 from services.audit import record
 from services.counters import next_booking_code
 from services.events import emit
-from services.geo import parse_iso
+from services.geo import parse_input_dt
 from services.finance import derive_payment_status
 from services.pricing import compute_quote, dp_amount_for, get_dp_percent, get_pricing_rules, span_days
 from services.refs import destination_or_400, origin_or_400
@@ -150,6 +150,10 @@ async def check_availability(vehicle_id: str = Query(default=None), start: str =
                              user=Depends(BOOKINGS)):
     if not vehicle_id or not start or not end:
         return {"available": None, "conflicts": [], "maintenance": [], "reason": "Lengkapi vehicle_id, start, end"}
+    s_dt, e_dt = parse_input_dt(start), parse_input_dt(end)  # L-50: tafsir sama dgn saat menyimpan
+    if not s_dt or not e_dt:
+        return {"available": None, "conflicts": [], "maintenance": [], "reason": "Format tanggal tidak valid"}
+    start, end = s_dt.isoformat(), e_dt.isoformat()
     conflicts = await find_conflicts(get_db(), vehicle_id, start, end, exclude_id)
     maint = await find_maintenance_conflicts(get_db(), vehicle_id, start, end)
     return {"available": len(conflicts) == 0 and len(maint) == 0,
@@ -177,8 +181,9 @@ async def create_booking(body: BookingCreate, user=Depends(MANAGER)):
     # INV-REF-02 (RC-E): destinasi & titik jemput WAJIB dari master — bukan teks bebas.
     destination = await destination_or_400(db, body.destination)
     origin = await origin_or_400(db, body.origin)
-    start_dt = parse_iso(body.start_datetime)
-    end_dt = parse_iso(body.end_datetime)
+    # L-50: waktu tanpa zona = jam dinding WIB (eksplisit), bukan UTC diam-diam.
+    start_dt = parse_input_dt(body.start_datetime)
+    end_dt = parse_input_dt(body.end_datetime)
     if not start_dt or not end_dt:
         raise HTTPException(status_code=400, detail="Format tanggal tidak valid")
     if end_dt <= start_dt:
@@ -241,7 +246,7 @@ async def create_booking(body: BookingCreate, user=Depends(MANAGER)):
     # (tanpa transaksi) → pakai mutex per-armada (booking_locks) supaya bagian kritis serial.
     # R4-09/E-24: sopir juga dikunci (urutan tetap: armada → sopir) & dicek ulang DI DALAM kunci —
     # dulu cek sopir hanya di luar kunci armada: 2 booking paralel (armada beda, sopir sama) lolos.
-    async with vehicle_lock(db, body.vehicle_id), \
+    async with vehicle_lock(db, body.vehicle_id) as vlock, \
             (driver_lock(db, body.driver_id) if body.driver_id else nullcontext()):
         conflicts = await find_conflicts(db, body.vehicle_id, start_iso, end_iso)
         if conflicts:
@@ -255,6 +260,7 @@ async def create_booking(body: BookingCreate, user=Depends(MANAGER)):
             dconf = await find_driver_conflicts(db, body.driver_id, start_iso, end_iso)
             if dconf:
                 raise HTTPException(status_code=400, detail=f"Driver bentrok dengan booking aktif: {dconf[0].get('code')}")
+        await vlock.verify()  # L-46: kunci masih milik kita (token pagar) sebelum tulis reservasi
         await db.bookings.insert_one(doc)
     # Hold belum 'confirmed' → jangan emit booking.confirmed (WA konfirmasi menyusul saat DP masuk).
     if status == "confirmed":
@@ -305,6 +311,7 @@ async def update_booking(booking_id: str, body: BookingUpdate, user=Depends(MANA
     booking = await db.bookings.find_one({"id": booking_id}, {"_id": 0})
     if not booking:
         raise HTTPException(status_code=404, detail="Booking tidak ditemukan")
+    closed = booking.get("status") in ("cancelled", "completed")
     updates = {}
     if body.notes is not None:
         updates["notes"] = body.notes
@@ -314,43 +321,49 @@ async def update_booking(booking_id: str, body: BookingUpdate, user=Depends(MANA
         updates["destination"] = await destination_or_400(db, body.destination)
     if body.origin is not None and body.origin != booking.get("origin"):
         updates["origin"] = await origin_or_400(db, body.origin)
-    if body.driver_id is not None:
-        if body.driver_id:
-            driver = await db.drivers.find_one({"id": body.driver_id}, {"_id": 0})
+    route = {k: updates[k] for k in ("destination", "origin") if k in updates}
+    if closed and route:  # riwayat & dokumen yang sudah terbit tidak ditulis ulang
+        raise HTTPException(status_code=400, detail="Booking selesai/dibatalkan — rute tidak bisa diubah")
+    new_driver = (body.driver_id or None) if body.driver_id is not None else booking.get("driver_id")
+    if body.driver_id is not None and new_driver != (booking.get("driver_id") or None):
+        # L-42/E-32: sopir booking & trip SATU penugasan. Dulu booking selesai/batal boleh ganti sopir
+        # (trip & fee tetap atas sopir lama) dan "kosongkan sopir" tak menyentuh trip (sopir lama tetap
+        # menjalankan tugas).
+        if closed:
+            raise HTTPException(status_code=400, detail=(
+                "Booking selesai/dibatalkan — sopir tidak bisa diganti (trip & fee sopir sudah tercatat)"))
+        if new_driver:
+            driver = await db.drivers.find_one({"id": new_driver}, {"_id": 0})
             if not driver:
                 raise HTTPException(status_code=400, detail="Driver tidak ditemukan")
-            # RC-07 + RC-16 (dimensi driver): cegah 1 sopir di-assign ke 2 booking aktif yang
-            # waktunya tumpang-tindih. Celah lama: PATCH ini MELEWATI validasi bentrok driver
-            # yang dijaga ketat di create/approve/reschedule/dispatch-assign. Selain itu cek-lalu-tulis
-            # kini di-serialkan per-sopir (driver_lock) agar atomik (anti-TOCTOU).
-            if booking.get("status") not in ("cancelled", "completed") and body.driver_id != booking.get("driver_id"):
-                async with driver_lock(db, body.driver_id):
-                    dconf = await find_driver_conflicts(
-                        db, body.driver_id, booking.get("start_datetime"),
-                        booking.get("end_datetime"), exclude_booking_id=booking_id)
-                    if dconf:
-                        raise HTTPException(
-                            status_code=400,
-                            detail=f"Driver bentrok dengan booking aktif: {dconf[0].get('code')}")
-                    # Trip yang belum selesai IKUT pindah ke sopir baru (dulu hanya booking).
-                    from services.trips import reassign_trip_driver
-                    await reassign_trip_driver(db, booking, driver, user)
-                    updates["driver_id"] = body.driver_id
-                    updates["driver_name"] = driver.get("name")
-                    await db.bookings.update_one({"id": booking_id}, {"$set": updates})
-                doc = await db.bookings.find_one({"id": booking_id}, {"_id": 0})
-                return safe_doc(doc)
-            updates["driver_id"] = body.driver_id
-            updates["driver_name"] = driver.get("name")
+            # RC-07 + RC-16 (dimensi driver): cek-lalu-tulis diserialkan per-sopir (driver_lock).
+            async with driver_lock(db, new_driver):
+                dconf = await find_driver_conflicts(
+                    db, new_driver, booking.get("start_datetime"),
+                    booking.get("end_datetime"), exclude_booking_id=booking_id)
+                if dconf:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Driver bentrok dengan booking aktif: {dconf[0].get('code')}")
+                # Trip yang belum selesai IKUT pindah ke sopir baru (dulu hanya booking).
+                from services.trips import reassign_trip_driver
+                await reassign_trip_driver(db, booking, driver, user)
+                res = await db.bookings.update_one(
+                    {"id": booking_id, "status": {"$nin": ["cancelled", "completed"]}},
+                    {"$set": {**updates, "driver_id": new_driver, "driver_name": driver.get("name")}})
+                if not res.matched_count:
+                    raise HTTPException(status_code=409, detail="Status booking baru saja berubah — muat ulang")
+                updates = {}
         else:
-            updates["driver_id"] = None
-            updates["driver_name"] = None
+            from services.trips import unassign_trip_driver
+            await unassign_trip_driver(db, booking)
+            updates.update({"driver_id": None, "driver_name": None})
     if updates:
         await db.bookings.update_one({"id": booking_id}, {"$set": updates})
+    if route:  # L-63: nama & koordinat tujuan trip aktif ikut rute booking
+        from services.trips import refresh_trip_route
+        await refresh_trip_route(db, booking_id, destination=route.get("destination"), origin=route.get("origin"))
     doc = await db.bookings.find_one({"id": booking_id}, {"_id": 0})
-    if "total_amount" in updates:  # R4-28: pendapatan trip ikut total booking
-        from services.trips import sync_trip_revenue
-        await sync_trip_revenue(db, doc)
     return safe_doc(doc)
 
 
@@ -393,9 +406,12 @@ async def confirm_booking(booking_id: str, user=Depends(MANAGER)):
     if not booking.get("vehicle_id") or money(booking.get("total_amount")) <= 0:
         raise HTTPException(status_code=400, detail=(
             "Booking belum punya armada/harga — gunakan Setujui (pilih armada & harga) dulu"))
+    assert_vehicle_bookable(await db.vehicles.find_one({"id": booking.get("vehicle_id")}, {"_id": 0}) or {})
     # RC-16 (anti-TOCTOU): cek-bentrok + set-status harus serial per armada — dua booking
     # BERBEDA utk armada sama bisa dikonfirmasi paralel (status pending tak saling memblok).
-    async with vehicle_lock(db, booking.get("vehicle_id")):
+    # L-39: sopir ikut dikunci (armada → sopir) bila booking sudah bersopir.
+    async with vehicle_lock(db, booking.get("vehicle_id")), \
+            (driver_lock(db, booking["driver_id"]) if booking.get("driver_id") else nullcontext()):
         conflicts = await find_conflicts(db, booking.get("vehicle_id"), booking.get("start_datetime"),
                                          booking.get("end_datetime"), exclude_id=booking_id)
         if conflicts:
@@ -429,9 +445,18 @@ async def _release_booking_resources(db, booking):
 @router.post("/bookings/{booking_id}/cancel")
 async def cancel_booking(booking_id: str, body: Optional[CancelBooking] = None, user=Depends(MANAGER)):
     """E21: batalkan booking + simpan kebijakan denda/refund MANUAL (ops isi nominal).
-    Body opsional; bila kosong → cancel tanpa denda/refund (kompat perilaku lama)."""
+    Body opsional; bila kosong → cancel tanpa denda/refund (kompat perilaku lama).
+    L-45: diserialkan per booking dgn penyelesaian/mulai trip (kunci `booking:<id>`)."""
+    from services.trips import _booking_lock
     db = get_db()
-    booking = await db.bookings.find_one({"id": booking_id}, {"_id": 0})
+    if not await db.bookings.find_one({"id": booking_id}, {"_id": 1}):
+        raise HTTPException(status_code=404, detail="Booking tidak ditemukan")
+    async with _booking_lock(db, booking_id):
+        return await _cancel_booking(db, booking_id, body, user)
+
+
+async def _cancel_booking(db, booking_id: str, body, user):
+    booking = await db.bookings.find_one({"id": booking_id}, {"_id": 0})  # dibaca ulang DI DALAM kunci
     if not booking:
         raise HTTPException(status_code=404, detail="Booking tidak ditemukan")
     # State-machine guard: booking SELESAI tidak boleh dibatalkan (mencegah completed→cancelled
@@ -475,30 +500,29 @@ async def cancel_booking(booking_id: str, body: Optional[CancelBooking] = None, 
     if await bf.pending_proof(db, booking_id):
         raise HTTPException(status_code=400, detail="Ada bukti transfer DP yang menunggu verifikasi — "
                             "verifikasi (catat pembayarannya) atau tolak buktinya dulu sebelum membatalkan")
-    # Set status + simpan snapshot kebijakan pembatalan.
-    # (Perbaikan: pakai now_iso() kanonik — tz-aware UTC. Sebelumnya `datetime.utcnow().isoformat()`
-    #  menghasilkan timestamp NAIVE (tanpa +00:00) DAN menimpa/shadow fungsi now_iso di scope ini.)
-    ts = now_iso()
+    # Set status + simpan snapshot kebijakan pembatalan (L-68: bentuk seragam semua jalur batal).
+    from services.ops_integrity import cancel_fields
     cancel_meta = {
-        "status": "cancelled",
-        "cancellation_reason": reason,
+        **cancel_fields("admin", reason, user=user),
+        "cancellation_reason": reason,  # alasan admin boleh kosong (kompat perilaku lama)
         "cancellation_fee": cfee,
         "refund_amount": refund,
-        "cancelled_at": ts,
-        "cancelled_by": (user or {}).get("id"),
         "paid_at_cancel": paid,  # L-14: dasar status invoice denda saat pembukuan dilanjutkan
     }
     # CAS: hanya SATU permintaan cancel yang menang transisi → refund/denda diposting sekali
     # (dulu dua cancel paralel sama-sama lolos cek "sudah cancelled" lalu sama-sama refund).
     # R4-01: CAS juga pada `paid_amount` yang divalidasi — pembayaran yang masuk di sela validasi
     # (bayar ∥ batal) dulu membuat booking batal DENGAN uang tanpa refund/denda tercatat.
+    # L-45: `ongoing` (trip baru saja dimulai di sela validasi) tidak boleh dibatalkan.
     won = await db.bookings.find_one_and_update(
-        {"id": booking_id, "status": {"$nin": ["cancelled", "completed"]},
+        {"id": booking_id, "status": {"$nin": ["cancelled", "completed", "ongoing"]},
          "paid_amount": booking.get("paid_amount")}, {"$set": cancel_meta})
     if not won:
         cur = await db.bookings.find_one({"id": booking_id}, {"_id": 0}) or {}
         if cur.get("status") == "completed":
             raise HTTPException(status_code=400, detail="Booking sudah selesai — tidak bisa dibatalkan")
+        if cur.get("status") == "ongoing":
+            raise HTTPException(status_code=400, detail="Perjalanan baru saja dimulai — selesaikan trip dulu")
         if cur.get("status") != "cancelled":
             raise HTTPException(status_code=409, detail=(
                 "Ada pembayaran baru masuk saat membatalkan — muat ulang lalu tentukan refund/denda lagi"))
@@ -543,21 +567,31 @@ async def reschedule_booking(booking_id: str, body: BookingReschedule, user=Depe
         raise HTTPException(status_code=404, detail="Booking tidak ditemukan")
     if booking.get("status") in ("cancelled", "completed"):
         raise HTTPException(status_code=400, detail="Booking selesai/dibatalkan tidak bisa dijadwalkan ulang")
-    start_dt = parse_iso(body.start_datetime)
-    end_dt = parse_iso(body.end_datetime)
+    start_dt = parse_input_dt(body.start_datetime)  # L-50: tanpa zona = WIB
+    end_dt = parse_input_dt(body.end_datetime)
     if not start_dt or not end_dt:
         raise HTTPException(status_code=400, detail="Format tanggal tidak valid")
     if end_dt <= start_dt:
         raise HTTPException(status_code=400, detail="Tanggal selesai harus setelah tanggal mulai")
     start_iso, end_iso = start_dt.isoformat(), end_dt.isoformat()
     vehicle_id = body.vehicle_id or booking.get("vehicle_id")
+    if booking.get("status") == "ongoing":
+        # L-42/E-32: perjalanan sudah berjalan — hanya PERPANJANGAN/pemendekan tanggal selesai yang sah.
+        # Dulu jam mulai & armada booking bisa digeser sementara trip yang berjalan tetap unit/jam lama.
+        same_start = parse_input_dt(booking.get("start_datetime")) == start_dt
+        if not same_start or vehicle_id != booking.get("vehicle_id"):
+            raise HTTPException(status_code=400, detail=(
+                "Perjalanan sedang berlangsung — hanya tanggal selesai yang bisa diubah (perpanjangan); "
+                "armada & jam mulai tetap"))
     vehicle = await db.vehicles.find_one({"id": vehicle_id}, {"_id": 0})
     if not vehicle:
         raise HTTPException(status_code=400, detail="Armada tidak ditemukan")
     if vehicle_id != booking.get("vehicle_id"):
         assert_vehicle_bookable(vehicle)  # R2-06 (unit baru saja; unit lama tetap boleh digeser)
     # RC-16 (anti-TOCTOU): re-cek + update jadwal harus serial per armada tujuan.
-    async with vehicle_lock(db, vehicle_id):
+    # L-39: sopir booking ikut dikunci (armada → sopir) — jadwal baru bisa menabrak tugas lain sopir itu.
+    async with vehicle_lock(db, vehicle_id), \
+            (driver_lock(db, booking["driver_id"]) if booking.get("driver_id") else nullcontext()):
         conflicts = await find_conflicts(db, vehicle_id, start_iso, end_iso, exclude_id=booking_id)
         if conflicts:
             codes = ", ".join(c.get("code", c.get("id")) for c in conflicts)

@@ -15,10 +15,12 @@ from services.audit import record
 from services.geo import window_bounds
 from services.refs import must_exist
 from services.availability import (
+    BLOCKED_VEHICLE_STATUSES,
     MAINT_BLOCKING_STATUSES,
     find_conflicts,
     vehicle_lock,
 )
+from services.ops_integrity import biz_dates_or_400
 from services.maintenance import (
     MAINT_STATUSES,
     MAINT_TYPES,
@@ -57,10 +59,20 @@ async def _restore_vehicle_if_free(db, vehicle_id, exclude_id=None):
         q["id"] = {"$ne": exclude_id}
     if await db.maintenance_records.find_one(q, {"_id": 0, "id": 1}):
         return False
-    veh = await db.vehicles.find_one({"id": vehicle_id}, {"_id": 0, "status": 1})
-    if veh and veh.get("status") == "maintenance":
-        await db.vehicles.update_one({"id": vehicle_id}, {"$set": {"status": "available"}})
+    # L-41/R2-06: status operasional DITURUNKAN — unit yang tripnya sedang berjalan kembali 'on_trip'
+    # (dulu selalu 'available' walau masih di jalan). Hanya dari 'maintenance' (lifecycle tak disentuh).
+    from services.trips import STARTED_TRIP_STATUSES
+    busy = await db.trips.find_one({"vehicle_id": vehicle_id, "status": {"$in": list(STARTED_TRIP_STATUSES)}},
+                                   {"_id": 0, "id": 1})
+    await db.vehicles.update_one({"id": vehicle_id, "status": "maintenance"},
+                                 {"$set": {"status": "on_trip" if busy else "available"}})
     return True
+
+
+async def _mark_in_maintenance(db, vehicle_id):
+    """L-41: perawatan berjalan → 'maintenance', KECUALI unit nonaktif/terjual (lifecycle master tak ditimpa)."""
+    await db.vehicles.update_one({"id": vehicle_id, "status": {"$nin": list(BLOCKED_VEHICLE_STATUSES)}},
+                                 {"$set": {"status": "maintenance"}})
 
 
 def _blocking_window(status, start_date, end_date) -> bool:
@@ -163,6 +175,7 @@ async def preventive_schedule(vehicle_id: str, user=Depends(MANAGER)):
 async def create_maintenance(body: MaintenanceCreate, user=Depends(MANAGER)):
     db = get_db()
     veh = await _vehicle_or_400(db, body.vehicle_id)
+    biz_dates_or_400(scheduled_date=body.scheduled_date, start_date=body.start_date, end_date=body.end_date)  # L-49
     mtype = body.type if body.type in MAINT_TYPES else "lainnya"
     if body.type and body.type not in MAINT_TYPES:
         # E10: izinkan jenis service custom yang aktif (key terdaftar di service_types)
@@ -198,7 +211,7 @@ async def create_maintenance(body: MaintenanceCreate, user=Depends(MANAGER)):
         await db.maintenance_records.insert_one(doc)
     # Bila window in_progress aktif → tandai armada 'maintenance'.
     if status == "in_progress":
-        await db.vehicles.update_one({"id": body.vehicle_id}, {"$set": {"status": "maintenance"}})
+        await _mark_in_maintenance(db, body.vehicle_id)
     await record(db, actor=user, action="create", entity_type="maintenance", entity_id=doc["id"],
                  after=doc, summary=f"Tambah perawatan {doc.get('title')} ({veh.get('name')})")
     return safe_doc(doc)
@@ -221,6 +234,12 @@ async def update_maintenance(maintenance_id: str, body: MaintenanceUpdate, user=
     if not rec:
         raise HTTPException(status_code=404, detail="Catatan perawatan tidak ditemukan")
     updates = {k: v for k, v in body.model_dump(exclude_unset=True).items() if v is not None}
+    biz_dates_or_400(**{k: updates.get(k) for k in ("scheduled_date", "start_date", "end_date")})  # L-49
+    if "workshop_id" in updates:  # L-69/E-58: dulu PATCH menerima bengkel hantu (create sudah dijaga)
+        updates["workshop_id"] = await must_exist(db, "workshops", updates["workshop_id"])
+        if updates["workshop_id"] and not (updates.get("workshop") or "").strip():
+            w = await db.workshops.find_one({"id": updates["workshop_id"]}, {"_id": 0, "name": 1})
+            updates["workshop"] = (w or {}).get("name", "")
     if "type" in updates and updates["type"] not in MAINT_TYPES:
         updates["type"] = "lainnya"
     if "status" in updates and updates["status"] not in MAINT_STATUSES:
@@ -253,7 +272,7 @@ async def update_maintenance(maintenance_id: str, body: MaintenanceUpdate, user=
     doc = await db.maintenance_records.find_one({"id": maintenance_id}, {"_id": 0})
     # Sinkronkan status armada bila window berubah.
     if doc.get("status") == "in_progress":
-        await db.vehicles.update_one({"id": doc["vehicle_id"]}, {"$set": {"status": "maintenance"}})
+        await _mark_in_maintenance(db, doc["vehicle_id"])
     elif doc.get("status") in ("done", "cancelled"):
         await _restore_vehicle_if_free(db, doc["vehicle_id"], exclude_id=maintenance_id)
     await record(db, actor=user, action="update", entity_type="maintenance", entity_id=maintenance_id,
@@ -298,8 +317,18 @@ async def complete_maintenance(maintenance_id: str, body: MaintenanceComplete, u
     veh_updates = {}
     if rec.get("type") == "servis":
         veh_updates["last_service_date"] = completed_at
+        # L-44/B-21: titik nol interval km ikut servis ini — dulu `last_service_odometer` tak pernah
+        # diperbarui sehingga preventif langsung "overdue" sesaat setelah diservis. Odometer servis =
+        # isian form, atau odometer armada saat ini, atau odometer di catatan perawatan.
+        cur = await db.vehicles.find_one({"id": rec["vehicle_id"]}, {"_id": 0, "odometer": 1}) or {}
+        odo = body.odometer if body.odometer is not None else (cur.get("odometer") if cur.get("odometer") is not None
+                                                               else rec.get("odometer"))
         if body.odometer is not None:
             veh_updates["odometer"] = float(body.odometer)
+        if odo is not None:
+            veh_updates["last_service_odometer"] = float(odo)
+        if body.odometer is not None:  # riwayat servis mencatat km saat diservis
+            await db.maintenance_records.update_one({"id": maintenance_id}, {"$set": {"odometer": float(body.odometer)}})
     if veh_updates:
         await db.vehicles.update_one({"id": rec["vehicle_id"]}, {"$set": veh_updates})
     doc = await db.maintenance_records.find_one({"id": maintenance_id}, {"_id": 0})

@@ -5,6 +5,7 @@ import { formatCurrency } from "@/utils/formatters";
 import { SERVICE_DAILY, SERVICE_TRANSFER } from "@/services/bookingApi";
 import { useLangValue } from "@/hooks/useLang";
 import { bi } from "@/lib/i18n";
+import { isoToWibInput } from "@/lib/wibTime";
 
 // BookingSearchForm — langkah 1 wizard: pilih layanan + detail perjalanan.
 //
@@ -14,14 +15,12 @@ import { bi } from "@/lib/i18n";
 // pesanannya.
 const ICONS = { [SERVICE_DAILY]: Bus, [SERVICE_TRANSFER]: Plane };
 
-function toLocalInput(date) {
-  const pad = (n) => String(n).padStart(2, "0");
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
-}
+// L-50: isian jadwal = jam dinding WIB (zona operasional), apa pun zona perangkat pengunjung.
+const toLocalInput = (date) => isoToWibInput(date.toISOString());
 
 export function defaultSearchState(config) {
   const start = new Date(Date.now() + Math.max(config?.min_lead_hours || 4, 4) * 3600 * 1000 + 3600 * 1000);
-  start.setMinutes(0, 0, 0);
+  start.setUTCMinutes(0, 0, 0);
   const end = new Date(start.getTime() + 2 * 86400 * 1000);
   return {
     service: (config?.services || [{}])[0]?.value || SERVICE_DAILY,

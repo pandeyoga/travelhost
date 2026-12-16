@@ -15,6 +15,7 @@ E0/G2: status booking 'ongoing' kini NYATA:
 Sinkron: Dashboard `_ACTIVE` & guard hapus driver memakai {confirmed, ongoing}.
 """
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from pymongo.errors import DuplicateKeyError
 
 import os
 import uuid
@@ -111,7 +112,15 @@ async def checkin(body: CheckinRequest, user=Depends(WORKSPACE)):
                 "distance_km": 0.0, "dest_name": booking.get("destination"),
                 "dest_lat": None, "dest_lng": None, "created_at": now_iso(),
             }
-            await db.trips.insert_one(trip)
+            try:  # L-43: unik parsial trip AKTIF per booking — check-in ∥ assign dispatch = satu trip
+                await db.trips.insert_one(trip)
+            except DuplicateKeyError:
+                trip = await db.trips.find_one({"booking_id": booking["id"],
+                                                "status": {"$in": list(_ACTIVE_TRIP_STATUSES)}}, {"_id": 0})
+                if not trip:
+                    raise HTTPException(status_code=409, detail="Trip booking ini baru saja berubah — muat ulang")
+                if not is_manager and trip.get("driver_id") != my_id:
+                    raise HTTPException(status_code=403, detail="Trip ini bukan tugas Anda")
         elif not is_manager and trip.get("driver_id") != my_id:
             raise HTTPException(status_code=403, detail="Trip ini bukan tugas Anda")
     else:

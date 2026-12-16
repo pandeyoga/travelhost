@@ -19,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from pymongo.errors import DuplicateKeyError
 
 from core_utils import money, new_id, now_iso, safe_doc
 from db import get_db
@@ -26,8 +27,8 @@ from dependencies import require_section
 from schemas import AssignTripRequest
 from services import availability
 from services.booking_search import BLOCKED_VEHICLE_STATUS
-from services.trips import (apply_trip_status, assert_trip_state, mark_trip_arrived,
-                            release_vehicle, save_pod)
+from services.trips import (STARTED_TRIP_STATUSES, _booking_lock, apply_trip_status, assert_trip_state,
+                            mark_trip_arrived, release_vehicle, save_pod)
 from services.audit import record
 from services.events import emit
 from services.geo import BUSINESS_TZ, business_date
@@ -183,7 +184,6 @@ async def assign_trip(booking_id: str, body: AssignTripRequest, user=Depends(DIS
         raise HTTPException(status_code=404, detail="Armada tidak ditemukan")
     if veh.get("status") in BLOCKED_VEHICLE_STATUS:
         raise HTTPException(status_code=400, detail=f"Armada {veh.get('name')} berstatus '{veh.get('status')}' — tidak bisa di-assign")
-    prev_vehicle_id = bk.get("vehicle_id")  # utk bebaskan unit lama bila re-assign ganti armada
     # Geocode tujuan (perbaiki G1) — best effort, di LUAR lock (I/O jaringan; jangan tahan mutex)
     geo = await geocode(db, bk.get("destination"))
     # E9: estimasi jarak rute (OSRM) origin->dest sebagai fallback distance_km — best effort
@@ -200,7 +200,26 @@ async def assign_trip(booking_id: str, body: AssignTripRequest, user=Depends(DIS
     # (Celah lama: assign tak dibungkus vehicle_lock → 2 assign paralel ke armada+waktu sama
     #  bisa sama-sama lolos find_conflicts lalu sama-sama menulis → double-book.)
     # R4-09: sopir ikut dikunci (armada → sopir) — dispatch paralel dulu memberi 1 sopir 2 trip bertumpuk.
-    async with availability.vehicle_lock(db, body.vehicle_id), availability.driver_lock(db, body.driver_id):
+    # L-45/L-43: urutan kunci booking → armada → sopir; status booking & trip dibaca ulang DI DALAM kunci
+    # (dulu dicek sebelum kunci → batal bersamaan meninggalkan trip standby utk booking batal; dua assign
+    # paralel beda armada membuat dua trip untuk satu booking).
+    async with _booking_lock(db, booking_id), \
+            availability.vehicle_lock(db, body.vehicle_id) as vlock, availability.driver_lock(db, body.driver_id):
+        bk = await db.bookings.find_one({"id": booking_id}, {"_id": 0}) or {}
+        if bk.get("status") not in DISPATCHABLE:
+            raise HTTPException(status_code=400, detail="Booking sudah berubah status (batal/selesai) — muat ulang")
+        prev_vehicle_id = bk.get("vehicle_id")  # utk bebaskan unit lama bila re-assign ganti armada
+        trip = await _trip_for(db, booking_id)
+        if trip and trip.get("status") == "completed":
+            raise HTTPException(status_code=400, detail=(
+                "Trip booking ini sudah selesai — tutup bookingnya (Selesaikan), bukan menugaskan ulang"))
+        if trip and trip.get("status") in STARTED_TRIP_STATUSES:
+            # L-42/E-32: trip yang SUDAH berjalan tidak diganti diam-diam (dulu sopir/armada trip on_trip
+            # ditimpa tanpa penjaga → booking & trip berbeda, fee ke sopir yang salah).
+            if trip.get("vehicle_id") and trip.get("vehicle_id") != veh["id"]:
+                raise HTTPException(status_code=400, detail="Perjalanan sudah dimulai — armada tidak bisa diganti")
+            if trip.get("status") == "on_trip" and trip.get("driver_id") and trip.get("driver_id") != drv["id"]:
+                raise HTTPException(status_code=400, detail="Perjalanan sedang berlangsung — sopir tidak bisa diganti")
         # INV-4: cek bentrok armada (kecuali booking ini sendiri)
         conflicts = await availability.find_conflicts(
             db, body.vehicle_id, bk.get("start_datetime"), bk.get("end_datetime"), exclude_id=booking_id)
@@ -218,13 +237,15 @@ async def assign_trip(booking_id: str, body: AssignTripRequest, user=Depends(DIS
         if dconf:
             raise HTTPException(status_code=400,
                                 detail=f"Driver {drv.get('name')} bentrok dengan booking {dconf[0].get('code')}")
-        # Update booking (driver+unit+nama snapshot)
-        await db.bookings.update_one({"id": booking_id}, {"$set": {
+        await vlock.verify()  # L-46: kunci masih milik kita sebelum tulis penugasan
+        # Update booking (driver+unit+nama snapshot) — CAS status (L-45)
+        res = await db.bookings.update_one({"id": booking_id, "status": {"$in": list(DISPATCHABLE)}}, {"$set": {
             "driver_id": drv["id"], "driver_name": drv.get("name"),
             "vehicle_id": veh["id"], "vehicle_name": veh.get("name"),
         }})
+        if not res.matched_count:
+            raise HTTPException(status_code=409, detail="Status booking baru saja berubah — muat ulang")
         # Upsert trip terjadwal (standby) dgn koordinat tujuan
-        trip = await _trip_for(db, booking_id)
         trip_set = {
             "vehicle_id": veh["id"], "driver_id": drv["id"],
             "dest_name": bk.get("destination"),
@@ -249,18 +270,27 @@ async def assign_trip(booking_id: str, body: AssignTripRequest, user=Depends(DIS
             else:
                 trip_set.update({"driver_fee_rate": None, "driver_fee_days": None,
                                  "driver_fee_total": None})
-        if trip:
-            await db.trips.update_one({"id": trip["id"]}, {"$set": trip_set})
-            trip_id = trip["id"]
-        else:
+        if trip and trip.get("status") == "cancelled":
+            trip = None  # trip lama yang dibatalkan tidak dihidupkan lagi — buat trip pengganti
+        if not trip:
             trip_doc = {
                 "id": new_id("trp"), "booking_id": booking_id, "status": "standby",
                 "start_at": None, "end_at": None,
                 "revenue": money(bk.get("total_amount", 0)), "profit": None,
                 "distance_km": 0.0, "created_at": now_iso(), **trip_set,
             }
-            await db.trips.insert_one(trip_doc)
-            trip_id = trip_doc["id"]
+            try:  # L-43: unik parsial trip AKTIF per booking (check-in sopir paralel membuat trip sendiri)
+                await db.trips.insert_one(trip_doc)
+            except DuplicateKeyError:
+                trip = await db.trips.find_one({"booking_id": booking_id,
+                                                "status": {"$in": ["standby", "to_pickup", "on_trip"]}}, {"_id": 0})
+                if not trip:
+                    raise HTTPException(status_code=409, detail="Trip booking ini baru saja berubah — muat ulang")
+            else:
+                trip_id = trip_doc["id"]
+        if trip:
+            await db.trips.update_one({"id": trip["id"]}, {"$set": trip_set})
+            trip_id = trip["id"]
         # Armada BARU dianggap 'on_trip' saat sopir berangkat (services.trips._on_trip_started),
         # bukan saat di-assign — dulu unit utk trip bulan depan tampak sibuk sejak sekarang.
         # Re-assign ganti armada: bebaskan unit LAMA bila tak dipakai TRIP aktif lain

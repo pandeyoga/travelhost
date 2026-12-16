@@ -204,6 +204,9 @@ async def update_customer(customer_id: str, body: CustomerUpdate, user=Depends(C
         except DuplicateKeyError:
             # ID-RACE: nomor ter-normalisasi bentrok dgn customer lain (index unik-parsial).
             raise HTTPException(status_code=409, detail="Nomor telepon sudah dipakai customer lain")
+    if updates.get("name") and updates["name"] != before.get("name"):  # L-63: pesanan aktif ikut nama baru
+        from services.ops_integrity import refresh_active_snapshot
+        await refresh_active_snapshot(db, "customer_id", customer_id, "customer_name", updates["name"])
     doc = await db.customers.find_one({"id": customer_id}, {"_id": 0})
     await record(db, actor=user, action="update", entity_type="customer", entity_id=customer_id,
                  before=before, after=doc, summary=f"Ubah customer {doc.get('name')}")

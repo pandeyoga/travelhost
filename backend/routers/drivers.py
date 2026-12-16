@@ -175,6 +175,9 @@ async def update_driver(driver_id: str, body: DriverUpdate, user=Depends(MANAGER
             await db.drivers.update_one({"id": driver_id}, {"$set": updates})
         except DuplicateKeyError:  # S-10: indeks unik drivers.user_id
             raise HTTPException(status_code=400, detail="Akun ini sudah terpaut ke driver lain") from None
+    if updates.get("name") and updates["name"] != before.get("name"):  # L-63: pesanan aktif ikut nama baru
+        from services.ops_integrity import refresh_active_snapshot
+        await refresh_active_snapshot(db, "driver_id", driver_id, "driver_name", updates["name"])
     doc = await db.drivers.find_one({"id": driver_id}, {"_id": 0})
     await record(db, actor=user, action="update", entity_type="driver", entity_id=driver_id,
                  before=before, after=doc, summary=f"Ubah driver {doc.get('name')}")

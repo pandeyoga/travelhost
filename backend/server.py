@@ -389,6 +389,8 @@ async def _startup():
                   "payment_proofs.booking_id UNIK (pending)")
         from services import integrity_monitor as _integ
         await _ix(_integ.ensure_indexes(db), "integrity_runs.created_at")  # L-80
+        from services import ops_integrity as _ops  # L-43 trip aktif unik per booking; L-71 kode rute kosong
+        await _ix(_ops.ensure_indexes(db), "ops_integrity.ensure_indexes")
     except Exception as exc:  # index opsional; jangan gagalkan boot
         logger.warning("index init skip: %s", exc)
     # L-79: fase "post" — migrasi sesudah indeks + sinkronisasi tiap boot yang kini TERCATAT

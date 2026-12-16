@@ -117,7 +117,17 @@ async def checkin(body: CheckinRequest, user=Depends(WORKSPACE)):
     # SSOT transisi: tolak trip/booking yg sudah selesai/batal; armada dipakai (kecuali
     # perawatan/nonaktif/terjual); driver online. Trip yg sudah berjalan tidak dimundurkan.
     target = trip.get("status") if trip.get("status") == "on_trip" else "to_pickup"
-    extra = {"odometer_start": float(body.odometer_start)} if body.odometer_start is not None else None
+    extra = None
+    if body.odometer_start is not None:
+        # B-08/E-23: odometer awal dulu tak dicek → angka diturunkan untuk menggelembungkan km (uang
+        # jalan/km). Awal ≥ odometer armada; sekali tulis (trip yg sudah punya odometer awal tak ditimpa).
+        veh = await db.vehicles.find_one({"id": trip.get("vehicle_id")}, {"_id": 0, "odometer": 1}) or {}
+        if float(body.odometer_start) < float(veh.get("odometer") or 0):
+            raise HTTPException(status_code=400, detail=(
+                f"Odometer awal {float(body.odometer_start):,.0f} km lebih kecil dari odometer armada "
+                f"{float(veh.get('odometer') or 0):,.0f} km").replace(",", "."))
+        if trip.get("odometer_start") is None:
+            extra = {"odometer_start": float(body.odometer_start)}
     # Booking → 'ongoing' + WA "sopir menjemput" + notifikasi ops ada di SSOT apply_trip_status.
     return await apply_trip_status(db, trip, target, user, extra=extra)
 

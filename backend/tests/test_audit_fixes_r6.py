@@ -241,3 +241,43 @@ def test_business_numbers_are_unique_in_database_and_skip_taken():
         assert asyncio.run(gen()) != taken
     finally:
         db.bookings.delete_one({"id": "bk_r6taken"})
+
+
+def test_remaining_cancellation_fee_can_be_paid():
+    """E-08/B-12: denda yang kurang ditagihkan lewat invoice denda, tetapi pembayarannya dulu ditolak
+    ('Booking dibatalkan — pembayaran ditolak')."""
+    import random
+    db = _db()
+    owner = _login("owner@demo.local")
+    vehs = requests.get(f"{API}/vehicles", headers=owner, timeout=20).json()
+    cust = requests.get(f"{API}/customers", headers=owner, timeout=20).json()[0]
+    day = random.randint(1, 27)
+    bk = None
+    for v in vehs:
+        r = requests.post(f"{API}/bookings", headers=owner, timeout=20, json={
+            "customer_id": cust["id"], "vehicle_id": v["id"], "base_price": 1000000,
+            "start_datetime": f"2034-02-{day:02d}T01:00:00+00:00", "end_datetime": f"2034-02-{day:02d}T11:00:00+00:00"})
+        if r.ok:
+            bk = r.json()
+            break
+    assert bk, "tak ada armada kosong"
+    try:
+        assert requests.post(f"{API}/payments", headers=owner, timeout=20,
+                             json={"booking_id": bk["id"], "amount": 100000, "type": "dp"}).status_code == 200
+        r = requests.post(f"{API}/bookings/{bk['id']}/cancel", headers=owner, timeout=20,
+                          json={"reason": "uji", "cancellation_fee": 300000, "refund_amount": 0})
+        assert r.status_code == 200, r.text
+        fee = db.invoices.find_one({"booking_id": bk["id"], "type": "cancellation_fee"})
+        assert fee and fee["status"] == "partial"
+        pay = lambda body: requests.post(f"{API}/payments", headers=owner, timeout=20,  # noqa: E731
+                                         json={"booking_id": bk["id"], **body})
+        assert pay({"amount": 50000, "type": "settlement"}).status_code == 400      # bukan denda
+        assert pay({"amount": 250000, "type": "penalty"}).status_code == 400        # melebihi sisa
+        assert pay({"amount": 200000, "type": "penalty"}).status_code == 200
+        assert db.invoices.find_one({"id": fee["id"]})["status"] == "paid"
+        assert pay({"amount": 1000, "type": "penalty"}).status_code == 400          # sudah lunas
+    finally:
+        db.bookings.delete_one({"id": bk["id"]})
+        for c in ("payments", "invoices", "trips", "notification_tasks"):
+            db[c].delete_many({"booking_id": bk["id"]})
+        db.events.delete_many({"ref_id": bk["id"]})

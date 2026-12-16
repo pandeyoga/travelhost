@@ -37,9 +37,6 @@ async def create_payment(body: PaymentCreate, user=Depends(FIN)):
     booking = await db.bookings.find_one({"id": body.booking_id}, {"_id": 0})
     if not booking:
         raise HTTPException(status_code=400, detail="Booking tidak ditemukan")
-    # RC-05: pembayaran DILARANG untuk booking yang dibatalkan.
-    if booking.get("status") == "cancelled":
-        raise HTTPException(status_code=400, detail="Booking dibatalkan — pembayaran ditolak")
     amount = money(body.amount)  # RC-11: rupiah integer (bebas drift float)
     if amount <= 0:
         raise HTTPException(status_code=400, detail="Nominal pembayaran harus lebih dari 0")
@@ -52,6 +49,18 @@ async def create_payment(body: PaymentCreate, user=Depends(FIN)):
         # A2-03: "refund" lewat endpoint ini dulu MENAMBAH terbayar & pendapatan. Pengembalian dana
         # dicatat lewat pembatalan booking (payment negatif idempoten, services.booking_cancel).
         raise HTTPException(status_code=400, detail="Pengembalian dana dicatat lewat Batalkan booking, bukan sebagai pembayaran masuk")
+    # RC-05: booking batal hanya menerima pelunasan SISA DENDA pembatalan (E-08/B-12: dulu denda yang
+    # kurang ditagihkan ke pelanggan lewat invoice denda tetapi pembayarannya tak bisa dicatat).
+    fee_remaining = None
+    if booking.get("status") == "cancelled":
+        from services.documents import OPEN_STATUS, invoice_paid_portion
+        fee_inv = await db.invoices.find_one({"booking_id": body.booking_id, "type": "cancellation_fee",
+                                              "status": {"$in": list(OPEN_STATUS)}}, {"_id": 0})
+        if ptype != "penalty" or not fee_inv:
+            raise HTTPException(status_code=400, detail="Booking dibatalkan — hanya sisa denda pembatalan yang bisa dibayar")
+        fee_remaining = money(fee_inv.get("amount") or 0) - invoice_paid_portion(fee_inv, booking.get("paid_amount") or 0)
+        if amount > fee_remaining:
+            raise HTTPException(status_code=400, detail=f"Melebihi sisa denda (sisa Rp {max(fee_remaining, 0):,})".replace(",", "."))
     # IDEMPOTENCY (anti double-submit / retry jaringan / klik-ganda): bila client mengirim
     # idempotency_key & pembayaran dgn key itu SUDAH ada → replay (kembalikan yg lama, TANPA
     # menambah paid_amount / membuat catatan ganda). Tanpa ini, retry menggandakan pembayaran.
@@ -64,18 +73,18 @@ async def create_payment(body: PaymentCreate, user=Depends(FIN)):
     # find_one_and_update dgn guard $expr: paid_amount + amount <= total_amount (+toleransi).
     # MongoDB menjamin atomicity level-dokumen → request paralel di-serialize, tak bisa overpay.
     # AFTER: kembalikan dokumen SETELAH $inc agar paid_amount hasil reservasi terbaca.
+    guard = {
+        "id": body.booking_id,
+        "status": {"$ne": "cancelled"},
+        "$expr": {"$lte": [
+            {"$add": [{"$ifNull": ["$paid_amount", 0]}, amount]},
+            {"$add": [{"$ifNull": ["$total_amount", 0]}, 0.01]},
+        ]},
+    }
+    if fee_remaining is not None:  # booking batal: CAS pada terbayar yang dibaca (sisa denda dihitung darinya)
+        guard = {"id": body.booking_id, "status": "cancelled", "paid_amount": booking.get("paid_amount")}
     guarded = await db.bookings.find_one_and_update(
-        {
-            "id": body.booking_id,
-            "status": {"$ne": "cancelled"},
-            "$expr": {"$lte": [
-                {"$add": [{"$ifNull": ["$paid_amount", 0]}, amount]},
-                {"$add": [{"$ifNull": ["$total_amount", 0]}, 0.01]},
-            ]},
-        },
-        {"$inc": {"paid_amount": amount}},
-        return_document=ReturnDocument.AFTER,
-    )
+        guard, {"$inc": {"paid_amount": amount}}, return_document=ReturnDocument.AFTER)
     if not guarded:
         # Guard gagal → melebihi sisa (atau status berubah di tengah balapan).
         paid_now = await sum_payments(db, body.booking_id)
@@ -126,9 +135,12 @@ async def create_payment(body: PaymentCreate, user=Depends(FIN)):
         # label manusiawi utk WA (dulu "(settlement)"/"(dp)" mentah) + sisa tagihan
         "type_label": {"dp": "DP", "settlement": "pelunasan", "penalty": "denda",
                        "refund": "pengembalian"}.get(doc["type"], doc["type"]),
-        "outstanding": float(max(total - new_paid, 0)),
-        "outstanding_note": "Pembayaran Anda sudah lunas." if new_paid >= total > 0 else
-        f"Sisa tagihan Rp {max(total - new_paid, 0):,}.".replace(",", "."),
+        "outstanding": float(max(total - new_paid, 0)) if fee_remaining is None else float(fee_remaining - amount),
+        "outstanding_note": (("Denda pembatalan sudah lunas." if fee_remaining - amount <= 0 else
+                              f"Sisa denda Rp {fee_remaining - amount:,}.".replace(",", "."))
+                             if fee_remaining is not None else
+                             "Pembayaran Anda sudah lunas." if new_paid >= total > 0 else
+                             f"Sisa tagihan Rp {max(total - new_paid, 0):,}.".replace(",", ".")),
     }, source="payments", ref_type="booking", ref_id=body.booking_id,
         dedupe_key=f"payment.recorded:{doc['id']}")
     # E18: DP-gate — bila booking 'hold' & DP tercukupi → promote ke 'confirmed' (idempotent via

@@ -40,7 +40,7 @@ def _with_next(inv: dict) -> dict:
 @router.get("/invoices")
 async def list_invoices(status: str = Query(default=None), kind: str = Query(default=None), booking_id: str = Query(default=None),
                         limit: int = Query(default=300, le=1000), skip: int = Query(default=0, ge=0), user=Depends(FIN)):
-    query = {}
+    query = {"archived": {"$ne": True}}  # invoice terhapus = arsip (E-13), tak tampil di daftar
     if status:
         query["status"] = status
     if kind:
@@ -322,9 +322,14 @@ async def delete_invoice(invoice_id: str, user=Depends(FIN)):
     inv = await _get(db, invoice_id)
     if inv.get("status") not in ("draft", "void"):
         raise HTTPException(status_code=400, detail="Hanya invoice draft/batal yang bisa dihapus — ubah status ke Batal dulu")
-    await db.invoices.delete_one({"id": invoice_id})
+    # E-13 (retensi dokumen, UU KUP — konfirmasi konsultan): invoice bernomor TIDAK dihapus permanen —
+    # dulu hapus = nomor bolong tanpa jejak. Kini diarsipkan (void + archived), hilang dari daftar,
+    # tetap ada untuk audit/pemeriksaan & nomornya tidak dipakai ulang.
+    await db.invoices.update_one({"id": invoice_id, "status": inv.get("status")}, {"$set": {
+        "status": "void", "archived": True, "archived_at": now_iso(), "archived_by": user.get("id"),
+        "void_reason": inv.get("void_reason") or "Dihapus dari daftar"}})
     await record(db, actor=user, action="delete", entity_type="invoice", entity_id=invoice_id, before=inv,
-                 summary=f"Hapus invoice {inv.get('number')}")
+                 summary=f"Arsipkan (hapus dari daftar) invoice {inv.get('number')}")
     return {"ok": True}
 
 

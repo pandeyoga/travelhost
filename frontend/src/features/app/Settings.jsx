@@ -13,6 +13,7 @@ import BookingFlowPanel from "@/components/app/BookingFlowPanel";
 import TransferRoutesPanel from "@/components/app/TransferRoutesPanel";
 import WhatsAppSettings from "@/components/app/WhatsAppSettings";
 import PrivacyGovernancePanel from "@/components/app/PrivacyGovernancePanel";
+import AccountMfaPanel from "@/components/app/AccountMfaPanel";
 import UnitRatesPanel from "@/components/app/UnitRatesPanel";
 import { VEHICLE_TYPES } from "@/lib/vehicleTypes";
 
@@ -212,6 +213,7 @@ export default function Settings() {
       <AutomationSettings />
       <WhatsAppSettings />
       <PrivacyGovernancePanel />
+      <AccountMfaPanel />
     </div>
   );
 }

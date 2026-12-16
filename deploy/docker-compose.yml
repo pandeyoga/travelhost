@@ -18,6 +18,10 @@ services:
       MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:-}
     volumes:
       - mongo_data:/data/db
+    # S-09 ronde 2: Mongo HANYA di jaringan `data` (internal, tanpa internet) — sidecar OpenWA (Chromium yang
+    # memproses pesan/media dari internet), Caddy, dan frontend tidak bisa menjangkaunya lagi.
+    networks:
+      - data
     healthcheck:
       test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
       interval: 10s
@@ -64,6 +68,12 @@ services:
       OWNER_NAME: ${OWNER_NAME:-Pemilik}
     volumes:
       - uploads:/app/backend/uploads
+    # S-09 ronde 2: backend = satu-satunya jembatan: `default` (Caddy + internet keluar), `data` (Mongo),
+    # `wa` (sidecar OpenWA). Nama host `mongo`/`openwa`/`backend` tetap sama → MONGO_URL & OPENWA_* tak berubah.
+    networks:
+      - default
+      - data
+      - wa
     expose:
       - "8001"
     healthcheck:
@@ -98,6 +108,9 @@ services:
       OPENWA_EXTRA_ARGS: ${OPENWA_EXTRA_ARGS:-}
     volumes:
       - openwa_data:/data
+    # S-09 ronde 2: hanya jaringan `wa` (backend + internet utk WhatsApp Web) — TIDAK ke Mongo.
+    networks:
+      - wa
     shm_size: "1gb"
     expose:
       - "8033"
@@ -120,6 +133,15 @@ services:
       - ./Caddyfile.generated:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
+
+# S-09 ronde 2 (audit 2026-12-16): pemisahan jaringan. `default` = Caddy/frontend/backend (tetap ada, nama
+# lama `travel_default`); `data` internal (tanpa rute internet) = Mongo ↔ backend (+ mongo sementara
+# deploy/restore_test.sh yang ikut jaringan container mongo); `wa` = OpenWA ↔ backend.
+networks:
+  default:
+  data:
+    internal: true
+  wa:
 
 volumes:
   mongo_data:

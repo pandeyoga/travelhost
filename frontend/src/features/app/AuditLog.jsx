@@ -1,5 +1,7 @@
 import { useMemo, useState } from "react";
-import { ShieldCheck, Search } from "lucide-react";
+import { ShieldCheck, Search, Link2, Loader2 } from "lucide-react";
+import { toast } from "sonner";
+import apiClient from "@/services/apiClient";
 import { useResource } from "@/hooks/useResource";
 import DataTable from "@/components/shared/DataTable";
 import { LoadingState, EmptyState, ErrorState } from "@/components/shared/DataStates";
@@ -11,6 +13,39 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 const ACTION_LABEL = { create: "Tambah", update: "Ubah", delete: "Hapus", confirm: "Konfirmasi", cancel: "Batal", complete: "Selesai" };
 const ACTION_TONE = { create: "success", update: "info", delete: "danger", confirm: "success", cancel: "danger", complete: "info" };
 const ENTITY_LABEL = { vehicle: "Armada", driver: "Driver", customer: "Customer", payment: "Pembayaran", expense: "Pengeluaran", invoice: "Invoice", settings: "Pengaturan", booking: "Booking" };
+
+// S-13: verifikasi rantai hash audit (owner). Mendeteksi entri yang diubah/dihapus/disisipkan langsung di DB.
+function ChainCheck() {
+  const [res, setRes] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const run = async () => {
+    setBusy(true);
+    try {
+      const r = await apiClient.get("/audit-logs/verify");
+      setRes(r.data);
+    } catch (e) {
+      toast.error(e?.response?.data?.detail || "Gagal memverifikasi rantai audit");
+    } finally { setBusy(false); }
+  };
+  return (
+    <div className="section-card" data-testid="auditlog-chain">
+      <div className="section-body flex flex-wrap items-center gap-3">
+        <button className="secondary-button" onClick={run} disabled={busy} data-testid="auditlog-chain-verify">
+          {busy ? <Loader2 size={14} className="animate-spin" /> : <Link2 size={14} />} Verifikasi rantai
+        </button>
+        {res ? (
+          <span className={`text-[12.5px] ${res.ok ? "text-[#1B7F3B]" : "text-[#C62828]"}`} data-testid="auditlog-chain-result">
+            {res.ok ? "UTUH" : "RUSAK"} — {res.checked} entri diperiksa, {res.breaks_total} masalah
+            {res.unchained_after_start ? `, ${res.unchained_after_start} entri tanpa rantai` : ""}
+            {res.breaks?.length ? ` (pertama: seq ${res.breaks[0].seq} — ${res.breaks[0].detail})` : ""}
+            {res.head ? <span className="ml-1 font-mono text-[11px] text-[#6B6B73]">ujung #{res.head.seq} {String(res.head.hash).slice(0, 16)}…</span> : null}
+            {res.write_failures_total ? ` · ${res.write_failures_total} kali gagal tulis audit` : ""}
+          </span>
+        ) : <span className="text-[12px] text-[#6B6B73]">Periksa apakah ada entri audit yang diubah, dihapus, atau disisipkan langsung di database.</span>}
+      </div>
+    </div>
+  );
+}
 
 export default function AuditLog() {
   const [entityType, setEntityType] = useState("all");
@@ -71,6 +106,7 @@ export default function AuditLog() {
 
   return (
     <div data-testid="auditlog-page" className="space-y-4">
+      <ChainCheck />
       {loading ? (
         <LoadingState testId="auditlog-loading" />
       ) : error ? (

@@ -3,16 +3,35 @@
 GET /api/audit-logs — daftar jejak audit (terbaru dulu). Akses section 'audit'
 (owner-only). Append-only: TIDAK ada endpoint tulis/ubah/hapus via API.
 Filter: entity_type, action, q (cari di summary/aktor/entity), limit, skip.
+
+GET /api/audit-logs/verify — S-13 ronde 2: periksa rantai hash (owner). Baca-saja; hasil pemeriksaan
+sendiri dicatat sebagai entri audit `verify` (siapa memeriksa & hasilnya).
 """
 import re
 from fastapi import APIRouter, Depends, Query
 
 from core_utils import safe_doc
 from db import get_db
-from dependencies import require_section
+from dependencies import require_role, require_section
+from services import audit as audit_svc
 
 router = APIRouter(prefix="/api", tags=["audit_logs"])
 AUDIT = require_section("audit")
+OWNER = require_role("owner")
+
+
+@router.get("/audit-logs/verify")
+async def verify_audit_chain(from_seq: int = Query(default=1, ge=1),
+                             limit: int = Query(default=200000, ge=1, le=500000),
+                             user=Depends(OWNER)):
+    db = get_db()
+    res = await audit_svc.verify_chain(db, from_seq=from_seq, limit=limit)
+    await audit_svc.record(db, actor=user, action="verify", entity_type="audit_chain",
+                           entity_id=str((res.get("head") or {}).get("seq") or ""),
+                           summary=(f"Verifikasi rantai audit: {'UTUH' if res['ok'] else 'RUSAK'} — "
+                                    f"{res['checked']} entri, {res['breaks_total']} masalah, "
+                                    f"{res['unchained_after_start']} tanpa rantai"))
+    return safe_doc(res)
 
 
 @router.get("/audit-logs")

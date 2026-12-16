@@ -50,10 +50,12 @@ export async function lookupBooking({ code, phone }) {
   return data;
 }
 
+// S-17: token status dikirim lewat header `X-Status-Token` (bukan `?token=`) agar tidak tercatat di log
+// akses server/proxy. Backend tetap menerima `?token=` untuk tautan & klien lama.
+const statusHeaders = (token) => ({ headers: { "X-Status-Token": token || "" } });
+
 export async function getBookingStatus(code, token) {
-  const { data } = await apiClient.get(`/public/booking/${encodeURIComponent(code)}`, {
-    params: { token },
-  });
+  const { data } = await apiClient.get(`/public/booking/${encodeURIComponent(code)}`, statusHeaders(token));
   return data;
 }
 
@@ -78,7 +80,7 @@ export async function lookupGroup({ code, phone }) {
 }
 
 export async function getGroupStatus(code, token) {
-  const { data } = await apiClient.get(`/public/booking/group/${encodeURIComponent(code)}`, { params: { token } });
+  const { data } = await apiClient.get(`/public/booking/group/${encodeURIComponent(code)}`, statusHeaders(token));
   return data;
 }
 

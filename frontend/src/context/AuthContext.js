@@ -36,8 +36,9 @@ export function AuthProvider({ children }) {
     };
   }, [token]);
 
-  const login = useCallback(async (email, password) => {
-    const res = await apiClient.post("/auth/login", { email, password });
+  // S-07: `otp` = kode MFA owner (bila MFA aktif). Tanpa otp → 401 detail.code "mfa_required".
+  const login = useCallback(async (email, password, otp) => {
+    const res = await apiClient.post("/auth/login", otp ? { email, password, otp } : { email, password });
     const { token: t, user: u } = res.data;
     localStorage.setItem(TOKEN_KEY, t);
     setAuthToken(t);

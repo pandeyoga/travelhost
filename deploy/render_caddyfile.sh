@@ -35,6 +35,28 @@ COMMON=$(cat <<'EOT'
 	}
 EOT
 )
+# S-17 ronde 2: log akses TIDAK boleh menyimpan kredensial di URL. Token halaman status (`?token=`),
+# tanda tangan media (`sig`), kunci webhook (`key`, `hub.verify_token`), token path share/ulasan/chat
+# (/track/<t>, /schedule/<t>, /review(s)/<t>, /chat/<t>) diganti REDACTED — juga di header Referer
+# (halaman status memanggil API dgn Referer berisi token). LOG_REDACT=0 = format log lama (tanpa filter).
+REDACT_RE='((?:[?&](?:token|t|sig|key|api_key|access_token|hub[.]verify_token)=)|(?:/(?:chat|reviews?|track|schedule)/))[^&#/?]+'
+if [ "${LOG_REDACT:-1}" = "1" ]; then
+  LOG_FORMAT=$(cat <<EOT
+		format filter {
+			wrap json
+			fields {
+				request>uri regexp "$REDACT_RE" "\${1}REDACTED"
+				request>headers>Referer regexp "$REDACT_RE" "\${1}REDACTED"
+				request>headers>X-Status-Token delete
+				request>headers>X-Gps-Token delete
+			}
+		}
+EOT
+)
+else
+  LOG_FORMAT=""
+fi
+
 # Domain (HTTPS, sendiri atau lewat proxy depan): HSTS 1 tahun (tanpa includeSubDomains/preload agar
 # subdomain lain yang belum HTTPS tidak ikut terkunci).
 COMMON_TLS="$COMMON
@@ -105,6 +127,7 @@ EOF
 			roll_size 20mb
 			roll_keep 5
 		}
+$LOG_FORMAT
 	}
 }
 EOF
@@ -132,3 +155,25 @@ EOF
 } > "$OUT"
 MODE_LABEL="HTTPS otomatis"; [ "$BEHIND" = 1 ] && MODE_LABEL="di belakang proxy lain (HTTP internal port $(getv HTTP_PORT))"
 echo "Caddyfile: $DOMAIN${ERP_DOMAIN:+ + ERP $ERP_DOMAIN} — $MODE_LABEL"
+
+# S-17 ronde 2: validasi hasil dgn image caddy (bila docker tersedia). Filter log tak dikenali versi caddy
+# yang terpasang → susun ulang TANPA filter (situs tetap hidup) + peringatan. CADDY_VALIDATE=0 = lewati.
+if [ "${CADDY_VALIDATE:-1}" = "1" ] && [ "${LOG_REDACT:-1}" = "1" ]; then
+  if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1 \
+     || ! { docker image inspect caddy:2 >/dev/null 2>&1 || docker pull -q caddy:2 >/dev/null 2>&1; }; then
+    echo "PERINGATAN: validasi Caddyfile dilewati (docker/image caddy:2 tidak tersedia)"
+  else
+    rc=0
+    VOUT="$(docker run --rm -v "$OUT":/etc/caddy/Caddyfile:ro caddy:2 \
+      caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile 2>&1)" || rc=$?
+    if [ "$rc" = 0 ]; then
+      echo "Caddyfile tervalidasi (log akses disaring: token/sig/key → REDACTED)"
+    elif [ "$rc" -ge 125 ]; then
+      echo "PERINGATAN: validasi Caddyfile dilewati (docker gagal menjalankan caddy:2, rc=$rc)"
+    else
+      echo "PERINGATAN: Caddyfile dgn filter log ditolak caddy terpasang — disusun ulang TANPA filter log:"
+      printf '%s\n' "$VOUT" | tail -3
+      LOG_REDACT=0 CADDY_VALIDATE=0 bash "${BASH_SOURCE[0]}"
+    fi
+  fi
+fi

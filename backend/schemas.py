@@ -32,6 +32,7 @@ class APIModel(BaseModel):
 class LoginRequest(APIModel):
     email: str = Field(max_length=160)
     password: str = Field(max_length=200)
+    otp: Optional[str] = Field(default=None, max_length=20)  # S-07: kode MFA owner (TOTP/cadangan) bila aktif
 
 
 class UserCreate(APIModel):

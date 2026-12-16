@@ -15,6 +15,7 @@ Keputusan bisnis (dari user):
   - Bonus & potongan: baris manual bebas (label + nominal, boleh banyak).
 """
 from core_utils import money, new_id, now_iso
+from services.geo import business_date
 
 DEFAULT_COMP = {
     "base_salary_monthly": 0.0,
@@ -55,7 +56,10 @@ def get_comp(driver: dict) -> dict:
 def _in_period(trip: dict, start: str, end: str) -> bool:
     """True bila tanggal trip (end_at→start_at→created_at) berada di [start, end] (inklusif)."""
     stamp = trip.get("end_at") or trip.get("start_at") or trip.get("created_at") or ""
-    d = str(stamp)[:10]
+    # R4-21/E-26: tanggal BISNIS WIB, bukan potongan string UTC (trip selesai 1 Mar 05:00 WIB =
+    # 28 Feb 22:00 UTC dulu masuk payroll Februari). Stempel tak terbaca → potongan string (data lama).
+    bd = business_date(stamp) if stamp else None
+    d = bd.isoformat() if bd else str(stamp)[:10]
     if not d:
         return False
     return start <= d <= end

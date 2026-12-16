@@ -155,7 +155,8 @@ async def create_group(db, body, user) -> dict:
     prepared = await _prepare_units(db, body.units)
     ts = now_iso()
     hold = {}
-    if body.require_dp:
+    require_dp = bool(body.require_dp) and (await get_dp_percent(db)) > 0  # E-35: DP 0% → langsung confirmed
+    if require_dp:
         flow = await bf.get_flow(db)
         pct = await get_dp_percent(db)
         rounding = (await get_pricing_rules(db)).get("rounding")
@@ -171,7 +172,7 @@ async def create_group(db, body, user) -> dict:
         "id": gid, "code": await next_free_code(db, "booking_group", lambda k: f"GRP-{k:04d}", "booking_groups"),
         "customer_id": body.customer_id, "customer_name": customer.get("name"),
         "state": "creating", "finance_mode": "group", "unit_count": n,
-        "require_dp": bool(body.require_dp), "dp_percent": hold.get("dp_percent"),
+        "require_dp": require_dp, "dp_percent": hold.get("dp_percent"),
         "hold_expires_at": hold.get("hold_expires_at"), "note": body.note or "",
         "idempotency_key": idem, "request_hash": rhash, "confirmed_at": None,
         "created_by": (user or {}).get("id"), "created_at": ts, "updated_at": ts,
@@ -201,7 +202,7 @@ async def create_group(db, body, user) -> dict:
                     "start_datetime": p["s_iso"], "end_datetime": p["e_iso"],
                     "base_price": p["base"], "add_ons": p["add_ons"], "total_amount": p["total"],
                     "paid_amount": 0, "payment_status": "belum_bayar",
-                    "status": "hold" if body.require_dp else "confirmed",
+                    "status": "hold" if require_dp else "confirmed",
                     "notes": body.note or "", "created_at": ts, "source": "erp_group",
                     "group_id": gid, "group_code": group["code"], "group_size": n, "group_index": idx + 1,
                     **(p.get("hold") or {}),

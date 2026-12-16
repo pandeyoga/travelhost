@@ -5,6 +5,7 @@ E0/G7: rate-limit kegagalan login (anti brute-force) + migrasi transparan hash
 legacy SHA256 -> bcrypt saat login berhasil.
 E0/G3: audit login berhasil/gagal/diblokir/ditolak + logout.
 """
+import asyncio
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
@@ -41,12 +42,16 @@ async def login(body: LoginRequest, request: Request):
 
     # Rate-limit: blokir sementara bila kegagalan beruntun melampaui ambang (RC-10: persisten).
     akey = f"login-acct:{email}"
-    if await ratelimit.failure_count_db(db, fkey, _LOGIN_FAIL_WINDOW) >= _LOGIN_FAIL_LIMIT or \
-            await ratelimit.failure_count_db(db, akey, _ACCT_FAIL_WINDOW) >= _ACCT_FAIL_LIMIT:
+    if await ratelimit.failure_count_db(db, fkey, _LOGIN_FAIL_WINDOW) >= _LOGIN_FAIL_LIMIT:
         await record(db, actor={"name": email}, action="login_blocked", entity_type="auth",
                      entity_id=email, summary=f"Login diblokir sementara (rate-limit): {email} @ {ip}")
         raise HTTPException(status_code=429,
                             detail="Terlalu banyak percobaan masuk. Coba lagi beberapa menit.")
+    acct_fails = await ratelimit.failure_count_db(db, akey, _ACCT_FAIL_WINDOW)
+    if acct_fails >= _ACCT_FAIL_LIMIT:
+        # Batas per AKUN = PERLAMBATAN, bukan blokir: blokir per akun bisa dipakai siapa saja untuk
+        # mengunci akun owner (verifikasi adversarial R3-05). Tebak sandi lintas IP tetap mahal.
+        await asyncio.sleep(min(10.0, 2.0 + (acct_fails - _ACCT_FAIL_LIMIT) * 0.25))
 
     user = await db.users.find_one({"email": email})
     ok = verify_password(body.password, (user or {}).get("password_hash") or _DUMMY_HASH)

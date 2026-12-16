@@ -8,7 +8,8 @@
 #     DOMAIN=rahazatrans.com ERP_DOMAIN=erp.rahazatrans.com ACME_EMAIL=email@anda.com \
 #     OWNER_EMAIL=admin@anda.com OWNER_PASSWORD='RahasiaKuat123' bash deploy/install_vps.sh
 #
-#   Tambah SEED_DEMO=true untuk mengisi data demo (owner/ops/marketing/driver @demo.local, pass demo12345).
+#   Tambah SEED_DEMO=true untuk mengisi data demo (owner/ops/marketing/driver @demo.local; kata sandi
+#   demo dicetak saat seed — JANGAN dipakai di produksi, hapus/ganti akun demo setelah uji).
 #
 #   VPS yang sudah ada project lain (port 80/443 terpakai, mis. SIPRO) terdeteksi otomatis ->
 #   PROXY_MODE=behind, situs jalan di HTTP_PORT (default 8080) dan TLS diserahkan ke proxy yang ada.

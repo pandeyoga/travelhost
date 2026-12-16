@@ -210,7 +210,7 @@ async def approve_hold(booking_id: str, body: ApproveHoldRequest, user=Depends(M
             titles = ", ".join((m.get("title") or m.get("type") or "perawatan") for m in maint)
             raise HTTPException(status_code=400, detail=f"Armada dalam masa perawatan: {titles}")
         updated = await db.bookings.find_one_and_update(
-            {"id": booking_id, "status": "pending"},
+            {"id": booking_id, "status": "pending", "paid_amount": booking.get("paid_amount")},  # R2-03
             {"$set": {"status": "hold", "vehicle_id": vehicle_id,
                       "vehicle_name": vehicle.get("name"),
                       "requested_vehicle_type": vehicle.get("type"),

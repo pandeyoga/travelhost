@@ -224,14 +224,21 @@ async def settle_subcharter(subcharter_id: str, user=Depends(PARTNERS)):
                                               {"$set": {"status": "settled", "settled_at": now_iso()}})
     if not claimed.modified_count:
         raise HTTPException(status_code=409, detail="Order sedang/sudah dilunasi — muat ulang")
+    # Pelunasan parsial (POST /partners/{id}/settlements ber-subcharter_id) sah → tombol Lunasi hanya
+    # mencatat SISA (dulu selalu biaya penuh → mitra dibayar lebih). Penanda `settle_of` unik = satu
+    # pelunasan-akhir per sub-charter (E-10; dulu indeks unik di subcharter_id memblok pelunasan parsial).
+    paid_before = sum(float(x.get("amount") or 0) for x in await db.partner_settlements.find(
+        {"subcharter_id": subcharter_id}, {"_id": 0, "amount": 1}).to_list(500))
+    remaining = max(float(sc.get("cost", 0) or 0) - paid_before, 0)
     settlement = {
         "id": new_id("pst"), "partner_id": sc.get("partner_id"), "partner_name": sc.get("partner_name"),
-        "subcharter_id": subcharter_id, "amount": float(sc.get("cost", 0) or 0),
+        "subcharter_id": subcharter_id, "settle_of": subcharter_id, "amount": remaining,
         "method": "transfer", "note": f"Pelunasan {sc.get('code')}", "paid_at": now_iso(),
         "recorded_by": user.get("id"), "created_at": now_iso(),
     }
     try:
-        await db.partner_settlements.insert_one(settlement)
+        if remaining > 0:
+            await db.partner_settlements.insert_one(settlement)
     except Exception:
         await db.subcharters.update_one({"id": subcharter_id, "status": "settled"},
                                         {"$set": {"status": "confirmed"}, "$unset": {"settled_at": ""}})

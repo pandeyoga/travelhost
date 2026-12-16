@@ -217,10 +217,11 @@ async def create_booking(body: BookingCreate, user=Depends(MANAGER)):
     total = money(base + sum(float(a.get("amount", 0) or 0) for a in add_ons))
     # E18: DP-gate — bila require_dp, buat sebagai 'hold' (reservasi menunggu DP) + auto-expire.
     status, hold_fields = "confirmed", {}
-    if body.require_dp:  # bentuk & nominal DP = SSOT booking_flow.hold_fields (DP == kutipan)
+    _dp_pct = await get_dp_percent(db) if body.require_dp else 0
+    if body.require_dp and _dp_pct > 0:  # E-35: DP 0% → tak ada yang ditunggu → langsung confirmed
         _flow = await bf.get_flow(db)
         status = "hold"
-        hold_fields = bf.hold_fields(total=total, dp_percent=await get_dp_percent(db),
+        hold_fields = bf.hold_fields(total=total, dp_percent=_dp_pct,
                                      hold_hours=body.hold_hours or _flow.get("approval_hold_hours") or 24,
                                      rounding=(await get_pricing_rules(db)).get("rounding"))
     doc = {

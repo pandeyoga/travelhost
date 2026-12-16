@@ -485,3 +485,70 @@ def test_parallel_bookings_same_driver_only_one_wins():
         for r in res:
             if r.ok:
                 db.bookings.delete_one({"id": r.json()["id"]})
+
+
+def test_dp_zero_percent_is_not_read_as_thirty():
+    """E-35: DP 0% (sah) dibaca 30% oleh gerbang DP pembayaran & penyapu hold → hold dibatalkan otomatis."""
+    db = _db()
+    owner = _login("owner@demo.local")
+    tag = _tag()
+    a = _hold_booking(tag + "a", dp_percent=0, dp_amount=0)
+    b = _hold_booking(tag + "b", dp_percent=0, dp_amount=0, hold_expires_at="2099-01-01T00:00:00+00:00")
+    db.bookings.insert_many([dict(a), dict(b)])
+    try:
+        from services.notifications import scan
+        _run(scan)
+        assert db.bookings.find_one({"id": a["id"]})["status"] == "hold"  # tidak hangus otomatis
+        assert db.notification_tasks.find_one({"dedupe_key": f"hold-no-dp:{a['id']}"})
+        r = requests.post(f"{API}/payments", headers=owner, timeout=20,
+                          json={"booking_id": b["id"], "amount": 1000, "type": "dp"})
+        assert r.status_code == 200, r.text
+        assert db.bookings.find_one({"id": b["id"]})["status"] == "confirmed"  # 0% → bayar apa pun cukup
+    finally:
+        _cleanup(db, a["id"])
+        _cleanup(db, b["id"])
+        db.payments.delete_many({"booking_id": b["id"]})
+
+
+def test_counter_floor_and_new_scope_are_race_free():
+    """R4-08/E-12: nomor awal khusus dipasang cek-lalu-set & upsert scope baru paralel → nomor kembar
+    (kini juga 500 krn indeks unik). Kini `$max` atomik + ulang-coba upsert."""
+    from services.counters import ensure_floor, next_seq
+    scope = f"uji-r6b:{_tag()}"
+
+    async def burst(db):
+        async def one():
+            await ensure_floor(db, scope, 99)
+            return await next_seq(db, scope)
+        try:
+            return await asyncio.gather(*[one() for _ in range(8)])
+        finally:
+            await db.counters.delete_many({"id": scope})
+    got = _run(burst)
+    assert len(set(got)) == 8 and min(got) >= 100, got
+
+
+def test_subcharter_settle_after_partial_payment_records_only_remaining():
+    """Verifikasi adversarial (sampingan): Lunasi setelah pelunasan parsial → HTTP 500 (indeks unik terlalu
+    ketat), dan dulu selalu mencatat biaya penuh (mitra dibayar lebih)."""
+    db = _db()
+    owner = _login("owner@demo.local")
+    tag = _tag()
+    partner = db.partners.find_one({}, {"_id": 0, "id": 1})
+    if not partner:
+        pytest.skip("seed tanpa mitra")
+    sid = f"sbc_{tag}"
+    db.subcharters.insert_one({"id": sid, "code": f"SC-{tag}", "partner_id": partner["id"], "partner_name": "Uji",
+                               "booking_id": f"bk_{tag}", "status": "confirmed", "cost": 1000000})
+    try:
+        r = requests.post(f"{API}/partners/{partner['id']}/settlements", headers=owner, timeout=20,
+                          json={"amount": 400000, "subcharter_id": sid, "method": "transfer"})
+        assert r.status_code == 200, r.text
+        r = requests.post(f"{API}/subcharters/{sid}/settle", headers=owner, timeout=20)
+        assert r.status_code == 200, r.text
+        rows = list(db.partner_settlements.find({"subcharter_id": sid}))
+        assert sum(x["amount"] for x in rows) == 1000000 and len(rows) == 2
+    finally:
+        db.partner_settlements.delete_many({"subcharter_id": sid})
+        db.subcharters.delete_one({"id": sid})
+        db.events.delete_many({"ref_id": sid})

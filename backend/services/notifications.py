@@ -272,8 +272,19 @@ async def scan(db):
             continue
         dp_amount = float(bk.get("dp_amount") or 0)
         if dp_amount <= 0:
-            dp_amount = float(bk.get("total_amount", 0) or 0) * float(bk.get("dp_percent", 30) or 30) / 100.0
+            pct = bk.get("dp_percent")  # E-35: 0% tetap 0% (dulu dibaca 30%)
+            dp_amount = float(bk.get("total_amount", 0) or 0) * float(30 if pct is None else pct) / 100.0
         paid = float(bk.get("paid_amount", 0) or 0)
+        if dp_amount <= 0:
+            # E-35: hold tanpa kewajiban DP (DP 0%) tidak "menunggu DP" → jangan batal otomatis; ops memutuskan.
+            created += await _upsert(db, f"hold-no-dp:{bk['id']}", {
+                "type": "booking_hold_no_dp",
+                "title": f"Hold tanpa DP lewat batas: {bk.get('code')}",
+                "body": f"{bk.get('customer_name')} — DP 0%, booking TIDAK dibatalkan otomatis. Konfirmasi atau batalkan.",
+                "ref_type": "booking", "ref_id": bk["id"], "booking_id": bk["id"],
+                "scheduled_at": now_iso(), "target_role": "manager",
+            })
+            continue
         if dp_amount > 0 and paid >= dp_amount:
             continue  # DP sudah cukup (akan/telah dipromosikan ke confirmed) — jangan batalkan
         if bk.get("proof_status") == "pending" or bk["id"] in proof_waiting:

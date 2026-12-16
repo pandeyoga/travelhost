@@ -343,9 +343,17 @@ async def _startup():
                                            partialFilterExpression={"subcharter_id": {"$type": "string"},
                                                                     "category": "sewa_mitra"}),
                   "expenses.subcharter_id UNIK")
-        await _ix(db.partner_settlements.create_index("subcharter_id", unique=True,
-                                                      partialFilterExpression={"subcharter_id": {"$type": "string"}}),
-                  "partner_settlements.subcharter_id UNIK")
+        # Pelunasan PARSIAL per sub-charter sah → keunikan hanya utk pelunasan-akhir tombol Lunasi (`settle_of`).
+        try:
+            _psi = await db.partner_settlements.index_information()
+            if _psi.get("subcharter_id_1", {}).get("unique"):
+                await db.partner_settlements.drop_index("subcharter_id_1")
+        except Exception as _exc:  # noqa: BLE001
+            logger.error("index partner_settlements.subcharter_id lama tak bisa dilepas: %s", _exc)
+        await _ix(db.partner_settlements.create_index("subcharter_id"), "partner_settlements.subcharter_id")
+        await _ix(db.partner_settlements.create_index("settle_of", unique=True,
+                                                      partialFilterExpression={"settle_of": {"$type": "string"}}),
+                  "partner_settlements.settle_of UNIK")
         # R4-04: satu bukti transfer MENUNGGU per booking (unggah paralel → satu menang).
         await _ix(db.payment_proofs.create_index("booking_id", unique=True, name="booking_id_pending_unique",
                                                  partialFilterExpression={"status": "pending"}),

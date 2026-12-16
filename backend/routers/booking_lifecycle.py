@@ -106,7 +106,9 @@ async def approve_booking(booking_id: str, body: BookingApprove, user=Depends(MA
                    "approved_at": now_iso(), "approved_by": user.get("email") or user.get("id"), **price}
         if driver:
             updates.update({"driver_id": driver["id"], "driver_name": driver.get("name")})
-        won = await db.bookings.update_one({"id": booking_id, "status": "pending"}, {"$set": updates})
+        # R2-03: CAS juga pada paid_amount — bayar ∥ approve dulu membuat terbayar > total baru.
+        won = await db.bookings.update_one({"id": booking_id, "status": "pending",
+                                            "paid_amount": booking.get("paid_amount")}, {"$set": updates})
         if not won.matched_count:
             raise HTTPException(status_code=409, detail="Status permintaan sudah berubah — muat ulang")
     if drop_promo:

@@ -8,7 +8,7 @@ import re
 from datetime import datetime
 
 from core_utils import now_iso
-from services.counters import next_seq
+from services.counters import ensure_floor, next_seq
 from services.geo import BUSINESS_TZ
 
 ROMAN = ["", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII"]
@@ -208,11 +208,9 @@ async def generate(db, key: str, context: dict = None) -> str:
         "ORG_INITIALS": await _org_initials(db),
     }
     scope = _scope(key, _period(rule["reset"], dt))
-    n = await next_seq(db, scope)
     start = int(rule.get("start") or 1)
-    if n < start:
-        await db.counters.update_one({"id": scope}, {"$set": {"seq": start}})
-        n = start
+    await ensure_floor(db, scope, start - 1)  # R4-08: atomik ($max) — nomor awal tak lagi kembar
+    n = await next_seq(db, scope)
     number = render(rule["pattern"], tokens, n, int(rule["width"]), dt)
     coll, field = _TAKEN_IN.get(key, (None, None))
     for _ in range(5000):  # batas aman; tiap langkah menaikkan counter (atomik) → tetap bebas balapan

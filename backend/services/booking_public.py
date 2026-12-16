@@ -180,7 +180,8 @@ async def create_booking(db, payload: dict, *, ip: str = "") -> dict:
     dp_percent = int((quote or {}).get("dp_percent") or await get_dp_percent(db))
     status, hold_extra = "pending", {}
     rounding = (await get_pricing_rules(db)).get("rounding")
-    if service != bf.SERVICE_REQUEST_ONLY and flow["mode"] == "hold_dp":
+    # E-35: DP 0% → tak ada DP yang ditunggu; hold akan hangus tanpa arti → jadikan permintaan (ops ACC).
+    if service != bf.SERVICE_REQUEST_ONLY and flow["mode"] == "hold_dp" and dp_percent > 0:
         status = "hold"
         hold_extra = bf.hold_fields(total=total, dp_percent=dp_percent,
                                    hold_hours=flow["hold_hours"], rounding=rounding)

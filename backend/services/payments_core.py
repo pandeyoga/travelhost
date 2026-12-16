@@ -141,7 +141,9 @@ async def record_payment(db, body, user, *, idempotency_key: str = None, notify:
     if promote and guarded.get("status") == "hold":
         dp_amount = money(guarded.get("dp_amount") or 0)
         if dp_amount <= 0:
-            dp_amount = money(total * float(guarded.get("dp_percent", 30) or 30) / 100.0)
+            # E-35: DP 0% sah (pengaturan) — dulu `or 30` membaca 0% sebagai 30%.
+            pct = guarded.get("dp_percent")
+            dp_amount = money(total * float(30 if pct is None else pct) / 100.0)
         if new_paid >= dp_amount:
             promoted = await db.bookings.find_one_and_update(
                 {"id": body.booking_id, "status": "hold"},

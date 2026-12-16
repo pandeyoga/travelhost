@@ -102,3 +102,11 @@ async def summary(db):
         "overdue": sum(1 for r in reminders if r.get("overdue")),
         "total_service_cost": round(total_cost, 2),
     }
+
+
+COST_FIELDS = ("cost", "parts_cost", "labor_cost", "total_cost", "invoice_no", "expense_id")
+
+
+def strip_costs(records: list) -> list:
+    """R3-02: proyeksi catatan perawatan utk sopir — tanpa biaya/nota bengkel."""
+    return [{k: v for k, v in (r or {}).items() if k not in COST_FIELDS} for r in records]

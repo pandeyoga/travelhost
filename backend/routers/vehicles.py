@@ -115,6 +115,14 @@ async def vehicle_trips(vehicle_id: str, user=Depends(VEHICLES)):
     if not await db.vehicles.find_one({"id": vehicle_id}, {"_id": 0}):
         raise HTTPException(status_code=404, detail="Kendaraan tidak ditemukan")
     totals, trips = await vehicle_stats(db, vehicle_id)
+    if user.get("role") == "driver":
+        # R3-02: sopir hanya melihat trip MILIKNYA di armada ini, tanpa pendapatan
+        # (dulu: pelanggan, rute & revenue semua trip armada mana pun).
+        from services.rbac_scope import own_driver_id
+        me = await own_driver_id(db, user) or "__tanpa_driver__"
+        trips = [{k: v for k, v in t.items() if k != "revenue"} for t in trips if t.get("driver_id") == me]
+        totals = {"trips": len(trips), "completed": sum(1 for t in trips if t.get("status") == "completed"),
+                  "distance_km": round(sum(float(t.get("distance_km") or 0) for t in trips), 1)}
     return {"totals": totals, "trips": safe_doc(trips)}
 
 
@@ -133,6 +141,10 @@ async def vehicle_maintenance(vehicle_id: str, user=Depends(VEHICLES)):
         "next_service_date": veh.get("next_service_date"),
         "last_service_date": veh.get("last_service_date"),
     }
+    if user.get("role") == "driver":  # R3-02: biaya bengkel bukan data kerja sopir
+        from services.maintenance import strip_costs
+        totals.pop("total_cost", None)
+        recs = strip_costs(recs)
     return {"totals": totals, "records": safe_doc(recs)}
 
 

@@ -65,7 +65,7 @@ export default function UserFormDialog({ open, onOpenChange, initial, isSelf, on
           <div className="space-y-1.5">
             <Label htmlFor="u-password">{editing ? "Kata Sandi Baru (kosongkan jika tidak diubah)" : "Kata Sandi"}</Label>
             <Input id="u-password" type="password" value={form.password} onChange={(e) => set("password", e.target.value)}
-              required={!editing} minLength={6} autoComplete="new-password" data-testid="users-password-input" />
+              required={!editing} minLength={8} autoComplete="new-password" data-testid="users-password-input" />
           </div>
           <div className="space-y-1.5">
             <Label htmlFor="u-phone">Telepon</Label>

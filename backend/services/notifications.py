@@ -26,7 +26,9 @@ def _today_key():
 def visibility_query(user):
     """Notifikasi terlihat bila ditujukan ke user, role-nya, 'manager' (owner/ops), atau 'all'."""
     role = user.get("role")
-    ors = [{"target_user_id": user.get("id")}, {"target_role": None},
+    # R3-03: `target_role: None` hanya berarti siaran bila TIDAK bertarget pengguna. Dulu notifikasi
+    # milik satu agen (target_user_id diisi, target_role None) terlihat & bisa ditutup semua peran.
+    ors = [{"target_user_id": user.get("id")}, {"target_role": None, "target_user_id": None},
            {"target_role": "all"}, {"target_role": role}]
     if role in ("owner", "ops_admin"):
         ors.append({"target_role": "manager"})
@@ -179,8 +181,14 @@ async def scan(db):
     # 4) Invoice lewat tempo (status terkirim & jatuh tempo terlewati)
     now_iso_s = now.isoformat()
     invoices = await db.invoices.find(
-        {"status": {"$in": ["sent", "unpaid", "partial"]}}, {"_id": 0}).to_list(3000)
+        {"status": {"$in": ["sent", "partial"]}}, {"_id": 0}).to_list(3000)
+    # R2-01: tagihan booking batal tidak diingatkan (kecuali denda pembatalan yang memang terutang).
+    dead = set(await db.bookings.distinct("id", {
+        "id": {"$in": list({i.get("booking_id") for i in invoices if i.get("booking_id")})},
+        "status": "cancelled"})) if invoices else set()
     for inv in invoices:
+        if inv.get("booking_id") in dead and inv.get("type") != "cancellation_fee":
+            continue
         due = parse_iso(inv.get("due_at"))
         if not due or due >= now:
             continue
@@ -238,6 +246,10 @@ async def scan(db):
     # 6) E18 DP-gate — auto-expire 'hold' yang lewat batas & DP belum cukup → cancelled.
     holds = await db.bookings.find(
         {"status": "hold", "hold_expires_at": {"$ne": None, "$lt": now_iso_s}}, {"_id": 0}).to_list(2000)
+    # R2-04: `booking.proof_status` hanya cermin bukti TERAKHIR yang diproses — bukti lain bisa masih
+    # menunggu. Sumber kebenaran = koleksi payment_proofs.
+    proof_waiting = set(await db.payment_proofs.distinct(
+        "booking_id", {"booking_id": {"$in": [b["id"] for b in holds]}, "status": "pending"})) if holds else set()
     for bk in holds:
         dp_amount = float(bk.get("dp_amount") or 0)
         if dp_amount <= 0:
@@ -245,7 +257,7 @@ async def scan(db):
         paid = float(bk.get("paid_amount", 0) or 0)
         if dp_amount > 0 and paid >= dp_amount:
             continue  # DP sudah cukup (akan/telah dipromosikan ke confirmed) — jangan batalkan
-        if bk.get("proof_status") == "pending":
+        if bk.get("proof_status") == "pending" or bk["id"] in proof_waiting:
             # Pelanggan SUDAH mengunggah bukti transfer: yang terlambat adalah verifikasi ops
             # (dijanjikan maks. 1×24 jam), bukan pembayarannya. Dulu booking tetap dibatalkan
             # → unit dilepas & bukti tak bisa diverifikasi (pembayaran ke booking batal ditolak).
@@ -283,9 +295,12 @@ async def scan(db):
         if bk.get("promo_id"):  # kuota promo kembali (sama dgn pembatalan oleh pelanggan)
             from services import promos as promo_svc
             await promo_svc.release(db, bk["promo_id"])
-        await db.trips.update_many(
-            {"booking_id": bk["id"], "status": {"$in": ["standby", "to_pickup"]}},
-            {"$set": {"status": "cancelled"}})
+        # R2-01: SSOT pelepasan (trip + armada + sopir) & efek anak (void invoice DP terbuka,
+        # sub-charter, tautan lacak) — dulu hanya trip yang dibatalkan; invoice DP tetap ditagih.
+        from services.booking_cancel import apply_cancel_effects
+        from services.trips import release_booking_resources
+        await release_booking_resources(db, bk)
+        await apply_cancel_effects(db, bk, reason="Hold DP kedaluwarsa")
         created += await _upsert(db, f"hold-expired:{bk['id']}", {
             "type": "booking_hold_expired",
             "title": f"Hold kedaluwarsa: {bk.get('code')}",

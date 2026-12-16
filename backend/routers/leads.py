@@ -6,6 +6,7 @@ Invarian INV-7 (lead.stage ∈ himpunan sah) dijaga di endpoint stage/create.
 Catatan urutan rute: sub-path statis (/pipeline,/agents,/reminders) DIDEKLARASIKAN
 SEBELUM /leads/{lead_id} agar tidak ditangkap route berparameter.
 """
+import re
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -53,9 +54,9 @@ async def list_leads(stage: str = Query(default=None), source: str = Query(defau
     if assigned:
         query["assigned_to"] = None if assigned == "unassigned" else assigned
     if q:
-        query["$or"] = [{"customer_name": {"$regex": q, "$options": "i"}},
-                        {"phone": {"$regex": q, "$options": "i"}},
-                        {"destination": {"$regex": q, "$options": "i"}}]
+        query["$or"] = [{"customer_name": {"$regex": re.escape(str(q)), "$options": "i"}},
+                        {"phone": {"$regex": re.escape(str(q)), "$options": "i"}},
+                        {"destination": {"$regex": re.escape(str(q)), "$options": "i"}}]
     docs = await db.leads.find(query, {"_id": 0}).sort("created_at", -1).skip(skip).to_list(limit)
     umap = await _users_map(db)
     return [_enrich(d, umap) for d in docs]

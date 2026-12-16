@@ -14,6 +14,7 @@ serial per armada. Ada takeover lock basi + TTL index sebagai jaring pengaman cr
 """
 import asyncio
 import time
+import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional
@@ -30,14 +31,17 @@ _LOCK_ACQUIRE_TIMEOUT = 8.0   # batas tunggu total saat berebut lock
 _LOCK_POLL = 0.03
 
 
-async def _acquire_lock(db, key: str, busy_detail: str) -> str:
-    """Mutex generik (koleksi `booking_locks`, `_id` unik + takeover lock basi + TTL)."""
+async def _acquire_lock(db, key: str, busy_detail: str) -> tuple:
+    """Mutex generik (koleksi `booking_locks`, `_id` unik + takeover lock basi + TTL).
+    Mengembalikan (key, owner) — R5-06: pelepasan hanya oleh PEMILIK (dulu holder lambat yang
+    lock-nya sudah diambil alih menghapus lock pemegang baru → dua proses masuk bersamaan)."""
     deadline = time.monotonic() + _LOCK_ACQUIRE_TIMEOUT
+    owner = uuid.uuid4().hex
     while True:
         now = datetime.now(timezone.utc)
         try:
-            await db.booking_locks.insert_one({"_id": key, "acquired_at": now})
-            return key
+            await db.booking_locks.insert_one({"_id": key, "acquired_at": now, "owner": owner})
+            return key, owner
         except DuplicateKeyError:
             # Takeover lock basi (holder mungkin crash sebelum release / sebelum TTL jalan).
             await db.booking_locks.delete_one(
@@ -49,9 +53,10 @@ async def _acquire_lock(db, key: str, busy_detail: str) -> str:
             await asyncio.sleep(_LOCK_POLL)
 
 
-async def _release_lock(db, key: str) -> None:
+async def _release_lock(db, held: tuple) -> None:
+    key, owner = held
     try:
-        await db.booking_locks.delete_one({"_id": key})
+        await db.booking_locks.delete_one({"_id": key, "owner": owner})
     except Exception:  # noqa: BLE001 — release tidak boleh menutupi error bisnis
         pass
 
@@ -150,3 +155,16 @@ async def find_maintenance_conflicts(db, vehicle_id: str, start, end) -> List[di
         if ms and overlaps(start, end, ms, me):
             out.append(m)
     return out
+
+
+BLOCKED_VEHICLE_STATUSES = {"inactive", "nonaktif", "sold", "terjual", "retired", "dijual"}
+
+
+def assert_vehicle_bookable(vehicle: dict) -> None:
+    """R2-06: lifecycle armada (master) ditegakkan di SEMUA penulis booking — dulu hanya katalog
+    publik & dispatch yang menolak unit terjual/nonaktif, sehingga pesanan dikonfirmasi lalu gagal
+    baru saat penugasan."""
+    from fastapi import HTTPException
+    if str((vehicle or {}).get("status") or "").lower() in BLOCKED_VEHICLE_STATUSES:
+        raise HTTPException(status_code=400, detail=(
+            f"Armada {vehicle.get('name') or ''} berstatus '{vehicle.get('status')}' — tidak bisa dipesan").replace("  ", " "))

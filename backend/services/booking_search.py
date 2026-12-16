@@ -29,7 +29,7 @@ from services.pricing import (compute_quote, get_dp_percent, get_pricing_rules,
 # dipesan untuk bulan depan, dan tanggal yang benar-benar terpakai sudah dijaga oleh
 # jendela `maintenance_records` + bentrok booking. Menyaring pakai status harian akan membuat
 # katalog berubah-ubah tanpa alasan yang bisa dijelaskan ke pengunjung.
-BLOCKED_VEHICLE_STATUS = {"inactive", "nonaktif", "sold", "terjual", "retired", "dijual"}
+from services.availability import BLOCKED_VEHICLE_STATUSES as BLOCKED_VEHICLE_STATUS  # noqa: E402 — SSOT (R2-06)
 
 
 def publishable_filter() -> dict:

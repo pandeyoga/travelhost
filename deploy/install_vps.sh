@@ -89,6 +89,7 @@ OWNER_EMAIL=${OWNER_EMAIL:-owner@rahazatrans.id}
 OWNER_PASSWORD=${OWNER_PASSWORD:-$(openssl rand -base64 12 | tr -d '/+=' | cut -c1-16)}
 OWNER_NAME=${OWNER_NAME:-Pemilik}
 GPS_WEBHOOK_SECRET=$(openssl rand -hex 24)
+LEAD_ADS_WEBHOOK_SECRET=$(openssl rand -hex 24)
 OPENWA_API_KEY=$(openssl rand -hex 24)
 OPENWA_EXTRA_ARGS=
 GOOGLE_MAPS_API_KEY=

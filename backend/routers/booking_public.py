@@ -17,6 +17,7 @@ Seluruh logika ada di services/booking_public.py + services/booking_search.py (r
 Harga TIDAK PERNAH diterima dari klien — selalu dihitung ulang server (INV-BOOK-02).
 Rute literal dideklarasikan SEBELUM `/{code}` agar tidak tertelan path-param.
 """
+import hmac
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
 
 from core_utils import money, safe_doc
@@ -239,14 +240,23 @@ async def booking_lookup(body: BookingLookupRequest, request: Request):
             "status": await bp.status_payload(db, booking)}
 
 
+async def _booking_by_token(db, code: str, token: str) -> dict:
+    """R3-01: token WAJIB tidak kosong & cocok (constant-time). Dulu token kosong cocok dgn booking
+    ERP yang belum punya `public_token` → siapa pun bisa mengunggah bukti palsu / membatalkan
+    pesanan hanya dgn menebak kode berurutan (BK-0001…)."""
+    tok = str(token or "").strip()
+    booking = await db.bookings.find_one({"code": str(code or "").strip().upper()}, {"_id": 0}) if tok else None
+    expected = str((booking or {}).get("public_token") or "")
+    if not booking or not expected or not hmac.compare_digest(tok.encode(), expected.encode()):
+        raise HTTPException(status_code=404, detail="Tautan status pesanan tidak valid")
+    return booking
+
+
 @router.get("/{code}")
 async def booking_status(code: str, token: str = Query(default="")):
     """Halaman status pesanan (tautan ber-token — tanpa login)."""
     db = get_db()
-    booking = await db.bookings.find_one({"code": str(code or "").strip().upper()}, {"_id": 0})
-    if not booking or not str(token or "").strip() or \
-            str(token).strip() != str(booking.get("public_token") or ""):
-        raise HTTPException(status_code=404, detail="Tautan status pesanan tidak valid")
+    booking = await _booking_by_token(db, code, token)
     payload = await bp.status_payload(db, booking)
     payload["countdown_seconds"] = await bp.hold_countdown_seconds(booking)
     return payload
@@ -260,9 +270,7 @@ async def booking_proof(code: str, request: Request, token: str = Form(default="
     """Unggah bukti transfer DP (foto). Masuk Media Library + antrean verifikasi ops."""
     _guard(request, "booking-proof", 10)
     db = get_db()
-    booking = await db.bookings.find_one({"code": str(code or "").strip().upper()}, {"_id": 0})
-    if not booking or str(token or "").strip() != str(booking.get("public_token") or ""):
-        raise HTTPException(status_code=404, detail="Tautan status pesanan tidak valid")
+    booking = await _booking_by_token(db, code, token)
     if booking.get("status") == "cancelled":
         raise _400("Pesanan sudah dibatalkan — bukti pembayaran tidak bisa diunggah")
     if booking.get("status") == "pending":  # unit belum dikunci → belum ada yang perlu dibayar
@@ -283,9 +291,7 @@ async def booking_proof(code: str, request: Request, token: str = Form(default="
 async def booking_cancel(code: str, body: BookingCancelRequest, request: Request):
     _guard(request, "booking-cancel", 10)
     db = get_db()
-    booking = await db.bookings.find_one({"code": str(code or "").strip().upper()}, {"_id": 0})
-    if not booking or str(body.token or "").strip() != str(booking.get("public_token") or ""):
-        raise HTTPException(status_code=404, detail="Tautan status pesanan tidak valid")
+    booking = await _booking_by_token(db, code, body.token)
     try:
         res = await bp.cancel_public(db, booking, body.reason)
     except bp.BookingPublicError as exc:

@@ -4,6 +4,7 @@ GET /api/audit-logs — daftar jejak audit (terbaru dulu). Akses section 'audit'
 (owner-only). Append-only: TIDAK ada endpoint tulis/ubah/hapus via API.
 Filter: entity_type, action, q (cari di summary/aktor/entity), limit, skip.
 """
+import re
 from fastapi import APIRouter, Depends, Query
 
 from core_utils import safe_doc
@@ -29,7 +30,7 @@ async def list_audit_logs(
     if action:
         query["action"] = action
     if q:
-        rx = {"$regex": q, "$options": "i"}
+        rx = {"$regex": re.escape(str(q)), "$options": "i"}  # R3-07
         query["$or"] = [
             {"summary": rx}, {"actor_name": rx},
             {"entity_id": rx}, {"entity_type": rx},

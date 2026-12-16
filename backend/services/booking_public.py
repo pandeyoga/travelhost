@@ -482,6 +482,11 @@ async def cancel_public(db, booking: dict, reason: str = "") -> dict:
         raise BookingPublicError("Pesanan sudah berubah status. Muat ulang halaman ini.")
     if booking.get("promo_id"):
         await promo_svc.release(db, booking.get("promo_id"))
+    # R2-01: unit dilepas + invoice DP terbuka di-void (dulu tetap ditagih & diingatkan via WA).
+    from services.booking_cancel import apply_cancel_effects
+    from services.trips import release_booking_resources
+    await release_booking_resources(db, booking)
+    await apply_cancel_effects(db, booking, reason="Dibatalkan pelanggan")
     await emit(db, "booking.cancelled", {
         "booking_id": booking["id"], "code": booking.get("code"),
         "customer_name": booking.get("customer_name"), "by": "pelanggan",

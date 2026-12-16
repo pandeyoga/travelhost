@@ -9,7 +9,6 @@ Kontrak:
 INV-6: timestamp diisi server (now_iso) sehingga monotonik per trip; lat/lng divalidasi.
 Phase 6: indikator stale/offline (last_seen umur) + geofence auto-update status trip.
 """
-from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
@@ -17,7 +16,7 @@ from core_utils import new_id, now_iso, safe_doc
 from db import get_db
 from dependencies import require_section
 from schemas import LocationCreate
-from services.geo import parse_iso, valid_coord
+from services.geo import valid_coord
 from services.rbac_scope import own_driver_id
 from services.trips import apply_geofence
 
@@ -79,11 +78,9 @@ async def ingest_location(body: LocationCreate, user=Depends(GPS)):
 
 
 async def _driver_trip_vehicle_ids(db, user) -> dict:
-    """Trip & armada milik sopir yang login (trip aktif/terjadwal untuk posisi live)."""
-    me = await own_driver_id(db, user) or "__tanpa_driver__"
-    trips = await db.trips.find({"driver_id": me}, {"_id": 0, "id": 1, "vehicle_id": 1, "status": 1}).to_list(2000)
-    active = [t for t in trips if t.get("status") in ("standby", "to_pickup", "on_trip")]
-    return {"trips": {t["id"] for t in trips}, "vehicles": {t.get("vehicle_id") for t in active if t.get("vehicle_id")}}
+    """Trip & armada milik sopir yang login (SSOT services.rbac_scope.driver_trip_scope)."""
+    from services.rbac_scope import driver_trip_scope
+    return await driver_trip_scope(db, user)
 
 
 def _live_status(speed, stale):

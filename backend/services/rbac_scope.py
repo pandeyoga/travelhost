@@ -76,3 +76,12 @@ async def can_view_driver(db, user, driver_id: str) -> bool:
     if (user or {}).get("role") == "driver":
         return driver_id == await own_driver_id(db, user)
     return False
+
+
+async def driver_trip_scope(db, user) -> dict:
+    """Trip & armada milik sopir yang login. `vehicles` = armada trip AKTIF/terjadwal (utk posisi
+    live). Dipakai locations & gps (R3-02: dulu GPS seluruh armada terbaca sopir)."""
+    me = await own_driver_id(db, user) or "__tanpa_driver__"
+    trips = await db.trips.find({"driver_id": me}, {"_id": 0, "id": 1, "vehicle_id": 1, "status": 1}).to_list(2000)
+    active = [t for t in trips if t.get("status") in ("standby", "to_pickup", "on_trip")]
+    return {"trips": {t["id"] for t in trips}, "vehicles": {t.get("vehicle_id") for t in active if t.get("vehicle_id")}}

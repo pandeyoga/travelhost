@@ -108,7 +108,11 @@ class TestLeadAdsMetaNormalize:
             "destination": "bromo",  # cocok slug 'gunung-bromo' → kanonik 'Gunung Bromo'
             "campaign_name": "TEST_B4_camp",
         }
-        r = requests.post(f"{API}/public/lead-ads/meta", json=payload, timeout=20)
+        secret = os.environ.get("LEAD_ADS_WEBHOOK_SECRET", "")
+        if not secret:  # R3-04: webhook wajib shared secret (samakan dgn env server)
+            pytest.skip("LEAD_ADS_WEBHOOK_SECRET tidak diset")
+        r = requests.post(f"{API}/public/lead-ads/meta", json=payload, timeout=20,
+                          headers={"X-Lead-Ads-Token": secret})
         assert r.status_code == 200, r.text
         time.sleep(0.5)
         gl = requests.get(f"{API}/leads", params={"q": f"{GUARD_NAME_PREFIX}B4-ads-bromo"},

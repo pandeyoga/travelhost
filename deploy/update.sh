@@ -15,6 +15,8 @@ die() { printf '\n\033[1;31mGAGAL: %s\033[0m\n' "$*" >&2; exit 1; }
 [ -f "$ENV_FILE" ] || die "$ENV_FILE tidak ada. Jalankan deploy/install_vps.sh dulu."
 grep -q '^COMPOSE_PROJECT_NAME=' "$ENV_FILE" || printf '\nCOMPOSE_PROJECT_NAME=travel\n' >> "$ENV_FILE"
 grep -q '^OPENWA_API_KEY=.\+' "$ENV_FILE" || { echo "OPENWA_API_KEY=$(openssl rand -hex 24)" >> "$ENV_FILE"; }
+# R3-04: webhook Lead Ads publik wajib shared secret (tanpa secret → endpoint menolak 401).
+grep -q '^LEAD_ADS_WEBHOOK_SECRET=.\+' "$ENV_FILE" || { echo "LEAD_ADS_WEBHOOK_SECRET=$(openssl rand -hex 24)" >> "$ENV_FILE"; }
 
 if [ "${1:-}" != "--no-pull" ]; then
   say "Backup cepat sebelum update"

@@ -126,7 +126,7 @@ GET /api/public/testimonials ; /api/public/company                              
 GET /api/public/theme                    → {preset, mode}          [no auth]          [IMPLEMENTED P10/FASE 1]
 GET /api/public/stats                    → {stats:[{key,label,value,suffix,decimals}]} [IMPLEMENTED P10/FASE 1]
 POST/api/public/quotation                ← form lead (buat leads) + attribution+consent (E-ADS) [no auth] [IMPLEMENTED]
-POST/api/public/lead-ads/{provider}      ← webhook Lead Ads meta|google|tiktok (mock) → lead ber-atribusi [no auth] [IMPLEMENTED E-ADS]
+POST/api/public/lead-ads/{provider}      ← webhook Lead Ads meta|google|tiktok (mock) → lead ber-atribusi [shared secret: header X-Lead-Ads-Token / Bearer = env LEAD_ADS_WEBHOOK_SECRET; tanpa secret → 401] [IMPLEMENTED E-ADS]
 POST/api/public/trip-estimate            → {breakdown, total}      [no auth]          [IMPLEMENTED]
 GET/PUT /api/settings/{key}              (owner)                                       [TARGET — belum]
 ```
@@ -546,7 +546,8 @@ internal TIDAK PERNAH dikirim. Halaman FE: `/schedule/:token` (`features/public/
 POST /api/bookings/{id}/reschedule   + body `reprice` (bool, default true): harga dihitung ULANG utk
                                      tanggal/armada baru (add-on & promo dipertahankan; promo gugur →
                                      kuota dikembalikan); false = harga lama. Total baru < terbayar → 400.
-POST /api/bookings/{id}/confirm      hanya dari pending|hold (confirmed → 200 idempotent; lainnya 400)
+POST /api/bookings/{id}/confirm      hanya dari pending|hold (confirmed → 200 idempotent; lainnya 400);
+                                     wajib armada + total > 0 (permintaan web → pakai /approve) — R2-02
 POST /api/bookings/{id}/cancel       CAS: cancel paralel → refund/denda diposting SEKALI; invoice
                                      terbuka (draft|sent|partial) booking → void; invoice denda berstatus
                                      jujur (paid hanya bila terbayar − refund ≥ denda)
@@ -580,7 +581,27 @@ POST /api/bookings/{id}/complete         hanya confirmed|ongoing & jadwal mulai 
 GET  /api/bookings/{id}/reprice-preview?start&end&vehicle_id  → {available,old_total,new_total,difference,
                                          breakdown,promo_dropped,paid_amount} (tanpa menyimpan)
 GET  /api/bookings                       + has_invoice per item
-POST /api/bookings/{id}/cancel           + aturan: (terbayar − refund) ≤ denda; 400 bila bukti DP pending
+POST /api/bookings/{id}/cancel           + aturan: (terbayar − refund) ≤ denda; 400 bila bukti DP pending;
+                                         400 bila booking ongoing / trip to_pickup|on_trip (selesaikan dulu) — R2-07
+# Audit putaran 2 (2026-12-16): SEMUA jalur batal (admin, tolak, batal pelanggan, hold hangus) memanggil
+# services.booking_cancel.apply_cancel_effects → invoice terbuka non-denda void, sub-charter `requested`
+# batal (confirmed/settled → tugas tinjau ops), tautan lacak trip dicabut. Pemindai lewat tempo tidak
+# mengingatkan invoice booking batal (kecuali denda).
+POST /api/bookings/{id}/approve · /approve-hold   total baru < terbayar → 400; armada sold/inactive → 400 (R2-03/06)
+POST /api/bookings (+rombongan) · reschedule (unit baru) · quotations/{id}/convert   armada sold/inactive → 400
+POST /api/bookings/{id}/proofs/{pid}/verify   bukti `rejected` → 400 (hanya pending→verified)
+POST /api/bookings/{id}/proofs/{pid}/reject   CAS pending→rejected; rejected lagi → 200 {already:true}
+# booking.proof_status = cermin; tetap 'pending' selama masih ada bukti lain yang menunggu (R2-04).
+GET|POST /api/public/booking/{code}[/proof|/cancel]   token WAJIB tidak kosong & cocok (R3-01)
+GET /api/vehicles/{id}/trips (driver)    hanya trip miliknya, tanpa revenue (R3-02)
+GET /api/vehicles/{id}/maintenance · /maintenance[/{id}|/summary] (driver)   tanpa biaya (R3-02)
+GET /api/gps/live · /gps/devices (driver)   hanya armada trip aktifnya (R3-02)
+POST /api/pickup-points                  owner|ops_admin saja (dulu section bookings → driver) (R3-02)
+POST /api/subcharters                    booking cancelled|completed → 400; confirm saat booking batal → 400 (R2-05)
+PATCH /api/maintenance/{id}              status done|cancelled terminal → 400; CAS status (R2-13)
+POST /api/users · PATCH /api/users/{id}  sandi minimal 8; reset sandi / nonaktif → semua sesi user dicabut (R3-05)
+POST /api/auth/login                     + batas kegagalan per AKUN (30/15 mnt, lintas IP); waktu respons
+                                         email tak terdaftar disamakan (hash dummy) (R3-05)
 PATCH /api/bookings/{id} driver_id       trip yang belum jalan IKUT pindah ke sopir baru (on_trip → 400)
 # Status trip (SSOT services/trips): standby → to_pickup → on_trip → completed; maju saja.
 POST /api/driver/checkout · /trips/{id}/status=completed  trip standby → 400; trip selesai = idempoten

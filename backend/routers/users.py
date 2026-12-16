@@ -12,6 +12,8 @@ from permissions_config import ROLES
 from schemas import UserCreate, UserUpdate
 from services.audit import record
 
+MIN_PASSWORD = 8  # R3-05: kebijakan sandi minimum (buat & reset)
+
 router = APIRouter(prefix="/api", tags=["users"])
 
 
@@ -35,6 +37,8 @@ async def create_user(body: UserCreate, user=Depends(require_role("owner"))):
         raise HTTPException(status_code=400, detail="Peran tidak valid")
     if await db.users.find_one({"email": email}):
         raise HTTPException(status_code=400, detail="Email sudah terdaftar")
+    if len(body.password or "") < MIN_PASSWORD:
+        raise HTTPException(status_code=400, detail=f"Kata sandi minimal {MIN_PASSWORD} karakter")
     doc = {
         "id": new_id("usr"),
         "name": body.name.strip(),
@@ -99,9 +103,14 @@ async def update_user(user_id: str, body: UserUpdate, user=Depends(require_role(
     if body.status is not None:
         updates["status"] = body.status
     if body.password:
+        if len(body.password) < MIN_PASSWORD:  # R3-05: dulu sandi 1 huruf diterima saat reset
+            raise HTTPException(status_code=400, detail=f"Kata sandi minimal {MIN_PASSWORD} karakter")
         updates["password_hash"] = hash_password(body.password)
     if updates:
         await db.users.update_one({"id": user_id}, {"$set": updates})
+    if body.password or (body.status is not None and body.status != "active"):
+        # R3-05: reset sandi / nonaktif → semua sesi lama dicabut (dulu tetap hidup 7 hari).
+        await db.sessions.delete_many({"user_id": user_id})
     doc = await db.users.find_one({"id": user_id}, {"_id": 0})
     await record(db, actor=user, action="update", entity_type="user", entity_id=user_id,
                  before=_no_pw(existing), after=_no_pw(doc),

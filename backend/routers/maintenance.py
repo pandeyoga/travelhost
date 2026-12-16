@@ -23,7 +23,7 @@ from services.maintenance import (
     MAINT_STATUSES,
     MAINT_TYPES,
     build_doc_reminders,
-    derive_status,
+    strip_costs,
     summary,
 )
 from services import preventive as preventive_svc
@@ -101,6 +101,8 @@ async def list_maintenance(vehicle_id: str = Query(default=None), status: str = 
         query["type"] = type
     docs = await get_db().maintenance_records.find(query, {"_id": 0}).sort(
         "scheduled_date", -1).skip(skip).to_list(limit)
+    if user.get("role") == "driver":  # R3-02: biaya bengkel bukan data kerja sopir
+        docs = strip_costs(docs)
     return safe_doc(docs)
 
 
@@ -117,7 +119,10 @@ async def maintenance_reminders(user=Depends(MAINT)):
 
 @router.get("/maintenance/summary")
 async def maintenance_summary(user=Depends(MAINT)):
-    return await summary(get_db())
+    res = await summary(get_db())
+    if user.get("role") == "driver":
+        res.pop("total_service_cost", None)
+    return res
 
 
 @router.get("/maintenance/preventive")
@@ -204,6 +209,8 @@ async def get_maintenance(maintenance_id: str, user=Depends(MAINT)):
     doc = await get_db().maintenance_records.find_one({"id": maintenance_id}, {"_id": 0})
     if not doc:
         raise HTTPException(status_code=404, detail="Catatan perawatan tidak ditemukan")
+    if user.get("role") == "driver":
+        doc = strip_costs([doc])[0]
     return safe_doc(doc)
 
 
@@ -218,6 +225,11 @@ async def update_maintenance(maintenance_id: str, body: MaintenanceUpdate, user=
         updates["type"] = "lainnya"
     if "status" in updates and updates["status"] not in MAINT_STATUSES:
         raise HTTPException(status_code=400, detail="Status perawatan tidak valid")
+    # R2-13: done/cancelled TERMINAL — dulu PATCH bisa `done → scheduled` / `cancelled → in_progress`
+    # (biaya pindah periode/ganda, armada salah status). Koreksi = catatan baru.
+    if rec.get("status") in ("done", "cancelled") and updates.get("status", rec.get("status")) != rec.get("status"):
+        raise HTTPException(status_code=400, detail=(
+            "Perawatan yang sudah selesai/dibatalkan tidak bisa diubah statusnya — buat catatan baru"))
     if "odometer" in updates:
         updates["odometer"] = float(updates["odometer"])
     if "cost" in updates:
@@ -233,7 +245,11 @@ async def update_maintenance(maintenance_id: str, body: MaintenanceUpdate, user=
                                              rec.get("vehicle_name"))
             await db.maintenance_records.update_one({"id": maintenance_id}, {"$set": updates})
     elif updates:
-        await db.maintenance_records.update_one({"id": maintenance_id}, {"$set": updates})
+        # CAS status: transisi paralel (mis. /complete) tak ditimpa diam-diam.
+        res = await db.maintenance_records.update_one({"id": maintenance_id, "status": rec.get("status")},
+                                                      {"$set": updates})
+        if not res.matched_count:
+            raise HTTPException(status_code=409, detail="Catatan perawatan baru saja berubah — muat ulang")
     doc = await db.maintenance_records.find_one({"id": maintenance_id}, {"_id": 0})
     # Sinkronkan status armada bila window berubah.
     if doc.get("status") == "in_progress":

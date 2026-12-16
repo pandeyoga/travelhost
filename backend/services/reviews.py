@@ -118,7 +118,8 @@ async def request_and_send(db, booking: dict, *, actor=None, source="auto") -> d
 
 async def get_context(db, token: str) -> dict:
     """Konteks halaman ulasan publik (nama, kode pesanan, rute). Raise ReviewError bila tak sah."""
-    row = await db[COLLECTION].find_one({"token": str(token or "").strip()}, {"_id": 0})
+    tok = str(token or "").strip()
+    row = await db[COLLECTION].find_one({"token": tok}, {"_id": 0}) if tok else None
     if not row:
         raise ReviewError("Tautan ulasan tidak dikenal atau sudah dicabut")
     if row.get("status") == STATUS_SUBMITTED:
@@ -137,7 +138,8 @@ async def get_context(db, token: str) -> dict:
 async def submit(db, token: str, *, rating, quote: str, name: str = "", role: str = "",
                  consent: bool = True) -> dict:
     """Simpan ulasan sebagai testimoni MENUNGGU MODERASI (approved=false)."""
-    row = await db[COLLECTION].find_one({"token": str(token or "").strip()}, {"_id": 0})
+    tok = str(token or "").strip()
+    row = await db[COLLECTION].find_one({"token": tok}, {"_id": 0}) if tok else None
     if not row:
         raise ReviewError("Tautan ulasan tidak dikenal atau sudah dicabut")
     if row.get("status") == STATUS_SUBMITTED:

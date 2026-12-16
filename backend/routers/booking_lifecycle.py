@@ -25,7 +25,7 @@ from schemas_booking import RejectBooking
 from services import booking_flow as bf
 from services import booking_search as bs
 from services.audit import record
-from services.availability import (find_conflicts, find_driver_conflicts,
+from services.availability import (assert_vehicle_bookable, find_conflicts, find_driver_conflicts,
                                    find_maintenance_conflicts, vehicle_lock)
 from services.events import emit
 from services.finance import derive_payment_status, recompute_booking_payment
@@ -58,6 +58,7 @@ async def approve_booking(booking_id: str, body: BookingApprove, user=Depends(MA
     vehicle = await db.vehicles.find_one({"id": body.vehicle_id}, {"_id": 0})
     if not vehicle:
         raise HTTPException(status_code=400, detail="Armada tidak ditemukan")
+    assert_vehicle_bookable(vehicle)  # R2-06
     driver = None
     if body.driver_id:
         driver = await db.drivers.find_one({"id": body.driver_id}, {"_id": 0})
@@ -79,7 +80,12 @@ async def approve_booking(booking_id: str, body: BookingApprove, user=Depends(MA
         price, drop_promo = await bs.repriced_fields(db, booking, vehicle)
         if not price:
             raise HTTPException(status_code=400, detail="Harga otomatis tidak tersedia untuk unit/rute ini — isi harga manual")
-    price["payment_status"] = derive_payment_status(money(booking.get("paid_amount")), price["total_amount"])
+    paid = money(booking.get("paid_amount"))
+    if price["total_amount"] < paid:  # R2-03: jaga paid ≤ total (sama dgn reschedule)
+        raise HTTPException(status_code=400, detail=(
+            f"Total baru Rp {price['total_amount']:,} di bawah yang sudah dibayar Rp {paid:,} — "
+            "naikkan harga atau batalkan dengan refund").replace(",", "."))
+    price["payment_status"] = derive_payment_status(paid, price["total_amount"])
     # RC-16 (anti-TOCTOU): re-cek + set confirmed harus serial per armada.
     async with vehicle_lock(db, body.vehicle_id):
         conflicts = await find_conflicts(db, body.vehicle_id, start_iso, end_iso, exclude_id=booking_id)
@@ -139,6 +145,8 @@ async def reject_booking(booking_id: str, body: Optional[RejectBooking] = None, 
         from services import promos as promo_svc
         await promo_svc.release(db, booking["promo_id"])
     await release_booking_resources(db, booking)
+    from services.booking_cancel import apply_cancel_effects  # R2-01: void invoice dll.
+    await apply_cancel_effects(db, booking, reason="Permintaan ditolak")
     res = await db.bookings.find_one({"id": booking_id}, {"_id": 0})
     await record(db, actor=user, action="reject", entity_type="booking", entity_id=booking_id,
                  summary=f"Tolak permintaan booking {res.get('code')}" + (f": {reason[:120]}" if reason else ""))

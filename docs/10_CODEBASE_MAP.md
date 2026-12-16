@@ -379,3 +379,16 @@ frontend calendarCore.js     spanDayKeys, bucketByDay, segPrefix/segTitle, overl
 frontend CalendarMonthGrid · DayListPanel · DepartureCalendar · PublicSchedule   chip per hari + grup harian
 tests/test_calendar_multiday_r6.py BARU
 ```
+
+**Ronde 6b (2026-12-16) — audit data putaran 2 (R2 relasi/siklus hidup, R3 keamanan, R5 kunci)**
+```
+services/booking_cancel.py   apply_cancel_effects() — SSOT efek anak batal (void invoice, sub-charter, tautan lacak)
+services/availability.py     assert_vehicle_bookable() + BLOCKED_VEHICLE_STATUSES (SSOT lifecycle armada);
+                             named_lock: lock ber-PEMILIK (release hanya oleh pemiliknya)
+services/rbac_scope.py       driver_trip_scope() — trip & armada aktif milik sopir (locations, gps)
+services/maintenance.py      strip_costs() — proyeksi perawatan tanpa biaya utk sopir
+services/segments.py         _clean_criteria() — kriteria hanya skalar; regex di-escape
+routers/booking_public.py    _booking_by_token() — token wajib & compare_digest
+routers/public.py            lead-ads wajib LEAD_ADS_WEBHOOK_SECRET (deploy: compose, install, update.sh)
+tests/test_audit_fixes_r6b.py BARU
+```

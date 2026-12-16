@@ -25,7 +25,7 @@ from services import booking_flow as bf
 from services import booking_public as bp
 from services import booking_search as bs
 from services.audit import record
-from services.availability import (find_conflicts, find_maintenance_conflicts, vehicle_lock)
+from services.availability import (assert_vehicle_bookable, find_conflicts, find_maintenance_conflicts, vehicle_lock)
 from services.events import emit
 from services.pricing import get_dp_percent, get_pricing_rules
 
@@ -67,6 +67,13 @@ async def _status_fields(db, booking, reupload=False) -> dict:
     return {"status_url": url, "status_hint": hint}
 
 
+async def _sync_proof_mirror(db, booking_id: str, latest: str) -> None:
+    """R2-04: `booking.proof_status` = cermin. Selama masih ada bukti lain yang menunggu, cermin
+    tetap 'pending' (dulu bukti A yang diproses menimpa → penyapu hold membatalkan walau bukti B menunggu)."""
+    waiting = await db.payment_proofs.find_one({"booking_id": booking_id, "status": "pending"}, {"_id": 1})
+    await db.bookings.update_one({"id": booking_id}, {"$set": {"proof_status": "pending" if waiting else latest}})
+
+
 async def _proof_or_404(db, booking_id: str, proof_id: str):
     proof = await db.payment_proofs.find_one({"id": proof_id, "booking_id": booking_id},
                                             {"_id": 0})
@@ -86,6 +93,8 @@ async def verify_proof(booking_id: str, proof_id: str, body: ProofVerifyRequest,
     proof, booking = await _proof_or_404(db, booking_id, proof_id)
     if proof.get("status") == "verified":
         return {"verified": True, "already": True, "proof": safe_doc(proof)}
+    if proof.get("status") != "pending":  # R2-04: bukti yang sudah ditolak tidak bisa disahkan diam-diam
+        raise HTTPException(status_code=400, detail="Bukti ini sudah ditolak — minta pelanggan mengunggah ulang")
     amount = money(body.amount if body.amount is not None else proof.get("amount_claimed"))
     if amount <= 0:
         raise HTTPException(status_code=400,
@@ -108,7 +117,7 @@ async def verify_proof(booking_id: str, proof_id: str, body: ProofVerifyRequest,
         {"$set": {"status": "verified", "verified_by": user.get("email") or user.get("id"),
                   "verified_at": now_iso(), "amount_verified": amount,
                   "payment_id": (payment or {}).get("id") or "", "reject_reason": ""}})
-    await db.bookings.update_one({"id": booking_id}, {"$set": {"proof_status": "verified"}})
+    await _sync_proof_mirror(db, booking_id, "verified")
     await record(db, actor=user, action="update", entity_type="booking", entity_id=booking_id,
                  summary=f"Verifikasi bukti transfer {booking.get('code')} — "
                          f"Rp {int(amount):,}".replace(",", "."))
@@ -127,11 +136,15 @@ async def reject_proof(booking_id: str, proof_id: str, body: ProofRejectRequest,
         raise HTTPException(status_code=400,
                             detail="Bukti ini sudah diverifikasi — tidak bisa ditolak. "
                                    "Gunakan pembatalan/refund bila perlu koreksi.")
-    await db.payment_proofs.update_one(
-        {"id": proof_id},
+    if proof.get("status") == "rejected":  # idempotent — tanpa WA tolak ganda
+        return {"rejected": True, "proof_id": proof_id, "already": True}
+    won = await db.payment_proofs.update_one(
+        {"id": proof_id, "status": "pending"},  # CAS: verifikasi paralel menang → jangan timpa
         {"$set": {"status": "rejected", "reject_reason": body.reason[:240],
                   "verified_by": user.get("email") or user.get("id"), "verified_at": now_iso()}})
-    await db.bookings.update_one({"id": booking_id}, {"$set": {"proof_status": "rejected"}})
+    if not won.matched_count:
+        raise HTTPException(status_code=409, detail="Bukti baru saja diproses — muat ulang")
+    await _sync_proof_mirror(db, booking_id, "rejected")
     await record(db, actor=user, action="update", entity_type="booking", entity_id=booking_id,
                  summary=f"Tolak bukti transfer {booking.get('code')}: {body.reason[:80]}")
     await emit(db, "booking.payment_proof_rejected", {
@@ -166,12 +179,18 @@ async def approve_hold(booking_id: str, body: ApproveHoldRequest, user=Depends(M
     vehicle = await db.vehicles.find_one({"id": vehicle_id}, {"_id": 0})
     if not vehicle:
         raise HTTPException(status_code=400, detail="Armada tidak ditemukan")
+    assert_vehicle_bookable(vehicle)  # R2-06
     start_iso, end_iso = booking.get("start_datetime"), booking.get("end_datetime")
     total = money(booking.get("total_amount"))
     price_set, drop_promo = {}, ""
     if body.recompute_price is not False or total <= 0:
         price_set, drop_promo = await bs.repriced_fields(db, booking, vehicle)
         total = price_set.get("total_amount", total)
+    paid = money(booking.get("paid_amount"))
+    if total <= 0 or total < paid:  # R2-03: hold butuh harga > 0 & tak boleh di bawah terbayar
+        raise HTTPException(status_code=400, detail=(
+            "Harga otomatis tidak tersedia untuk unit/rute ini" if total <= 0 else
+            f"Total baru Rp {total:,} di bawah yang sudah dibayar Rp {paid:,}".replace(",", ".")))
     if not price_set:  # harga dipertahankan — tetap jaga INV-1 (base = total − Σ add-on)
         price_set = {"total_amount": total, "base_price": total - sum(
             money(a.get("amount")) for a in booking.get("add_ons") or [])}

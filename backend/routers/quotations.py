@@ -7,6 +7,7 @@ INV-19: penawaran 'accepted' → 1 booking; tak boleh double-convert.
 
 Urutan rute: literal & sub-path didefinisikan sebelum param generik /{quotation_id}.
 """
+import re
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 
@@ -17,7 +18,7 @@ from core_utils import new_id, now_iso, safe_doc
 from db import get_db
 from dependencies import require_section
 from schemas import QuotationConvert, QuotationDraftCreate, QuotationDraftUpdate
-from services.availability import (find_conflicts, find_driver_conflicts, find_maintenance_conflicts, named_lock,
+from services.availability import (assert_vehicle_bookable, find_conflicts, find_driver_conflicts, find_maintenance_conflicts, named_lock,
                                    vehicle_lock)
 from services.audit import record
 from services.counters import next_booking_code
@@ -60,9 +61,9 @@ async def list_quotations(status: str = Query(default=None), lead_id: str = Quer
     if lead_id:
         query["lead_id"] = lead_id
     if q:
-        query["$or"] = [{"customer_name": {"$regex": q, "$options": "i"}},
-                        {"number": {"$regex": q, "$options": "i"}},
-                        {"destination": {"$regex": q, "$options": "i"}}]
+        query["$or"] = [{"customer_name": {"$regex": re.escape(str(q)), "$options": "i"}},
+                        {"number": {"$regex": re.escape(str(q)), "$options": "i"}},
+                        {"destination": {"$regex": re.escape(str(q)), "$options": "i"}}]
     docs = await db.quotations.find(query, {"_id": 0}).sort("created_at", -1).skip(skip).to_list(limit)
     return safe_doc(docs)
 
@@ -276,6 +277,7 @@ async def _convert_quotation(db, quotation_id: str, body: QuotationConvert, user
     vehicle = await db.vehicles.find_one({"id": body.vehicle_id}, {"_id": 0})
     if not vehicle:
         raise HTTPException(status_code=400, detail="Armada tidak ditemukan")
+    assert_vehicle_bookable(vehicle)  # R2-06
     driver = None
     if body.driver_id:
         driver = await db.drivers.find_one({"id": body.driver_id}, {"_id": 0})

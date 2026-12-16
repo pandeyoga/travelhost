@@ -8,6 +8,8 @@ from fastapi import APIRouter, Body, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
 import hashlib
+import hmac
+import os
 import re
 import secrets
 from datetime import datetime
@@ -374,6 +376,14 @@ async def public_lead_ads(provider: str, body: LeadAdsPayload, request: Request)
     Channel dipaksa `{provider}_ads`; auto-assign agent + emit lead.created (memicu otomasi E1/E2).
     """
     _rate_guard(request, "lead-ads", 60, 60)
+    # R3-04: dulu tanpa autentikasi → siapa pun membuat lead "sudah setuju promosi" & memicu WA
+    # balasan otomatis berisi teks pilihannya ke nomor sembarang. Kini wajib shared secret
+    # (header X-Lead-Ads-Token / Bearer); secret belum diset → tolak (fail-closed, seperti webhook GPS).
+    secret = os.environ.get("LEAD_ADS_WEBHOOK_SECRET", "")
+    auth = request.headers.get("authorization") or ""
+    provided = request.headers.get("x-lead-ads-token") or (auth[7:].strip() if auth.lower().startswith("bearer ") else "")
+    if not secret or not hmac.compare_digest(provided.encode(), secret.encode()):
+        raise HTTPException(status_code=401, detail="Token webhook Lead Ads tidak valid")
     if provider.lower() not in ads_service.PROVIDERS:
         raise HTTPException(status_code=400, detail="Provider tidak didukung (meta|google|tiktok)")
     payload = body.model_dump()

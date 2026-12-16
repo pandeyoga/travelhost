@@ -21,6 +21,11 @@ router = APIRouter(prefix="/api", tags=["auth"])
 _SESSION_DAYS = 7
 _LOGIN_FAIL_LIMIT = 8          # maksimum kegagalan per (ip+email)
 _LOGIN_FAIL_WINDOW = 300.0     # dalam 5 menit (sliding)
+# R3-05: batas per AKUN (lintas IP) — dulu hanya per (ip+email): ganti IP = tebak sandi tanpa batas.
+_ACCT_FAIL_LIMIT = 30
+_ACCT_FAIL_WINDOW = 900.0
+# Hash dummy agar waktu respons email tak terdaftar ≈ email terdaftar (enumerasi akun via waktu).
+_DUMMY_HASH = hash_password("dummy-password-for-timing")
 
 
 def _actor(user):
@@ -35,15 +40,19 @@ async def login(body: LoginRequest, request: Request):
     fkey = f"login:{ip}:{email}"
 
     # Rate-limit: blokir sementara bila kegagalan beruntun melampaui ambang (RC-10: persisten).
-    if await ratelimit.failure_count_db(db, fkey, _LOGIN_FAIL_WINDOW) >= _LOGIN_FAIL_LIMIT:
+    akey = f"login-acct:{email}"
+    if await ratelimit.failure_count_db(db, fkey, _LOGIN_FAIL_WINDOW) >= _LOGIN_FAIL_LIMIT or \
+            await ratelimit.failure_count_db(db, akey, _ACCT_FAIL_WINDOW) >= _ACCT_FAIL_LIMIT:
         await record(db, actor={"name": email}, action="login_blocked", entity_type="auth",
                      entity_id=email, summary=f"Login diblokir sementara (rate-limit): {email} @ {ip}")
         raise HTTPException(status_code=429,
                             detail="Terlalu banyak percobaan masuk. Coba lagi beberapa menit.")
 
     user = await db.users.find_one({"email": email})
-    if not user or not verify_password(body.password, user.get("password_hash", "")):
+    ok = verify_password(body.password, (user or {}).get("password_hash") or _DUMMY_HASH)
+    if not user or not ok:
         await ratelimit.note_failure_db(db, fkey, _LOGIN_FAIL_WINDOW)
+        await ratelimit.note_failure_db(db, akey, _ACCT_FAIL_WINDOW)
         await record(db, actor={"name": email}, action="login_failed", entity_type="auth",
                      entity_id=email, summary=f"Login GAGAL: {email} @ {ip}")
         raise HTTPException(status_code=401, detail="Email atau kata sandi salah")
@@ -62,6 +71,7 @@ async def login(body: LoginRequest, request: Request):
             pass  # migrasi opsional; jangan gagalkan login
 
     await ratelimit.clear_failures_db(db, fkey)
+    await ratelimit.clear_failures_db(db, akey)
     token = new_token()
     expires_dt = datetime.now(timezone.utc) + timedelta(days=_SESSION_DAYS)
     expires_at = expires_dt.isoformat()

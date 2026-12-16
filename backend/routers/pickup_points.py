@@ -10,7 +10,7 @@ from io import BytesIO
 
 from core_utils import new_id, now_iso, safe_doc
 from db import get_db
-from dependencies import require_section
+from dependencies import require_role, require_section
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from schemas import (
@@ -27,6 +27,9 @@ router = APIRouter(prefix="/api", tags=["master-data"])
 BOOKINGS = require_section("bookings")
 MASTER = require_section("masterdata")
 CITIES = require_section("customers")
+# R3-02: titik jemput master hanya dibuat manajer (dulu section bookings → sopir bisa menulis master
+# & mengaktifkan ulang titik yang dinonaktifkan admin).
+MANAGER = require_role("owner", "ops_admin")
 
 
 def _clean(name: str) -> str:
@@ -50,7 +53,7 @@ async def list_pickup_points(user=Depends(BOOKINGS)):
 
 
 @router.post("/pickup-points")
-async def create_pickup_point(body: PickupPointCreate, user=Depends(BOOKINGS)):
+async def create_pickup_point(body: PickupPointCreate, user=Depends(MANAGER)):
     """Quick-add master. Idempotent: nama yang sudah ada (case-insensitive) dikembalikan, bukan duplikat."""
     db = get_db()
     name = body.name.strip()

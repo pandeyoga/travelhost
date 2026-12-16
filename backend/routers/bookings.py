@@ -15,7 +15,7 @@ from core_utils import money, new_id, now_iso, safe_doc
 from db import get_db
 from dependencies import require_role, require_section
 from schemas import BookingCreate, BookingReschedule, BookingUpdate, CancelBooking, GroupBookingCreate
-from services.availability import find_conflicts, find_driver_conflicts, find_maintenance_conflicts, vehicle_lock, driver_lock
+from services.availability import assert_vehicle_bookable, find_conflicts, find_driver_conflicts, find_maintenance_conflicts, vehicle_lock, driver_lock
 from services.rbac_scope import can_view_booking, scope_bookings_query
 from services.audit import record
 from services.counters import next_booking_code
@@ -166,6 +166,7 @@ async def create_booking(body: BookingCreate, user=Depends(MANAGER)):
     vehicle = await db.vehicles.find_one({"id": body.vehicle_id}, {"_id": 0})
     if not vehicle:
         raise HTTPException(status_code=400, detail="Armada tidak ditemukan")
+    assert_vehicle_bookable(vehicle)  # R2-06
     driver = None
     if body.driver_id:
         driver = await db.drivers.find_one({"id": body.driver_id}, {"_id": 0})
@@ -269,6 +270,7 @@ async def create_group_booking(body: GroupBookingCreate, user=Depends(MANAGER)):
         vehicle = await db.vehicles.find_one({"id": u.vehicle_id}, {"_id": 0})
         if not vehicle:
             raise HTTPException(status_code=400, detail=f"Unit #{idx + 1}: armada tidak ditemukan")
+        assert_vehicle_bookable(vehicle)  # R2-06
         driver = None
         if u.driver_id:
             driver = await db.drivers.find_one({"id": u.driver_id}, {"_id": 0})
@@ -477,6 +479,11 @@ async def confirm_booking(booking_id: str, user=Depends(MANAGER)):
     if booking.get("status") not in CONFIRMABLE:
         raise HTTPException(status_code=400, detail=(
             f"Booking berstatus '{booking.get('status')}' tidak bisa dikonfirmasi"))
+    # R2-02: prasyarat `confirmed` sama dgn /approve — permintaan web (pending) bisa tanpa armada &
+    # Rp0; dulu lolos (cek bentrok dgn vehicle_id kosong = []) → booking confirmed tanpa unit/harga.
+    if not booking.get("vehicle_id") or money(booking.get("total_amount")) <= 0:
+        raise HTTPException(status_code=400, detail=(
+            "Booking belum punya armada/harga — gunakan Setujui (pilih armada & harga) dulu"))
     # RC-16 (anti-TOCTOU): cek-bentrok + set-status harus serial per armada — dua booking
     # BERBEDA utk armada sama bisa dikonfirmasi paralel (status pending tak saling memblok).
     async with vehicle_lock(db, booking.get("vehicle_id")):
@@ -524,6 +531,14 @@ async def cancel_booking(booking_id: str, body: Optional[CancelBooking] = None, 
         raise HTTPException(status_code=400, detail="Booking sudah selesai — tidak bisa dibatalkan")
     if booking.get("status") == "cancelled":
         return safe_doc(booking)
+    # R2-07: trip yang SEDANG di jalan tidak dibatalkan diam-diam (armada dilepas padahal masih membawa
+    # penumpang; km & fee sopir hilang). Selesaikan trip dulu, lalu tagih/refund sesuai kesepakatan.
+    on_road = await db.trips.find_one({"booking_id": booking_id, "status": {"$in": ["to_pickup", "on_trip"]}},
+                                      {"_id": 0, "status": 1})
+    if booking.get("status") == "ongoing" or on_road:
+        raise HTTPException(status_code=400, detail=(
+            "Perjalanan sedang berlangsung — selesaikan trip (Selesaikan booking) dulu, "
+            "lalu catat refund/penyesuaian bila perlu"))
     # E21: normalisasi + validasi nilai denda/refund
     reason = ""
     cfee = 0.0
@@ -609,6 +624,8 @@ async def reschedule_booking(booking_id: str, body: BookingReschedule, user=Depe
     vehicle = await db.vehicles.find_one({"id": vehicle_id}, {"_id": 0})
     if not vehicle:
         raise HTTPException(status_code=400, detail="Armada tidak ditemukan")
+    if vehicle_id != booking.get("vehicle_id"):
+        assert_vehicle_bookable(vehicle)  # R2-06 (unit baru saja; unit lama tetap boleh digeser)
     # RC-16 (anti-TOCTOU): re-cek + update jadwal harus serial per armada tujuan.
     async with vehicle_lock(db, vehicle_id):
         conflicts = await find_conflicts(db, vehicle_id, start_iso, end_iso, exclude_id=booking_id)

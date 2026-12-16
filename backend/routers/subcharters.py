@@ -77,6 +77,8 @@ async def create_subcharter(body: SubcharterCreate, user=Depends(PARTNERS)):
     booking = await db.bookings.find_one({"id": body.booking_id}, {"_id": 0})
     if not booking:
         raise HTTPException(status_code=400, detail="Booking tidak ditemukan")
+    if booking.get("status") in ("cancelled", "completed"):  # R2-05: COGS utk pesanan batal/selesai
+        raise HTTPException(status_code=400, detail="Booking sudah dibatalkan/selesai — tidak bisa dibuat sub-charter")
     partner = await db.partners.find_one({"id": body.partner_id}, {"_id": 0})
     if not partner:
         raise HTTPException(status_code=400, detail="Mitra tidak ditemukan")
@@ -184,6 +186,9 @@ async def confirm_subcharter(subcharter_id: str, user=Depends(PARTNERS)):
         raise HTTPException(status_code=404, detail="Sub-charter tidak ditemukan")
     if sc.get("status") != "requested":
         raise HTTPException(status_code=400, detail="Order sudah dikonfirmasi/selesai/dibatalkan")
+    bk = await db.bookings.find_one({"id": sc.get("booking_id")}, {"_id": 0, "status": 1}) or {}
+    if bk.get("status") == "cancelled":  # R2-05: jangan bukukan biaya mitra utk pesanan batal
+        raise HTTPException(status_code=400, detail="Booking induk sudah dibatalkan — batalkan order sub-charter ini")
     # E-10: KLAIM status dulu (CAS) — dulu cek-lalu-tulis: dua klik paralel = COGS ganda.
     claimed = await db.subcharters.update_one({"id": subcharter_id, "status": "requested"},
                                               {"$set": {"status": "confirmed", "confirmed_at": now_iso()}})

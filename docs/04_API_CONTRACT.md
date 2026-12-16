@@ -600,8 +600,13 @@ POST /api/pickup-points                  owner|ops_admin saja (dulu section book
 POST /api/subcharters                    booking cancelled|completed → 400; confirm saat booking batal → 400 (R2-05)
 PATCH /api/maintenance/{id}              status done|cancelled terminal → 400; CAS status (R2-13)
 POST /api/users · PATCH /api/users/{id}  sandi minimal 8; reset sandi / nonaktif → semua sesi user dicabut (R3-05)
-POST /api/auth/login                     + batas kegagalan per AKUN (30/15 mnt, lintas IP); waktu respons
-                                         email tak terdaftar disamakan (hash dummy) (R3-05)
+POST /api/auth/login                     + per AKUN (≥30 gagal/15 mnt, lintas IP) = PERLAMBATAN 2–10 dtk, bukan
+                                         blokir (blokir bisa dipakai mengunci owner); per (IP+email) tetap 429;
+                                         waktu respons email tak terdaftar disamakan (hash dummy) (R3-05)
+DP 0% (pricing_rules.dp_percent=0)       tidak dibaca 30%. Tidak ada hold tanpa DP: pesanan web mode hold_dp →
+                                         `pending` (ACC ops); POST /bookings & /booking-groups require_dp →
+                                         langsung confirmed; hold lama ber-DP 0 tidak dibatalkan penyapu (E-35)
+POST /api/subcharters/{id}/settle        mencatat SISA (biaya − Σ pelunasan parsial); unik `settle_of`
 # Audit putaran 2 — R4 (jalur tidak bahagia):
 POST /api/bookings/{id}/cancel · /reject CAS juga pada paid_amount; pembayaran masuk di sela validasi → 409 (R4-01)
 paid_amount HANYA digerakkan $inc atomik (pembayaran & refund batal); selesai-trip/booking hanya

@@ -40,13 +40,20 @@ export const PAYMENT_STATUS = {
   belum_bayar: { label: "Belum Bayar", tone: "danger" },
   dp: { label: "DP", tone: "warning" },
   lunas: { label: "Lunas", tone: "success" },
-  selesai: { label: "Selesai", tone: "info" },
+  // L-26/R2-08: `selesai` tak lagi ditulis backend (RC-02) — label hanya untuk data lama.
+  selesai: { label: "Selesai (data lama)", tone: "info" },
 };
 export function paymentState(booking) {
   const b = booking || {};
   const paid = Number(b.paid_amount || 0);
   const dp = Number(b.dp_amount || 0);
-  if (b.status === "cancelled") return paid > 0 ? { label: "Denda ditahan", tone: "neutral" } : { label: "—", tone: "neutral" };
+  // L-26/R2-08: booking batal — "Denda ditahan" HANYA bila ada denda tercatat yang menutup uang tertahan.
+  // Dulu setiap uang tertahan dinamai denda walau jalur batal tidak mencatat denda (perlu keputusan refund).
+  if (b.status === "cancelled") {
+    if (paid <= 0) return { label: "—", tone: "neutral" };
+    const fee = Number(b.cancellation_fee || 0);
+    return fee > 0 && paid <= fee ? { label: "Denda ditahan", tone: "neutral" } : { label: "Uang tertahan", tone: "warning" };
+  }
   if (b.status === "hold" && paid > 0 && dp > 0 && paid < dp) return { label: "DP kurang", tone: "danger" };
   return PAYMENT_STATUS[b.payment_status || "belum_bayar"] || { label: b.payment_status || "-", tone: "neutral" };
 }

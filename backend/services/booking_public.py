@@ -41,7 +41,7 @@ from services.availability import (
 from services.counters import next_booking_code
 from services.events import emit
 from services.geo import parse_iso
-from services.identity import ensure_customer, normalize_phone
+from services.identity import ensure_customer, normalize_email, normalize_phone
 from services.pricing import dp_amount_for, get_dp_percent, get_pricing_rules, span_days
 from services.refs import (
     destination_normalize,
@@ -216,7 +216,7 @@ async def create_booking(db, payload: dict, *, ip: str = "") -> dict:
         "promo_discount": money((quote or {}).get("discount")),
         "promo_id": (promo_doc or {}).get("id") or "",
         "pickup_address": str(payload.get("pickup_address") or "")[:240],
-        "contact_phone": phone, "contact_email": str(payload.get("email") or "")[:160],
+        "contact_phone": phone, "contact_email": normalize_email(str(payload.get("email") or "")[:160]),
         "source": "web_booking" if service != bf.SERVICE_REQUEST_ONLY else "public",
         "public_token": token,
         "public_idempotency_key": idem or None,
@@ -237,6 +237,7 @@ async def create_booking(db, payload: dict, *, ip: str = "") -> dict:
         pass
 
     consumed = False
+    replay = None
     try:
         if promo_doc:
             consumed = await promo_svc.consume(db, promo_doc)
@@ -247,12 +248,19 @@ async def create_booking(db, payload: dict, *, ip: str = "") -> dict:
             # tepat sebelum menulis (RC-16). Tanpa ini, dua pemesan paralel bisa sama-sama
             # lolos cek lalu sama-sama menahan unit yang sama.
             async with vehicle_lock(db, doc["vehicle_id"]):
-                await assert_free(db, doc["vehicle_id"], start_iso, end_iso)
-                await db.bookings.insert_one(dict(doc))
+                # L-58/R4-19: kunci idempoten dicek ULANG di dalam mutex, SEBELUM assert_free —
+                # dulu kiriman ulang (klik ganda/retry) dengan kunci sama ditolak "Unit ini baru saja
+                # dipesan orang lain" oleh booking milik pemesan sendiri → pemesan mengira gagal.
+                replay = await _prior_by_idem(db, idem)
+                if not replay:
+                    await assert_free(db, doc["vehicle_id"], start_iso, end_iso)
+                    await db.bookings.insert_one(dict(doc))
         else:
-            if doc["vehicle_id"]:
-                await assert_free(db, doc["vehicle_id"], start_iso, end_iso)
-            await db.bookings.insert_one(dict(doc))
+            replay = await _prior_by_idem(db, idem)
+            if not replay:
+                if doc["vehicle_id"]:
+                    await assert_free(db, doc["vehicle_id"], start_iso, end_iso)
+                await db.bookings.insert_one(dict(doc))
     except DuplicateKeyError:
         if consumed and promo_doc:
             await promo_svc.release(db, promo_doc.get("id"))
@@ -264,6 +272,10 @@ async def create_booking(db, payload: dict, *, ip: str = "") -> dict:
         if consumed and promo_doc:
             await promo_svc.release(db, promo_doc.get("id"))
         raise
+    if replay:  # kiriman ulang → kembalikan pesanan YANG SAMA (kuota promo tak terpakai dua kali)
+        if consumed and promo_doc:
+            await promo_svc.release(db, promo_doc.get("id"))
+        return {**created_payload(replay, flow), "duplicate": True}
 
     await emit(db, "booking.requested", {
         "booking_id": doc["id"], "code": doc["code"], "customer_id": customer["id"],
@@ -278,6 +290,12 @@ async def create_booking(db, payload: dict, *, ip: str = "") -> dict:
     }, source="public", ref_type="booking", ref_id=doc["id"],
         dedupe_key=f"booking.requested:{doc['id']}")
     return created_payload(doc, flow)
+
+
+async def _prior_by_idem(db, idem: str):
+    if not idem:
+        return None
+    return await db.bookings.find_one({"public_idempotency_key": idem}, {"_id": 0})
 
 
 async def assert_free(db, vehicle_id, start_iso, end_iso):
@@ -495,9 +513,12 @@ async def cancel_public(db, booking: dict, reason: str = "") -> dict:
     from services.trips import release_booking_resources
     await release_booking_resources(db, booking)
     await apply_cancel_effects(db, booking, reason="Dibatalkan pelanggan")
+    from services.identity import booking_contact_phone
     await emit(db, "booking.cancelled", {
         "booking_id": booking["id"], "code": booking.get("code"),
         "customer_name": booking.get("customer_name"), "by": "pelanggan",
+        # A1-14: dulu tanpa nomor → otomasi WA pembatalan selalu terlewati untuk batal publik.
+        "phone": await booking_contact_phone(db, booking),
     }, source="public", ref_type="booking", ref_id=booking["id"],
         dedupe_key=f"booking.cancelled:{booking['id']}")
     return {"cancelled": True, "code": booking.get("code")}

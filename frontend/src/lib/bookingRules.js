@@ -27,7 +27,7 @@ export const canComplete = (b, now = Date.now()) => {
 
 // Anak booking multi-unit (group_code) dibayar di level GRUP (alokasi DP-dulu + konfirmasi serentak).
 export const canPay = (b) => Boolean(b) && !b.group_code
-  && !["cancelled", "pending"].includes(b.status) && !["lunas", "selesai"].includes(b.payment_status);
+  && !["cancelled", "pending"].includes(b.status) && b.payment_status !== "lunas";
 
 export const canSendInvoiceWa = (b) => Boolean(b?.has_invoice);
 

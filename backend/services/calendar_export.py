@@ -18,12 +18,14 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill, Border, Side
 
 from services.geo import BUSINESS_TZ, parse_iso
+from services.statuses import BOOKING_STATUS_LABEL, PAYMENT_STATUS_LABEL
 from services.xlsx_safe import defuse_formulas
 
 _MONTHS = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"]
 _MONTHS_FULL = ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September", "Oktober", "November", "Desember"]
-STATUS_ID = {"pending": "Menunggu", "hold": "Hold", "confirmed": "Terkonfirmasi", "ongoing": "Berjalan", "completed": "Selesai", "cancelled": "Dibatalkan", "draft": "Draft"}
-PAY_ID = {"lunas": "Lunas", "dp": "DP", "belum_bayar": "Belum Bayar", "selesai": "Selesai"}
+# L-64: label dari kamus SSOT (services.statuses) — dulu salinan lokal ber-`draft`/`selesai` mati.
+STATUS_ID = dict(BOOKING_STATUS_LABEL)
+PAY_ID = dict(PAYMENT_STATUS_LABEL)
 COLS = ["Kode", "Berangkat", "Kembali", "Pelanggan", "Armada", "Driver", "Rute", "Status", "Bayar", "Total"]
 COLS_GROUPED = ["Kode", "Berangkat", "Kembali", "Pelanggan", "Driver", "Rute", "Status", "Bayar", "Total"]  # tanpa Armada
 

@@ -10,10 +10,12 @@ event trip.* memakai variabel yang sama & lengkap (SSOT).
 
 
 async def customer_phone(db, booking):
+    """L-59/A1-14: SATU fungsi nomor kontak booking (services.identity.booking_contact_phone) —
+    dulu event trip.* hanya memakai telepon master, konfirmasi master-dulu, hold memakai pemesan."""
     if not booking:
         return None
-    c = await db.customers.find_one({"id": booking.get("customer_id")}, {"_id": 0, "phone": 1}) or {}
-    return c.get("phone")
+    from services.identity import booking_contact_phone
+    return await booking_contact_phone(db, booking) or None
 
 
 async def build_wa_payload(db, booking, trip=None):

@@ -21,8 +21,9 @@ from services.crm import (LEAD_STAGE_SET, LEAD_STAGES, OPEN_STAGES, STAGE_LABEL,
                           assignable_agents, auto_assign_agent, log_activity)
 from services.events import emit
 from services.growth import apply_lead_growth
-from services.identity import ensure_customer, find_customer_by_identity, normalize_phone
-from services.refs import destination_or_400
+from services.identity import ensure_customer, find_customer_by_identity, normalize_email, normalize_phone
+from services.availability import named_lock
+from services.refs import destination_or_400, must_be_choice
 
 router = APIRouter(prefix="/api", tags=["leads"])
 CRM = require_section("crm")
@@ -138,7 +139,8 @@ async def create_lead(body: LeadCreate, user=Depends(CRM)):
     db = get_db()
     # INV-REF-02 batch 2: destinasi lead ERP wajib dari master (jalur publik: normalisasi lunak).
     destination = await destination_or_400(db, body.destination, field_label="Destinasi lead")
-    stage = body.stage if body.stage in LEAD_STAGE_SET else "new"
+    # L-64/E-50: tahap di luar kamus DITOLAK (400) — dulu `stage:"hot"` diam-diam jadi `new`.
+    stage = must_be_choice(body.stage, LEAD_STAGES, field_label="Tahap lead", default="new")
     assigned = body.assigned_to
     if assigned:
         if not await db.users.find_one({"id": assigned}):
@@ -151,7 +153,7 @@ async def create_lead(body: LeadCreate, user=Depends(CRM)):
     linked = await find_customer_by_identity(db, phone=body.phone, email=body.email)
     doc = {
         "id": new_id("led"), "customer_name": body.customer_name.strip(),
-        "phone": body.phone or "", "phone_normalized": norm, "email": body.email or "",
+        "phone": body.phone or "", "phone_normalized": norm, "email": normalize_email(body.email),
         "source": body.source or "manual", "stage": stage, "assigned_to": assigned,
         "destination": destination, "trip_date": body.trip_date,
         "pax": int(body.pax or 0), "message": body.message or "",
@@ -219,6 +221,13 @@ async def update_lead(lead_id: str, body: LeadUpdate, user=Depends(CRM)):
         else:
             updates["consent_at"] = now_iso() if updates["marketing_consent"] else None
             updates["consent_source"] = f"admin:{user.get('email') or user.get('id')}"
+    if "phone" in updates:  # L-59/A1-30: kunci identitas ikut nomor baru (Contact 360 & WA masuk)
+        updates["phone_normalized"] = normalize_phone(updates["phone"])
+    if "email" in updates:
+        updates["email"] = normalize_email(updates["email"])
+    if "stage" in updates:  # L-64: stage tidak dikoersi diam-diam (jalur resmi: POST /leads/{id}/stage)
+        updates["stage"] = must_be_choice(updates["stage"], LEAD_STAGES, field_label="Tahap lead",
+                                          default=lead.get("stage"))
     if updates:
         updates["last_activity_at"] = now_iso()
         await db.leads.update_one({"id": lead_id}, {"$set": updates})
@@ -242,8 +251,19 @@ async def delete_lead(lead_id: str, user=Depends(CRM)):
         raise HTTPException(status_code=400, detail="Lead yang sudah menang/terkonversi tidak bisa dihapus")
     if await db.quotations.find_one({"lead_id": lead_id, "status": "converted"}, {"_id": 0, "id": 1}):
         raise HTTPException(status_code=400, detail="Lead punya penawaran yang sudah jadi booking")
-    await db.leads.delete_one({"id": lead_id})
+    # L-61/R2-10: penawaran (dokumen penjualan bernomor) yang merujuk lead → RESTRICT (dulu
+    # `quotations.lead_id` yatim); percakapan → SET NULL; aktivitas = anak milik → CASCADE.
+    async with named_lock(db, f"lead:{lead_id}"):
+        n_quo = await db.quotations.count_documents({"lead_id": lead_id})
+        if n_quo:
+            raise HTTPException(status_code=400, detail=(
+                f"Lead masih dirujuk {n_quo} penawaran — hapus/tolak penawarannya dulu, atau tandai lead 'lost'"))
+        await db.leads.delete_one({"id": lead_id})
+        if await db.quotations.find_one({"lead_id": lead_id}, {"_id": 1}):  # penawaran lahir bersamaan
+            await db.leads.insert_one(dict(lead))
+            raise HTTPException(status_code=409, detail="Lead baru saja dibuatkan penawaran — penghapusan dibatalkan")
     await db.lead_activities.delete_many({"lead_id": lead_id})
+    await db.conversations.update_many({"lead_id": lead_id}, {"$set": {"lead_id": None}})
     await record(db, actor=user, action="delete", entity_type="lead", entity_id=lead_id,
                  before=lead, summary=f"Hapus lead {lead.get('customer_name')}")
     return {"ok": True, "id": lead_id}

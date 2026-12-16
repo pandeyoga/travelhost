@@ -130,13 +130,23 @@ async def build_conversion(db, event_type: str, payload: dict):
             return None
         booking, customer, lead = await _context_for_booking(db, booking_id)
         value = money(booking.get("total_amount") or payload.get("total_amount") or 0)
-        return kind, booking_id, {
+        ref_id, code = booking_id, booking.get("code") or payload.get("code") or ""
+        gid = booking.get("group_id")
+        if isinstance(gid, str) and gid:
+            # L-65/C-11: rombongan = SATU konversi bernilai Σ unit aktif (dulu nilai = unit pertama
+            # saja, dan pada grup ber-DP tiap unit dilaporkan sebagai pembelian terpisah).
+            kids = await db.bookings.find({"group_id": gid, "status": {"$ne": "cancelled"}},
+                                          {"_id": 0, "total_amount": 1}).to_list(500)
+            value = sum(money(k.get("total_amount")) for k in kids) or value
+            ref_id = gid
+            code = payload.get("code") or code
+        return kind, ref_id, {
             "value": value,
             "identifiers": identifiers_from_lead(lead, customer),
             "channel": (lead or {}).get("channel") or "",
             # S-14: tanpa lead → pakai persetujuan pelanggan; tak tercatat = TIDAK setuju (dulu True).
             "consent_granted": _consent_of(lead, customer),
-            "meta_extra": {"booking_code": booking.get("code") or payload.get("code") or "",
+            "meta_extra": {"booking_code": code,
                            "lead_id": (lead or {}).get("id") or ""},
         }
     payment_id = payload.get("payment_id")

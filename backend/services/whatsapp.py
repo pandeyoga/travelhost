@@ -18,6 +18,8 @@ import secrets
 from datetime import datetime, timedelta, timezone
 
 import httpx
+from pymongo import ReturnDocument
+from pymongo.errors import DuplicateKeyError
 
 from core_utils import new_id, now_iso
 from services.events import render_template
@@ -386,7 +388,9 @@ async def _company_name(db):
 
 def phone_variants(phone) -> list:
     """Semua bentuk nomor yang sama (0812…, 62812…, +62812…) — dulu pesan keluar ke 0812… dan
-    balasan masuk dari 62812… (format OpenWA/Meta) menjadi DUA percakapan berbeda di Inbox."""
+    balasan masuk dari 62812… (format OpenWA/Meta) menjadi DUA percakapan berbeda di Inbox.
+    Dipakai untuk mencocokkan data LAMA yang menyimpan nomor mentah; kunci baru = ter-normalisasi
+    (format lain seperti "+62 812-…" diisi kuncinya oleh scripts/migrate_master_identity.py)."""
     raw = (phone or "").strip()
     try:
         from services.identity import normalize_phone
@@ -405,10 +409,31 @@ def _within_session(conv):
 
 
 async def ensure_conversation(db, phone, *, name=None, lead_id=None, customer_id=None):
+    """Cari-atau-buat percakapan WA SECARA ATOMIK per nomor ter-normalisasi (L-54/L-59).
+
+    Dulu cari-lalu-buat dengan nomor MENTAH: webhook paralel membuat 1–4 percakapan untuk orang yang
+    sama, dan format berbeda (0812…/+62 812-…) membelah riwayat. Kini kunci = `contact_phone_normalized`
+    + indeks unik parsial `(channel, contact_phone_normalized)` (services.master_data) + upsert.
+    """
+    from services.identity import normalize_phone
     phone = (phone or "").strip()
-    conv = await db.conversations.find_one(
-        {"channel": "whatsapp", "contact_phone": {"$in": phone_variants(phone)}}, {"_id": 0},
-        sort=[("last_message_at", -1)])
+    norm = normalize_phone(phone)
+    conv = None
+    if norm:
+        conv = await db.conversations.find_one(
+            {"channel": "whatsapp", "contact_phone_normalized": norm}, {"_id": 0})
+    if not conv:  # data lama: nomor mentah tanpa kunci ter-normalisasi
+        conv = await db.conversations.find_one(
+            {"channel": "whatsapp", "contact_phone": {"$in": phone_variants(phone)}}, {"_id": 0},
+            sort=[("last_message_at", -1)])
+        if conv and norm and not conv.get("contact_phone_normalized"):
+            try:  # tautkan kunci ke percakapan lama (gagal = ada percakapan lain ber-kunci → biarkan)
+                await db.conversations.update_one({"id": conv["id"]},
+                                                  {"$set": {"contact_phone_normalized": norm}})
+                conv["contact_phone_normalized"] = norm
+            except DuplicateKeyError:
+                conv = await db.conversations.find_one(
+                    {"channel": "whatsapp", "contact_phone_normalized": norm}, {"_id": 0}) or conv
     if conv:
         patch = {}
         if lead_id and not conv.get("lead_id"):
@@ -427,8 +452,19 @@ async def ensure_conversation(db, phone, *, name=None, lead_id=None, customer_id
         "wa_opt_in": True, "session_expires_at": None, "total_cost": 0.0,
         "last_message_at": now, "last_message_preview": "", "snooze_until": None, "created_at": now,
     }
-    await db.conversations.insert_one(doc)
-    return doc
+    if not norm:  # nomor tak bisa dinormalisasi → perilaku lama (tanpa kunci unik)
+        await db.conversations.insert_one(doc)
+        return doc
+    doc["contact_phone_normalized"] = norm
+    try:
+        got = await db.conversations.find_one_and_update(
+            {"channel": "whatsapp", "contact_phone_normalized": norm},
+            {"$setOnInsert": doc}, upsert=True, return_document=ReturnDocument.AFTER,
+            projection={"_id": 0})
+    except DuplicateKeyError:  # dua upsert bersamaan: yang kalah membaca pemenangnya
+        got = await db.conversations.find_one(
+            {"channel": "whatsapp", "contact_phone_normalized": norm}, {"_id": 0})
+    return got or doc
 
 
 async def send_wa(db, to_phone, *, text=None, template_key=None, variables=None,
@@ -593,8 +629,11 @@ async def handle_inbound(db, from_phone, text, *, name=None, provider_msg_id=Non
     from_phone = (from_phone or "").strip()
     if not from_phone or not (text or "").strip():
         return {"status": "ignored", "reason": "from/text kosong"}
-    # Webhook bisa mengirim ulang pesan yang sama (retry sidecar/Meta) → jangan dobel pesan,
-    # lead, notifikasi, maupun balasan otomatis.
+    # Webhook bisa mengirim ulang pesan yang sama (retry sidecar/Meta hingga 7 hari) → jangan dobel
+    # pesan, lead, notifikasi, maupun balasan otomatis. Cek cepat di sini; penjaga OTORITATIF adalah
+    # indeks unik `messages.wa_message_id` (masuk) saat insert di bawah (L-54: dulu webhook PARALEL
+    # dengan id sama lolos cek ini bersamaan → 5 pesan, 5 lead, 1–4 balasan otomatis).
+    provider_msg_id = str(provider_msg_id).strip() if provider_msg_id else None
     if provider_msg_id and await db.messages.find_one(
             {"wa_message_id": provider_msg_id, "direction": "in"}, {"_id": 1}):
         return {"status": "duplicate", "wa_message_id": provider_msg_id}
@@ -617,6 +656,17 @@ async def handle_inbound(db, from_phone, text, *, name=None, provider_msg_id=Non
     conv = await ensure_conversation(db, from_phone, name=name,
                                      lead_id=lead["id"] if lead else None,
                                      customer_id=customer["id"] if customer else None)
+    now = now_iso()
+    msg = {
+        "id": new_id("msg"), "conversation_id": conv["id"], "sender": "customer", "author_id": None,
+        "body": text, "internal": False, "status": "delivered", "direction": "in",
+        "channel": "whatsapp", "wa_message_id": provider_msg_id, "cost": 0.0,
+        "provider": cfg.get("provider"), "created_at": now,
+    }
+    try:  # INSERT-DULU: hanya pemenang insert yang menjalankan efek (lead, balasan, event)
+        await db.messages.insert_one(msg)
+    except DuplicateKeyError:
+        return {"status": "duplicate", "wa_message_id": provider_msg_id, "conversation_id": conv["id"]}
     lead_created = False
     if not conv.get("lead_id") and not conv.get("customer_id"):
         from services.crm import auto_assign_agent, log_activity
@@ -647,15 +697,25 @@ async def handle_inbound(db, from_phone, text, *, name=None, provider_msg_id=Non
                                                "channel": "meta_ads"}},
             })
         await db.leads.insert_one(lead_doc)
-        note = "Lead masuk dari WhatsApp"
-        if ad_ref:
-            note = ("Lead masuk dari iklan Klik-ke-WhatsApp"
-                    + (f" · {ad_ref.get('headline')}" if ad_ref.get("headline") else "")
-                    + (f" · iklan {ad_ref.get('ad_id')}" if ad_ref.get("ad_id") else ""))
-        await log_activity(db, lead_doc["id"], None, "created", text=note)
-        await db.conversations.update_one({"id": conv["id"]}, {"$set": {"lead_id": lead_doc["id"]}})
-        conv["lead_id"] = lead_doc["id"]
-        lead_created = True
+        # Klaim atomik: hanya SATU pesan masuk (paralel, id berbeda, nomor baru) yang menautkan
+        # lead ke percakapan; yang kalah membuang lead-nya (dulu: lead ganda per nomor).
+        claim = await db.conversations.update_one(
+            {"id": conv["id"], "lead_id": {"$in": [None, ""]}, "customer_id": {"$in": [None, ""]}},
+            {"$set": {"lead_id": lead_doc["id"]}})
+        if claim.modified_count:
+            note = "Lead masuk dari WhatsApp"
+            if ad_ref:
+                note = ("Lead masuk dari iklan Klik-ke-WhatsApp"
+                        + (f" · {ad_ref.get('headline')}" if ad_ref.get("headline") else "")
+                        + (f" · iklan {ad_ref.get('ad_id')}" if ad_ref.get("ad_id") else ""))
+            await log_activity(db, lead_doc["id"], None, "created", text=note)
+            conv["lead_id"] = lead_doc["id"]
+            lead_created = True
+        else:
+            await db.leads.delete_one({"id": lead_doc["id"]})
+            fresh = await db.conversations.find_one({"id": conv["id"]},
+                                                    {"_id": 0, "lead_id": 1, "customer_id": 1}) or {}
+            conv["lead_id"], conv["customer_id"] = fresh.get("lead_id"), fresh.get("customer_id")
     elif ad_ref and conv.get("lead_id"):
         # lead sudah ada: lengkapi atribusi iklan bila belum pernah terisi (jangan menimpa)
         await db.leads.update_one(
@@ -674,14 +734,6 @@ async def handle_inbound(db, from_phone, text, *, name=None, provider_msg_id=Non
                                     "headline": ad_ref.get("headline", "")})
         except Exception as exc:  # noqa: BLE001
             logger.warning("catat ad_touch CTWA gagal: %s", exc)
-    now = now_iso()
-    msg = {
-        "id": new_id("msg"), "conversation_id": conv["id"], "sender": "customer", "author_id": None,
-        "body": text, "internal": False, "status": "delivered", "direction": "in",
-        "channel": "whatsapp", "wa_message_id": provider_msg_id, "cost": 0.0,
-        "provider": cfg.get("provider"), "created_at": now,
-    }
-    await db.messages.insert_one(msg)
     sess_exp = (datetime.now(timezone.utc) + timedelta(hours=int(cfg.get("session_hours", 24)))).isoformat()
     await db.conversations.update_one({"id": conv["id"]}, {
         "$set": {"last_message_at": now, "last_message_preview": text[:120],
@@ -694,7 +746,8 @@ async def handle_inbound(db, from_phone, text, *, name=None, provider_msg_id=Non
             "conversation_id": conv["id"], "contact_name": conv.get("contact_name"),
             "phone": from_phone, "text": text, "lead_id": conv.get("lead_id"),
             "customer_id": conv.get("customer_id"),
-        }, source="whatsapp", ref_type="conversation", ref_id=conv["id"])
+        }, source="whatsapp", ref_type="conversation", ref_id=conv["id"],
+            dedupe_key=f"wa.inbound:{provider_msg_id}" if provider_msg_id else None)
     except Exception as exc:  # noqa: BLE001
         logger.warning("emit wa.inbound gagal: %s", exc)
     if ad_ref and lead_created and conv.get("lead_id"):

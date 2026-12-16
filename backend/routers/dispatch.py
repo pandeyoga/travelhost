@@ -293,8 +293,13 @@ async def confirm_departure(booking_id: str, user=Depends(DISPATCH)):
     await db.bookings.update_one({"id": booking_id}, {"$set": {"departure_confirmed_at": now_iso()}})
     bk = await db.bookings.find_one({"id": booking_id}, {"_id": 0})
     payload = await _wa_payload(db, bk)
+    # L-55: kunci menyertakan JADWAL + penugasan — dulu `…:{booking_id}` saja, sehingga konfirmasi
+    # ulang setelah jadwal ulang/ganti sopir/unit tidak pernah mengirim WA. Klik ganda pada keadaan
+    # yang sama tetap satu WA.
     await emit(db, "booking.departure_confirmed", payload, source="dispatch", ref_type="booking",
-              ref_id=booking_id, dedupe_key=f"booking.departure_confirmed:{booking_id}")
+              ref_id=booking_id, dedupe_key=(f"booking.departure_confirmed:{booking_id}:{bk.get('start_datetime')}"
+                                             f":{bk.get('driver_id')}:{bk.get('vehicle_id')}"
+                                             f":{bk.get('rescheduled_at') or ''}"))
     await record(db, actor=user, action="confirm_departure", entity_type="booking",
                  entity_id=booking_id, summary=f"Konfirmasi keberangkatan {bk.get('code')} (WA)")
     return {"ok": True, "booking": safe_doc(bk)}

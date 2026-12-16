@@ -16,8 +16,10 @@ import { formatCurrency, formatQty } from "@/utils/formatters";
 import { useAuth } from "@/context/AuthContext";
 import { canAccess } from "@/config/navigationConfig";
 import { CAT_LABEL, lastMonths } from "@/lib/financeLabels";
+import { BOOKING_STATUS } from "@/lib/statusLabels";
 
-const STATUS_TONE = { confirmed: "info", ongoing: "warning", completed: "success", cancelled: "danger", draft: "neutral" };
+// L-64: warna status booking dari kamus SSOT (lib/statusLabels) — dulu salinan lokal tanpa pending/hold.
+const STATUS_TONE = Object.fromEntries(Object.entries(BOOKING_STATUS).map(([k, v]) => [k, v.tone]));
 const MONTHS_ID = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"];
 
 function monthShort(key) {

@@ -23,7 +23,9 @@ from pymongo.errors import DuplicateKeyError
 
 from services.geo import parse_iso, window_bounds
 
-ACTIVE_BOOKING_STATUSES = {"hold", "confirmed", "ongoing"}  # E18: 'hold' mereservasi armada (DP-gate)
+from services.statuses import BOOKING_ACTIVE
+
+ACTIVE_BOOKING_STATUSES = set(BOOKING_ACTIVE)  # E18: 'hold' mereservasi armada (DP-gate) — SSOT L-64
 
 # --- MUTEX per-armada (anti-TOCTOU RC-16) ---
 _LOCK_STALE_SECONDS = 20      # lock lebih tua dari ini dianggap basi (holder crash) → boleh diambil alih
@@ -124,6 +126,11 @@ async def find_driver_conflicts(db, driver_id: str, start, end,
     """
     if not driver_id:
         return []
+    # L-60: sopir yang DIARSIPKAN tak boleh menerima penugasan baru (semua jalur penugasan —
+    # buat/rombongan/setujui/konversi/dispatch/jadwal ulang — memanggil fungsi ini).
+    if await db.drivers.find_one({"id": driver_id, "archived": True}, {"_id": 1}):
+        from fastapi import HTTPException
+        raise HTTPException(status_code=400, detail="Sopir ini sudah diarsipkan — pilih sopir lain")
     query = {"driver_id": driver_id, "status": {"$in": list(ACTIVE_BOOKING_STATUSES)}}
     if exclude_booking_id:
         query["id"] = {"$ne": exclude_booking_id}

@@ -14,8 +14,18 @@ Model `automation_runs` (id `arn_`):
   actions: [{type, status, detail}], dedupe_key, message, created_at
 
 Setiap (rule, event) hanya dieksekusi sekali (dedupe_key = rule_id:event_id).
+
+L-57 (R1-02): run DIKLAIM DULU (insert `status=running` ber-dedupe_key unik) baru aksi dijalankan,
+lalu run diperbarui ke hasil akhirnya. Dulu aksi (kirim WA) berjalan SEBELUM klaim: event yang
+diproses ulang (penyapu outbox / dua worker) mengirim WA ganda, dan crash setelah kirim tak
+meninggalkan catatan. Run yang macet `running` (proses mati) ditandai `interrupted` oleh
+`reap_stuck_runs` — tidak dikirim ulang otomatis (hindari WA ganda); WA yang GAGAL terkirim tetap
+dicoba ulang terjadwal oleh services.whatsapp.retry_failed (pesan `failed` + `retry_at`).
 """
 import logging
+from datetime import datetime, timedelta, timezone
+
+from pymongo.errors import DuplicateKeyError
 
 from core_utils import new_id, now_iso
 from services.events import render_template
@@ -207,12 +217,25 @@ async def process_event(db, event):
         if await db.automation_runs.find_one({"dedupe_key": dedupe}, {"_id": 1}):
             continue
         if not match_conditions(rule.get("conditions"), payload):
+            try:
+                await db.automation_runs.insert_one({
+                    "id": new_id("arn"), "rule_id": rule["id"], "rule_name": rule.get("name"),
+                    "event_id": event["id"], "event_type": etype, "status": "skipped",
+                    "actions": [], "dedupe_key": dedupe, "message": "Kondisi tidak terpenuhi",
+                    "created_at": now_iso(),
+                })
+            except DuplicateKeyError:
+                pass
+            continue
+        run_id = new_id("arn")
+        try:  # KLAIM DULU (indeks unik dedupe_key) — hanya pemenang yang menjalankan aksi
             await db.automation_runs.insert_one({
-                "id": new_id("arn"), "rule_id": rule["id"], "rule_name": rule.get("name"),
-                "event_id": event["id"], "event_type": etype, "status": "skipped",
-                "actions": [], "dedupe_key": dedupe, "message": "Kondisi tidak terpenuhi",
+                "id": run_id, "rule_id": rule["id"], "rule_name": rule.get("name"),
+                "event_id": event["id"], "event_type": etype, "status": "running",
+                "actions": [], "dedupe_key": dedupe, "message": "Sedang dijalankan",
                 "created_at": now_iso(),
             })
+        except DuplicateKeyError:
             continue
         results = []
         status = "success"
@@ -224,16 +247,27 @@ async def process_event(db, event):
             results.append(res)
             if res.get("status") == "failed":
                 status = "failed"
-        await db.automation_runs.insert_one({
-            "id": new_id("arn"), "rule_id": rule["id"], "rule_name": rule.get("name"),
-            "event_id": event["id"], "event_type": etype, "status": status,
-            "actions": results, "dedupe_key": dedupe,
-            "message": f"{len(results)} aksi dijalankan", "created_at": now_iso(),
-        })
+        await db.automation_runs.update_one({"id": run_id}, {"$set": {
+            "status": status, "actions": results, "finished_at": now_iso(),
+            "message": f"{len(results)} aksi dijalankan"}})
         await db.automation_rules.update_one(
             {"id": rule["id"]}, {"$inc": {"run_count": 1}, "$set": {"last_run_at": now_iso()}})
         created += 1
     return created
+
+
+RUN_STUCK_MINUTES = 15
+
+
+async def reap_stuck_runs(db) -> int:
+    """Run `running` yang tak selesai (proses mati di tengah aksi) → `interrupted` (terlihat di
+    monitoring otomasi). Tidak diulang otomatis: aksi WA mungkin sudah terkirim sebagian."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=RUN_STUCK_MINUTES)).isoformat()
+    res = await db.automation_runs.update_many(
+        {"status": "running", "created_at": {"$lt": cutoff}},
+        {"$set": {"status": "interrupted", "finished_at": now_iso(),
+                  "message": "Proses terhenti sebelum selesai — periksa aksi & jalankan manual bila perlu"}})
+    return res.modified_count
 
 
 # Teks bawaan LAMA yang diganti (migrasi sync_system_rules hanya menimpa rule yang teksnya masih

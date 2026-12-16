@@ -622,8 +622,14 @@ async def reschedule_booking(booking_id: str, body: BookingReschedule, user=Depe
         "new_start": start_iso, "new_end": end_iso,
         "reason": body.reason or "",
     })
-    await emit(db, "booking.rescheduled", payload, source="bookings", ref_type="booking",
-               ref_id=booking_id, dedupe_key=f"booking.rescheduled:{booking_id}:{start_iso}")
+    # L-55: kunci = revisi jadwal SEBELUMNYA + jadwal baru. Dulu `…:{start_iso}` saja → jadwal ulang
+    # yang kembali ke jam semula (A→B→A) tidak mengirim WA. Permintaan paralel identik (revisi
+    # sebelumnya sama) tetap satu WA; jadwal ulang tanpa perubahan tidak memancarkan event.
+    if changed:
+        await emit(db, "booking.rescheduled", payload, source="bookings", ref_type="booking",
+                   ref_id=booking_id,
+                   dedupe_key=(f"booking.rescheduled:{booking_id}:{booking.get('rescheduled_at') or 'awal'}"
+                               f":{start_iso}:{end_iso}:{vehicle_id}"))
     from services.trips import sync_trip_revenue  # R4-28: harga baru → pendapatan trip ikut
     await sync_trip_revenue(db, res)
     return safe_doc(res)

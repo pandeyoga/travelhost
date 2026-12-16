@@ -11,11 +11,11 @@ import { useAuth } from "@/context/AuthContext";
 import { LoadingState, ErrorState, EmptyState } from "@/components/shared/DataStates";
 import OnboardingChecklist from "@/components/app/OnboardingChecklist";
 import InfoTip from "@/components/shared/InfoTip";
-import { StatusPill, PaymentPill } from "@/components/shared/StatusPill";
+import { PaymentPill } from "@/components/shared/StatusPill";
 import BiCockpit from "@/components/app/BiCockpit";
 import { formatCurrency, formatQty, formatDate, formatDateTime } from "@/utils/formatters";
-
-const STATUS_TONE = { confirmed: "info", ongoing: "warning", completed: "success", cancelled: "danger", draft: "neutral" };
+// L-64: salinan lokal STATUS_TONE (tanpa pending/hold, ber-`draft` mati) dihapus — warna status
+// booking hanya dari kamus SSOT lib/statusLabels.
 
 function Kpi({ icon: Icon, label, value, sub, color = "#007AFF", currency, testId, tip }) {
   return (

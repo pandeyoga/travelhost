@@ -73,8 +73,11 @@ async def must_exist(db, collection: str, doc_id, *, field: str = "", required: 
         if required:
             raise _bad(f"{label} wajib dipilih")
         return None
-    if not await db[collection].find_one({"id": value}, {"_id": 1}):
+    doc = await db[collection].find_one({"id": value}, {"_id": 0, "archived": 1})
+    if not doc:
         raise _bad(f"{label} tidak ditemukan (id '{value[:32]}')")
+    if doc.get("archived") is True:  # L-61: master arsip tak boleh jadi rujukan BARU
+        raise _bad(f"{label} sudah diarsipkan — pulihkan dulu atau pilih yang lain")
     return value
 
 

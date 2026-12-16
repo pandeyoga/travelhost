@@ -364,6 +364,8 @@ class PublicBookingCreate(APIModel):
     hp: Optional[str] = ""             # honeypot
     attribution: Optional[dict] = None
     marketing_consent: Optional[bool] = False
+    # L-58: kunci idempoten dari formulir (klik ganda/retry → pesanan yang SAMA, bukan N booking).
+    idempotency_key: Optional[str] = Field(default="", max_length=64)
 
 
 # === Phase 9 / Tahap B · B1: Pricing Engine ===

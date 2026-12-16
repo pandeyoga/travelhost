@@ -351,6 +351,8 @@ async def _startup():
         await _ix(_crd.ensure_indexes(db), '_crd.ensure_indexes db')
         from services import ga4 as _ga4
         await _ix(_ga4.ensure_indexes(db), "ga4.ensure_indexes")  # E-71: dulu tak pernah dipanggil
+        from services import master_data as _md  # L-54/L-59/S-10/L-57: unik pesan WA, percakapan, sopir↔akun
+        await _ix(_md.ensure_indexes(db), "master_data.ensure_indexes")
         # P1-1 (audit 2026-12-16): nomor bisnis/legal UNIK di level database — dulu hanya dijaga kode
         # aplikasi (counter $inc). Bila data lama berisi duplikat, pembuatan indeks GAGAL dan tercatat
         # ERROR di log (indeks lain tetap dibuat) → selesaikan duplikatnya lalu restart.
@@ -432,9 +434,10 @@ async def _scheduler_loop():
         except Exception as exc:  # jangan biarkan loop mati
             logger.warning("scheduler scan error: %s", exc)
         from services.booking_groups import sweep as group_sweep
+        from services.events import sweep_pending as events_sweep  # L-57: outbox event tertunda
         for name, fn in (("sla", scan_sla), ("rfm", scan_rfm),
                          ("sequences", seq_process), ("campaigns", cmp_process),
-                         ("booking_groups", group_sweep)):
+                         ("booking_groups", group_sweep), ("events", events_sweep)):
             try:
                 await fn(db)
             except Exception as exc:  # noqa: BLE001

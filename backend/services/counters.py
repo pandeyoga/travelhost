@@ -26,6 +26,17 @@ async def next_seq(db, scope: str) -> int:
     return int(doc["seq"])
 
 
+async def next_free_code(db, scope: str, fmt, coll: str, field: str = "code", limit: int = 5000) -> str:
+    """Nomor berikutnya dari counter yang BELUM dipakai di `coll.field` (counter tertinggal dari data
+    — restore/impor/seed — dulu menghasilkan nomor kembar; kini juga dijaga indeks unik, audit E-12)."""
+    code = fmt(await next_seq(db, scope))
+    for _ in range(limit):
+        if not await db[coll].find_one({field: code}, {"_id": 1}):
+            return code
+        code = fmt(await next_seq(db, scope))
+    return code
+
+
 async def next_booking_code(db) -> str:
-    """Kode booking unik berurutan: BK-0001, BK-0002, ... (atomik)."""
-    return f"BK-{await next_seq(db, 'booking'):04d}"
+    """Kode booking unik berurutan: BK-0001, BK-0002, ... (atomik, melewati kode terpakai)."""
+    return await next_free_code(db, "booking", lambda n: f"BK-{n:04d}", "bookings")

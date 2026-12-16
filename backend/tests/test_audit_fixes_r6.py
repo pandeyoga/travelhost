@@ -215,3 +215,29 @@ def test_one_day_maintenance_blocks_whole_wib_day():
         assert bad.status_code == 400
     finally:
         db.maintenance_records.delete_one({"id": mid})
+
+
+def test_business_numbers_are_unique_in_database_and_skip_taken():
+    """E-12/P1-1: nomor bisnis dulu hanya dijaga counter aplikasi; counter tertinggal → nomor kembar."""
+    db = _db()
+    for coll, key in (("counters", "id_1"), ("bookings", "code_1"), ("invoices", "number_1"),
+                      ("payments", "receipt_no_1"), ("quotations", "number_1")):
+        info = db[coll].index_information()
+        assert key in info and info[key].get("unique"), (coll, key)
+    import asyncio
+    from motor.motor_asyncio import AsyncIOMotorClient
+    from services.counters import next_booking_code
+
+    seq = (db.counters.find_one({"id": "booking"}) or {}).get("seq", 0)
+    taken = f"BK-{seq + 1:04d}"
+    db.bookings.insert_one({"id": "bk_r6taken", "code": taken})
+    try:
+        async def gen():
+            c = AsyncIOMotorClient(ENV["MONGO_URL"])
+            try:
+                return await next_booking_code(c[ENV.get("DB_NAME", "test_database")])
+            finally:
+                c.close()
+        assert asyncio.run(gen()) != taken
+    finally:
+        db.bookings.delete_one({"id": "bk_r6taken"})

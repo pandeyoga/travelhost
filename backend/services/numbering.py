@@ -5,10 +5,11 @@ via services.counters.next_seq. Nomor yang sudah terbit tidak berubah — aturan
 berlaku untuk nomor berikutnya.
 """
 import re
-from datetime import datetime, timezone
+from datetime import datetime
 
 from core_utils import now_iso
 from services.counters import next_seq
+from services.geo import BUSINESS_TZ
 
 ROMAN = ["", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII"]
 _TOKEN_RE = re.compile(r"\{([A-Z_]+)(?::(\d+))?\}")
@@ -90,7 +91,9 @@ def validate_pattern(pattern: str) -> list:
 
 
 def _now():
-    return datetime.now(timezone.utc)
+    # Tahun/bulan/tanggal pada nomor & periode reset counter = kalender WIB (E-26: invoice 1 Jan 00.30
+    # WIB dulu bernomor tahun lalu karena memakai jam UTC).
+    return datetime.now(BUSINESS_TZ)
 
 
 def _period(reset: str, dt: datetime):

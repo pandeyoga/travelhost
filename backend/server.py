@@ -207,104 +207,128 @@ app.add_middleware(
 )
 
 
+async def _ix(aw, label: str):
+    """Satu indeks gagal TIDAK lagi melewati semua indeks sesudahnya (dulu satu try untuk ±60
+    indeks — audit E-25). Kegagalan dicatat ERROR agar terlihat di log produksi."""
+    try:
+        await aw
+    except Exception as exc:  # noqa: BLE001
+        logger.error("INDEKS GAGAL dibuat (%s): %s", label, exc)
+
+
 @app.on_event("startup")
 async def _startup():
     db = get_db()
     try:
-        await db.users.create_index("email", unique=True)
-        await db.sessions.create_index("token", unique=True)
-        await db.sessions.create_index("user_id")
+        await _ix(db.users.create_index("email", unique=True), "users.create_index 'email'")
+        await _ix(db.sessions.create_index("token", unique=True), "sessions.create_index 'token'")
+        await _ix(db.sessions.create_index("user_id"), "sessions.create_index 'user_id'")
         # RC-09: TTL index — sesi kedaluwarsa dibersihkan otomatis Mongo (field Date `expires_dt`).
-        await db.sessions.create_index("expires_dt", expireAfterSeconds=0)
+        await _ix(db.sessions.create_index("expires_dt", expireAfterSeconds=0), "sessions.create_index 'expires_dt'")
         # RC-10: TTL index utk pelacakan kegagalan login persisten (anti brute-force lintas-worker).
-        await db.login_failures.create_index("expire_at", expireAfterSeconds=0)
-        await db.login_failures.create_index([("key", 1), ("ts", 1)])
-        await db.locations.create_index([("trip_id", 1), ("timestamp", -1)])
-        await db.locations.create_index([("vehicle_id", 1), ("timestamp", -1)])
-        await db.bookings.create_index([("vehicle_id", 1), ("status", 1)])
-        await db.bookings.create_index("start_datetime")
+        await _ix(db.login_failures.create_index("expire_at", expireAfterSeconds=0), "login_failures.create_index 'expire_at'")
+        await _ix(db.login_failures.create_index([("key", 1), ("ts", 1)]), "login_failures.create_index [('key', 1), ('ts', 1)]")
+        await _ix(db.locations.create_index([("trip_id", 1), ("timestamp", -1)]), "locations.create_index [('trip_id', 1), ('timestamp', -1)]")
+        await _ix(db.locations.create_index([("vehicle_id", 1), ("timestamp", -1)]), "locations.create_index [('vehicle_id', 1), ('timestamp', -1)]")
+        await _ix(db.bookings.create_index([("vehicle_id", 1), ("status", 1)]), "bookings.create_index [('vehicle_id', 1), ('status', 1)]")
+        await _ix(db.bookings.create_index("start_datetime"), "bookings.create_index 'start_datetime'")
         # RC-16: TTL jaring pengaman utk mutex booking (booking_locks) — lock yatim (holder crash)
         # dibersihkan otomatis. Lock normal dilepas dlm <1s; TTL 60s hanya fallback.
-        await db.booking_locks.create_index("acquired_at", expireAfterSeconds=60)
-        await db.payments.create_index("booking_id")
+        await _ix(db.booking_locks.create_index("acquired_at", expireAfterSeconds=60), "booking_locks.create_index 'acquired_at'")
+        await _ix(db.payments.create_index("booking_id"), "payments.create_index 'booking_id'")
         # Idempotency pembayaran: unik-parsial pada idempotency_key (null diabaikan) → retry/klik-ganda
         # dgn key sama tak bisa membuat catatan pembayaran ganda (anti double-charge/over-record).
-        await db.payments.create_index(
+        await _ix(db.payments.create_index(
             "idempotency_key", unique=True,
-            partialFilterExpression={"idempotency_key": {"$type": "string"}})
-        await db.maintenance_records.create_index([("vehicle_id", 1), ("status", 1)])
-        await db.trip_shares.create_index("token", unique=True)
-        await db.trip_shares.create_index("trip_id")
-        await db.schedule_shares.create_index("token", unique=True)  # share-link jadwal (INV-22)
-        await db.schedule_shares.create_index([("created_at", -1)])
-        await db.notification_tasks.create_index("dedupe_key", unique=True, sparse=True)
-        await db.notification_tasks.create_index([("status", 1), ("created_at", -1)])
-        await db.conversations.create_index("chat_token", sparse=True)
-        await db.conversations.create_index([("status", 1), ("last_message_at", -1)])
-        await db.messages.create_index([("conversation_id", 1), ("created_at", 1)])
-        await db.settings.create_index("key", unique=True)
+            partialFilterExpression={"idempotency_key": {"$type": "string"}}), "payments.create_index 'idempotency_key'")
+        await _ix(db.maintenance_records.create_index([("vehicle_id", 1), ("status", 1)]), "maintenance_records.create_index [('vehicle_id', 1), ('status', 1)]")
+        await _ix(db.trip_shares.create_index("token", unique=True), "trip_shares.create_index 'token'")
+        await _ix(db.trip_shares.create_index("trip_id"), "trip_shares.create_index 'trip_id'")
+        await _ix(db.schedule_shares.create_index("token", unique=True), "schedule_shares.create_index 'token'")  # share-link (INV-22)
+        await _ix(db.schedule_shares.create_index([("created_at", -1)]), "schedule_shares.create_index [('created_at', -1)]")
+        await _ix(db.notification_tasks.create_index("dedupe_key", unique=True, sparse=True), "notification_tasks.create_index 'dedupe_key'")
+        await _ix(db.notification_tasks.create_index([("status", 1), ("created_at", -1)]), "notification_tasks.create_index [('status', 1), ('created_at', -1)]")
+        await _ix(db.conversations.create_index("chat_token", sparse=True), "conversations.create_index 'chat_token'")
+        await _ix(db.conversations.create_index([("status", 1), ("last_message_at", -1)]), "conversations.create_index [('status', 1), ('last_message_at', -1)]")
+        await _ix(db.messages.create_index([("conversation_id", 1), ("created_at", 1)]), "messages.create_index [('conversation_id', 1), ('created_at', ")
+        await _ix(db.settings.create_index("key", unique=True), "settings.create_index 'key'")
         # ID-RACE: unik-parsial pada nomor ter-normalisasi (non-kosong) → cegah customer GANDA
         # saat pembuatan paralel (dua request kontak sama lolos TOCTOU find-then-insert). Nilai
         # kosong/tak-ada diabaikan (tak bisa dedupe tanpa kontak). $gt "" = string non-kosong.
-        await db.customers.create_index(
+        await _ix(db.customers.create_index(
             "phone_normalized", unique=True,
-            partialFilterExpression={"phone_normalized": {"$gt": ""}})
+            partialFilterExpression={"phone_normalized": {"$gt": ""}}), "customers.create_index 'phone_normalized'")
         # E1: Event Bus + Automation Engine
-        await db.events.create_index("dedupe_key", unique=True, sparse=True)
-        await db.events.create_index([("type", 1), ("created_at", -1)])
-        await db.automation_rules.create_index([("event_type", 1), ("enabled", 1)])
-        await db.automation_runs.create_index("dedupe_key", unique=True, sparse=True)
-        await db.automation_runs.create_index([("rule_id", 1), ("created_at", -1)])
-        await db.conversations.create_index([("channel", 1), ("contact_phone", 1)])
+        await _ix(db.events.create_index("dedupe_key", unique=True, sparse=True), "events.create_index 'dedupe_key'")
+        await _ix(db.events.create_index([("type", 1), ("created_at", -1)]), "events.create_index [('type', 1), ('created_at', -1)]")
+        await _ix(db.automation_rules.create_index([("event_type", 1), ("enabled", 1)]), "automation_rules.create_index [('event_type', 1), ('enabled', 1)]")
+        await _ix(db.automation_runs.create_index("dedupe_key", unique=True, sparse=True), "automation_runs.create_index 'dedupe_key'")
+        await _ix(db.automation_runs.create_index([("rule_id", 1), ("created_at", -1)]), "automation_runs.create_index [('rule_id', 1), ('created_at', -1)]")
+        await _ix(db.conversations.create_index([("channel", 1), ("contact_phone", 1)]), "conversations.create_index [('channel', 1), ('contact_phone', 1)]")
         # E2: CRM Growth
-        await db.leads.create_index([("score", -1)])
-        await db.leads.create_index("sla_status")
-        await db.sequence_enrollments.create_index([("status", 1), ("next_run_at", 1)])
-        await db.sequence_enrollments.create_index([("sequence_id", 1), ("target_id", 1)])
-        await db.campaigns.create_index([("status", 1), ("scheduled_at", 1)])
-        await db.campaign_recipients.create_index("campaign_id")
+        await _ix(db.leads.create_index([("score", -1)]), "leads.create_index [('score', -1)]")
+        await _ix(db.leads.create_index("sla_status"), "leads.create_index 'sla_status'")
+        await _ix(db.sequence_enrollments.create_index([("status", 1), ("next_run_at", 1)]), "sequence_enrollments.create_index [('status', 1), ('next_run_at', 1)]")
+        await _ix(db.sequence_enrollments.create_index([("sequence_id", 1), ("target_id", 1)]), "sequence_enrollments.create_index [('sequence_id', 1), ('target_id', 1)]")
+        await _ix(db.campaigns.create_index([("status", 1), ("scheduled_at", 1)]), "campaigns.create_index [('status', 1), ('scheduled_at', 1)]")
+        await _ix(db.campaign_recipients.create_index("campaign_id"), "campaign_recipients.create_index 'campaign_id'")
         # FASE F3/F4/F5/F6: outbox konversi, metrik iklan, lead platform, sinkron audiens
         from services import ads_metrics as _am
         from services import audiences as _aud
         from services import conversions as _cv
         from services import lead_ads as _la
-        await _cv.ensure_indexes(db)
-        await _am.ensure_indexes(db)
-        await _la.ensure_indexes(db)
-        await _aud.ensure_indexes(db)
-        await db.leads.create_index([("ad_campaign_id", 1)], sparse=True)
-        await db.leads.create_index([("ad_id", 1)], sparse=True)
-        await db.landing_pages.create_index("slug", unique=True)
-        await db.landing_pages.create_index([("status", 1), ("updated_at", -1)])
-        await db.media_assets.create_index([("created_at", -1)])
+        await _ix(_cv.ensure_indexes(db), '_cv.ensure_indexes db')
+        await _ix(_am.ensure_indexes(db), '_am.ensure_indexes db')
+        await _ix(_la.ensure_indexes(db), '_la.ensure_indexes db')
+        await _ix(_aud.ensure_indexes(db), '_aud.ensure_indexes db')
+        await _ix(db.leads.create_index([("ad_campaign_id", 1)], sparse=True), "leads.create_index [('ad_campaign_id', 1)]")
+        await _ix(db.leads.create_index([("ad_id", 1)], sparse=True), "leads.create_index [('ad_id', 1)]")
+        await _ix(db.landing_pages.create_index("slug", unique=True), "landing_pages.create_index 'slug'")
+        await _ix(db.landing_pages.create_index([("status", 1), ("updated_at", -1)]), "landing_pages.create_index [('status', 1), ('updated_at', -1)]")
+        await _ix(db.media_assets.create_index([("created_at", -1)]), "media_assets.create_index [('created_at', -1)]")
         # FASE F8 — Landing Page Builder: statistik A/B + anti-duplikat lead dari halaman iklan.
         # Unique index (bukan sekadar cek-lalu-tulis) supaya dua submit paralel dari klik ganda
         # tetap menghasilkan SATU lead — sales tidak boleh menelepon orang yang sama dua kali.
         from services import landing_stats as _lst
-        await _lst.ensure_indexes(db)
-        await db.media_assets.create_index([("kind", 1), ("deleted", 1), ("created_at", -1)])
+        await _ix(_lst.ensure_indexes(db), '_lst.ensure_indexes db')
+        await _ix(db.media_assets.create_index([("kind", 1), ("deleted", 1), ("created_at", -1)]), "media_assets.create_index [('kind', 1), ('deleted', 1), ('created_")
         # Media Manager v2 — folder + impor aset lama idempoten (unik-parsial legacy_key).
         from services import media_lib as _mlib
-        await _mlib.ensure_indexes(db)
-        await db.leads.create_index("lp_dedupe_key", unique=True, sparse=True)
-        await db.leads.create_index([("landing_page_id", 1), ("created_at", -1)], sparse=True)
+        await _ix(_mlib.ensure_indexes(db), '_mlib.ensure_indexes db')
+        await _ix(db.leads.create_index("lp_dedupe_key", unique=True, sparse=True), "leads.create_index 'lp_dedupe_key'")
+        await _ix(db.leads.create_index([("landing_page_id", 1), ("created_at", -1)], sparse=True), "leads.create_index [('landing_page_id', 1), ('created_at', ")
         # Pemesanan online publik: token halaman status + idempotensi submit + antrean bukti bayar.
         from services import booking_public as _bpub
-        await _bpub.ensure_indexes(db)
+        await _ix(_bpub.ensure_indexes(db), '_bpub.ensure_indexes db')
         # CMS-05/07/08 — siklus terbit konten, funnel ulasan, statistik konten.
         from services import content_publish as _cp
         from services import content_stats as _cst
         from services import reviews as _rv
-        await _cp.ensure_indexes(db)
-        await _rv.ensure_indexes(db)
-        await _cst.ensure_indexes(db)
+        await _ix(_cp.ensure_indexes(db), '_cp.ensure_indexes db')
+        await _ix(_rv.ensure_indexes(db), '_rv.ensure_indexes db')
+        await _ix(_cst.ensure_indexes(db), '_cst.ensure_indexes db')
         # CMS-10/11/12 — riwayat versi, tempat sampah, pengalihan URL.
         from services import content_redirects as _crd
         from services import content_trash as _ctr
         from services import content_versions as _cvr
-        await _cvr.ensure_indexes(db)
-        await _ctr.ensure_indexes(db)
-        await _crd.ensure_indexes(db)
+        await _ix(_cvr.ensure_indexes(db), '_cvr.ensure_indexes db')
+        await _ix(_ctr.ensure_indexes(db), '_ctr.ensure_indexes db')
+        await _ix(_crd.ensure_indexes(db), '_crd.ensure_indexes db')
+        from services import ga4 as _ga4
+        await _ix(_ga4.ensure_indexes(db), "ga4.ensure_indexes")  # E-71: dulu tak pernah dipanggil
+        # P1-1 (audit 2026-12-16): nomor bisnis/legal UNIK di level database — dulu hanya dijaga kode
+        # aplikasi (counter $inc). Bila data lama berisi duplikat, pembuatan indeks GAGAL dan tercatat
+        # ERROR di log (indeks lain tetap dibuat) → selesaikan duplikatnya lalu restart.
+        await _ix(db.counters.create_index("id", unique=True), "counters.id UNIK")
+        await _ix(db.bookings.create_index("code", unique=True, partialFilterExpression={"code": {"$type": "string"}}),
+                  "bookings.code UNIK")
+        await _ix(db.invoices.create_index("number", unique=True, partialFilterExpression={"number": {"$type": "string"}}),
+                  "invoices.number UNIK")
+        await _ix(db.payments.create_index("receipt_no", unique=True,
+                                           partialFilterExpression={"receipt_no": {"$type": "string"}}),
+                  "payments.receipt_no UNIK")
+        await _ix(db.quotations.create_index("number", unique=True, partialFilterExpression={"number": {"$type": "string"}}),
+                  "quotations.number UNIK")
     except Exception as exc:  # index opsional; jangan gagalkan boot
         logger.warning("index init skip: %s", exc)
     try:  # B-02: event lama dgn dedupe_key null memblokir event tanpa kunci berikutnya (indeks sparse)

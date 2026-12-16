@@ -9,10 +9,12 @@ from datetime import datetime, timezone
 
 from services.finance import _agg_sum, accounts_receivable, EXPENSE_CATEGORIES
 from services.geo import business_month, month_range_wib, wib_month_expr
+from services.statuses import BOOKING_STATUSES, TXN_KEY_EXPR
 
 _PERIOD_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
-
-BOOKING_STATUSES = ("draft", "confirmed", "ongoing", "completed", "cancelled")
+# L-62/L-64: himpunan status dari kamus SSOT (services.statuses) — dulu salinan lokal
+# ("draft", "confirmed", …) tanpa `pending`/`hold` sehingga booking menunggu ACC/DP hilang dari
+# laporan per status, sementara `draft` (tak pernah ditulis) tampil sebagai baris nol.
 
 
 def _last_months(n: int, end: str = None):
@@ -78,15 +80,17 @@ async def summary(db, period=None) -> dict:
     ]
 
     # Breakdown status booking + utilisasi armada — via aggregation.
+    # `count` = unit (dokumen booking, metrik operasional); `transactions` = transaksi
+    # (rombongan N unit = 1, L-65). Status di luar kamus dilaporkan apa adanya (tidak hilang).
     status_rows = await db.bookings.aggregate([
         {"$match": {"start_datetime": in_period}},
-        {"$group": {"_id": "$status", "c": {"$sum": 1}}},
+        {"$group": {"_id": "$status", "c": {"$sum": 1}, "t": {"$addToSet": TXN_KEY_EXPR}}},
     ]).to_list(100)
-    status_count = {s: 0 for s in BOOKING_STATUSES}
+    status_count = {s: [0, 0] for s in BOOKING_STATUSES}
     for r in status_rows:
-        if r["_id"] in status_count:
-            status_count[r["_id"]] = r["c"]
-    bookings_by_status = [{"status": s, "count": c} for s, c in status_count.items()]
+        status_count[r["_id"] or "-"] = [r["c"], len(r.get("t") or [])]
+    bookings_by_status = [{"status": s, "count": c[0], "transactions": c[1]}
+                          for s, c in status_count.items()]
 
     util_rows = await db.bookings.aggregate([
         {"$match": {"status": {"$ne": "cancelled"}, "vehicle_id": {"$ne": None},
@@ -111,11 +115,13 @@ async def summary(db, period=None) -> dict:
 
     # Top customer — sort + limit di DB (bukan muat 5000 lalu sort di Python).
     customers = await db.customers.find(
-        {}, {"_id": 0, "name": 1, "lifetime_value": 1, "total_trips": 1}
+        {}, {"_id": 0, "id": 1, "name": 1, "lifetime_value": 1}
     ).sort("lifetime_value", -1).to_list(5)
+    from services.growth import completed_txn_counts
+    trips = await completed_txn_counts(db, [c.get("id") for c in customers])  # L-62: turunan
     top_customers = [
         {"name": c.get("name"), "lifetime_value": round(float(c.get("lifetime_value", 0) or 0), 2),
-         "total_trips": int(c.get("total_trips", 0) or 0)}
+         "total_trips": trips.get(c.get("id"), 0)}
         for c in customers
     ]
 

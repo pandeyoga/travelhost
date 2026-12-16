@@ -11,6 +11,7 @@
 from pymongo.errors import DuplicateKeyError
 
 from core_utils import money, new_id, now_iso, safe_doc
+from services.statuses import BOOKING_CLOSED
 
 
 MAX_TRIP_KM = 10000  # batas wajar jarak satu trip (R4-22)
@@ -97,7 +98,7 @@ TERMINAL_TRIP_STATUSES = ("completed", "cancelled")
 _FORWARD = {"standby": ("to_pickup", "on_trip"), "to_pickup": ("on_trip",), "on_trip": ()}
 TRIP_LABEL = {"standby": "Terjadwal", "to_pickup": "Menjemput", "on_trip": "Dalam Perjalanan",
               "completed": "Selesai", "cancelled": "Dibatalkan"}
-CLOSED_BOOKING_STATUSES = ("completed", "cancelled")
+CLOSED_BOOKING_STATUSES = BOOKING_CLOSED  # SSOT kamus status (L-64)
 # Status armada yang TIDAK boleh ditimpa otomatis oleh trip (dulu assign/selesai trip menimpa
 # 'maintenance'/'inactive'/'sold' jadi on_trip/available → unit rusak/terjual tampak siap jalan).
 _TERMINAL_LABEL = {"completed": "selesai", "cancelled": "dibatalkan"}

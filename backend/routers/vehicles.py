@@ -10,6 +10,8 @@ from db import get_db
 from dependencies import require_role, require_section
 from schemas import VehicleCreate, VehicleUpdate
 from services.audit import record
+from services.availability import vehicle_lock
+from services.master_data import ref_counts, refs_text
 from services.refs import (VEHICLE_OWNERSHIPS, VEHICLE_STATUSES, must_be_choice,
                            vehicle_type_or_400)
 from services.trips import vehicle_stats
@@ -206,13 +208,36 @@ async def update_vehicle(vehicle_id: str, body: VehicleUpdate, user=Depends(MANA
 
 @router.delete("/vehicles/{vehicle_id}")
 async def delete_vehicle(vehicle_id: str, user=Depends(MANAGER)):
+    """L-61: hapus KERAS hanya armada tanpa riwayat; armada yang dirujuk booking, trip,
+    perawatan, sub-charter atau biaya → DITOLAK (RESTRICT) dengan arahan ubah status ke
+    Nonaktif/Terjual (siklus hidup armada = status, bukan hapus). Dulu hanya `bookings` yang dicek
+    → trip/perawatan/sub-charter/lokasi yatim. Berjalan di `vehicle_lock` (kunci yang sama dengan
+    pembuatan/jadwal ulang booking) → hapus ∥ booking baru tidak bisa saling menyalip."""
     db = get_db()
     before = await db.vehicles.find_one({"id": vehicle_id}, {"_id": 0})
     if not before:
         raise HTTPException(status_code=404, detail="Kendaraan tidak ditemukan")
-    if await db.bookings.count_documents({"vehicle_id": vehicle_id}):
-        raise HTTPException(status_code=400, detail="Armada masih terkait booking — tidak bisa dihapus")
-    await db.vehicles.delete_one({"id": vehicle_id})
+    specs = [("booking", "bookings", {"vehicle_id": vehicle_id}),
+             ("trip", "trips", {"vehicle_id": vehicle_id}),
+             ("perawatan", "maintenance_records", {"vehicle_id": vehicle_id}),
+             ("sub-charter", "subcharters", {"vehicle_id": vehicle_id}),
+             ("biaya", "expenses", {"vehicle_id": vehicle_id})]
+    async with vehicle_lock(db, vehicle_id):
+        refs = await ref_counts(db, specs)
+        if refs:
+            raise HTTPException(status_code=400, detail=(
+                f"Armada masih dirujuk {refs_text(refs)} — tidak bisa dihapus. "
+                "Ubah status ke Nonaktif/Terjual agar riwayat tetap utuh"))
+        await db.vehicles.delete_one({"id": vehicle_id})
+        late = await ref_counts(db, specs)  # rujukan yang lahir bersamaan (jalur tanpa kunci armada)
+        if late:
+            await db.vehicles.insert_one(dict(before))
+            raise HTTPException(status_code=409, detail=(
+                f"Armada baru saja dirujuk {refs_text(late)} — penghapusan dibatalkan"))
+    # Anak MILIK armada (riwayat GPS) ikut dihapus; tautan longgar dikosongkan (SET NULL).
+    await db.locations.delete_many({"vehicle_id": vehicle_id})
+    await db.drivers.update_many({"current_vehicle_id": vehicle_id}, {"$set": {"current_vehicle_id": None}})
+    await db.schedule_shares.update_many({"vehicle_ids": vehicle_id}, {"$pull": {"vehicle_ids": vehicle_id}})
     await record(db, actor=user, action="delete", entity_type="vehicle", entity_id=vehicle_id,
                  before=before, summary=f"Hapus armada {before.get('name')} ({before.get('code')})")
     return {"deleted": True, "id": vehicle_id}

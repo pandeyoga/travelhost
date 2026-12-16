@@ -21,9 +21,10 @@ from core_utils import now_iso
 from services.calendar_export import period_label
 from services.geo import BUSINESS_TZ
 from services.pricing import VEHICLE_TYPE_LABELS
+from services.statuses import BOOKING_STATUSES
 
 SCOPES = ("upcoming", "month", "range", "all")
-SHAREABLE_STATUSES = ("pending", "hold", "confirmed", "ongoing", "completed", "cancelled")
+SHAREABLE_STATUSES = BOOKING_STATUSES  # SSOT kamus status (L-64)
 DEFAULT_STATUSES = ["hold", "confirmed", "ongoing", "completed"]
 VISIBILITY_KEYS = ("customer", "driver", "driver_phone", "payment", "notes")
 DEFAULT_VISIBILITY = {"customer": True, "driver": True, "driver_phone": False, "payment": False, "notes": False}

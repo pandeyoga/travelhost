@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from core_utils import now_iso
 from services.events import emit
 from services.geo import parse_iso
+from services.statuses import BOOKING_REVENUE, TXN_KEY_EXPR, txn_key
 
 logger = logging.getLogger("travel_fleet.growth")
 
@@ -156,9 +157,12 @@ async def rfm_for_customer(db, customer, cfg=None, now=None):
     cfg = cfg or await get_config(db)
     now = now or datetime.now(timezone.utc)
     bookings = await db.bookings.find(
-        {"customer_id": customer["id"], "status": {"$in": ["confirmed", "ongoing", "completed"]}},
-        {"_id": 0, "start_datetime": 1, "paid_amount": 1, "total_amount": 1}).to_list(500)
-    freq = len(bookings)
+        {"customer_id": customer["id"], "status": {"$in": list(BOOKING_REVENUE)}},
+        {"_id": 0, "id": 1, "group_id": 1, "start_datetime": 1, "paid_amount": 1,
+         "total_amount": 1}).to_list(500)
+    # L-65: frekuensi = jumlah TRANSAKSI (rombongan 4 unit = 1), bukan jumlah dokumen unit —
+    # dulu satu rombongan langsung membuat pelanggan baru tampak "Champions".
+    freq = len({txn_key(b) for b in bookings})
     monetary = sum(float(b.get("paid_amount", 0) or 0) for b in bookings) or float(customer.get("lifetime_value") or 0)
     last_dt = None
     for b in bookings:
@@ -187,13 +191,16 @@ async def scan_rfm(db):
     cfg = await get_config(db)
     day = datetime.now(timezone.utc).strftime("%Y%m%d")
     customers = await db.customers.find({}, {"_id": 0}).to_list(5000)
+    trips = await completed_txn_counts(db)
     flagged = 0
     for c in customers:
         rfm = await rfm_for_customer(db, c, cfg)
+        # L-62: `total_trips` dulu hanya ditulis 0 saat dibuat (KPI "pelanggan kembali" selalu 0).
+        # Kini cache dari agregasi transaksi SELESAI (pembaca utama tetap menurunkannya saat dibaca).
         await db.customers.update_one({"id": c["id"]}, {"$set": {
             "rfm_segment": rfm["rfm_segment"], "lifecycle": rfm["lifecycle"],
             "lifetime_value": rfm["ltv"], "recency_days": rfm["recency_days"],
-            "frequency": rfm["frequency"]}})
+            "frequency": rfm["frequency"], "total_trips": trips.get(c["id"], 0)}})
         if rfm["lifecycle"] in ("at_risk", "churned") and rfm["frequency"] >= 1:
             n = await emit(db, "customer.at_risk", {
                 "customer_id": c["id"], "customer_name": c.get("name"), "phone": c.get("phone"),
@@ -202,3 +209,19 @@ async def scan_rfm(db):
             }, source="growth", ref_type="customer", ref_id=c["id"], dedupe_key=f"churn:{c['id']}:{day}")
             flagged += 1 if n else 0
     return flagged
+
+
+async def completed_txn_counts(db, customer_ids=None) -> dict:
+    """{customer_id: jumlah TRANSAKSI selesai} — SSOT `customers.total_trips` (L-62, L-65).
+
+    Rombongan multi-unit dihitung satu transaksi (kunci `group_id`, lihat services.statuses).
+    """
+    match = {"status": "completed", "customer_id": {"$gt": ""}}
+    if customer_ids is not None:
+        match["customer_id"] = {"$in": [c for c in customer_ids if c]}
+    rows = await db.bookings.aggregate([
+        {"$match": match},
+        {"$group": {"_id": {"c": "$customer_id", "t": TXN_KEY_EXPR}}},
+        {"$group": {"_id": "$_id.c", "n": {"$sum": 1}}},
+    ]).to_list(100000)
+    return {r["_id"]: int(r["n"]) for r in rows}

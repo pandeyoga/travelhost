@@ -32,7 +32,7 @@ from services import landing_stats
 from services import reviews as review_svc
 from services.crm import auto_assign_agent, log_activity
 from services.events import emit
-from services.identity import normalize_phone
+from services.identity import normalize_email, normalize_phone
 from services.pricing import compute_quote, get_pricing_rules
 from services.ratelimit import allow, client_ip
 
@@ -312,7 +312,7 @@ async def public_quotation(body: QuotationCreate, request: Request):
     consent = bool(body.marketing_consent)
     doc = {
         "id": new_id("led"), "customer_name": body.name.strip(),
-        "phone": body.phone or "", "phone_normalized": normalize_phone(body.phone), "email": body.email or "",
+        "phone": body.phone or "", "phone_normalized": normalize_phone(body.phone), "email": normalize_email(body.email),
         "source": "website", "stage": "new", "assigned_to": assigned,
         "destination": await destination_normalize(db, body.destination), "trip_date": body.trip_date,
         "pax": int(body.pax or 0), "message": body.message or "",
@@ -360,12 +360,14 @@ async def public_booking_request(body: PublicBookingCreate, request: Request):
         "start_datetime": body.start_datetime, "end_datetime": body.end_datetime,
         "pax": body.pax, "vehicle_type": body.vehicle_type, "message": body.message,
         "attribution": body.attribution, "marketing_consent": body.marketing_consent,
+        "idempotency_key": body.idempotency_key or "",
     }
     try:
         res = await bp.create_booking(get_db(), payload, ip=_ip(request))
     except bp.BookingPublicError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
     return {"id": res["id"], "code": res["code"], "status": "received", "token": res.get("token", ""),
+            "duplicate": bool(res.get("duplicate")),
             "message": "Permintaan pesanan diterima. Tim kami akan mengonfirmasi ketersediaan & harga via WhatsApp."}
 
 
@@ -601,7 +603,7 @@ async def public_landing_lead(slug: str, body: LandingLeadCreate, request: Reque
     doc = {
         "id": new_id("led"), "customer_name": name, "phone": phone,
         # Kunci identitas yg dipakai Customer 360 & dedupe lead WhatsApp (services/identity).
-        "phone_normalized": normalize_phone(phone), "email": (body.email or "")[:160],
+        "phone_normalized": normalize_phone(phone), "email": normalize_email((body.email or "")[:160]),
         "source": "landing_page", "stage": "new", "assigned_to": assigned,
         "origin": await origin_normalize(db, (body.origin or "")[:200]),
         "destination": await destination_normalize(db, (body.destination or "")[:200]),

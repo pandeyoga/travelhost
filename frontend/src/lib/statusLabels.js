@@ -2,9 +2,12 @@
 // (Booking, Kalender, Dispatch, GPS, Ruang Kerja Driver, halaman publik). Dulu tiap layar punya
 // peta sendiri: "to_pickup" tampil sebagai "Berangkat Jemput" / "Menjemput" / "Menuju
 // Penjemputan", status hold tampil mentah "hold" di Dispatch. Ubah label HANYA di sini.
+// Pasangan backend (himpunan status): backend/services/statuses.py — keduanya harus sama
+// (dijaga tes backend/tests/test_fix_master.py). L-64: status yang TAK PERNAH ditulis backend
+// (`draft` booking, `selesai` pembayaran) dihapus dari kamus agar tak muncul di filter/legenda;
+// data lama yang kebetulan bernilai itu tetap berlabel lewat LEGACY_* (hanya tampilan).
 
 export const BOOKING_STATUS = {
-  draft: { label: "Draft", short: "Draft", en: "Draft", tone: "neutral" },
   pending: { label: "Menunggu Persetujuan", short: "Menunggu ACC", en: "Awaiting approval", tone: "warning" },
   hold: { label: "Menunggu DP", short: "Menunggu DP", en: "Awaiting deposit", tone: "warning" },
   confirmed: { label: "Terkonfirmasi", short: "Terkonfirmasi", en: "Confirmed", tone: "info" },
@@ -22,12 +25,17 @@ export const TRIP_STATUS = {
   cancelled: { label: "Dibatalkan", en: "Cancelled", tone: "danger" },
 };
 
+// Hanya untuk MENAMPILKAN data lama — bukan pilihan filter/form.
+const LEGACY_BOOKING_STATUS = {
+  draft: { label: "Draft", short: "Draft", en: "Draft", tone: "neutral" },
+};
+
 export const bookingStatusLabel = (s, { short = false, lang = "id" } = {}) => {
-  const m = BOOKING_STATUS[s];
+  const m = BOOKING_STATUS[s] || LEGACY_BOOKING_STATUS[s];
   if (!m) return s || "-";
   return lang === "en" ? m.en : short ? m.short : m.label;
 };
-export const bookingStatusTone = (s) => (BOOKING_STATUS[s] || {}).tone || "neutral";
+export const bookingStatusTone = (s) => (BOOKING_STATUS[s] || LEGACY_BOOKING_STATUS[s] || {}).tone || "neutral";
 export const tripStatusLabel = (s, lang = "id") => {
   const m = TRIP_STATUS[s];
   return m ? (lang === "en" ? m.en : m.label) : s || "-";
@@ -40,7 +48,6 @@ export const PAYMENT_STATUS = {
   belum_bayar: { label: "Belum Bayar", tone: "danger" },
   dp: { label: "DP", tone: "warning" },
   lunas: { label: "Lunas", tone: "success" },
-  selesai: { label: "Selesai", tone: "info" },
 };
 export function paymentState(booking) {
   const b = booking || {};

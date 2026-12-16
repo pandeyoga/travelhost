@@ -33,7 +33,7 @@ export default function Drivers() {
     setBusy(true);
     try {
       await apiClient.delete(`/drivers/${delTarget.id}`);
-      toast.success("Driver dihapus");
+      toast.success("Driver diarsipkan — akun login dinonaktifkan");
       setDelTarget(null);
       reload();
     } catch (e) {
@@ -94,7 +94,7 @@ export default function Drivers() {
       <DriverFormDialog open={formOpen} onOpenChange={setFormOpen} initial={editing} onSaved={reload} />
       <ConfirmDialog
         open={Boolean(delTarget)} onOpenChange={(v) => !v && setDelTarget(null)}
-        title="Hapus driver?" description={delTarget ? `"${delTarget.name}" akan dihapus permanen.` : ""}
+        title="Arsipkan driver?" description={delTarget ? `"${delTarget.name}" disembunyikan dari daftar & penugasan; riwayat trip/fee tetap utuh dan akun login sopir dinonaktifkan.` : ""}
         busy={busy} onConfirm={doDelete} testId="driver-delete-confirm"
       />
     </div>

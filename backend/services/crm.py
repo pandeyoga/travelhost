@@ -7,8 +7,9 @@
 - log_activity(...)     : tulis 1 baris timeline ke koleksi `lead_activities`.
 """
 from core_utils import new_id, now_iso
+from services.statuses import LEAD_STAGES as _LEAD_STAGES
 
-LEAD_STAGES = ["new", "contacted", "quoted", "negotiation", "won", "lost"]
+LEAD_STAGES = list(_LEAD_STAGES)  # SSOT kamus: services.statuses (L-64)
 LEAD_STAGE_SET = set(LEAD_STAGES)
 OPEN_STAGES = {"new", "contacted", "quoted", "negotiation"}
 STAGE_LABEL = {"new": "Baru", "contacted": "Dihubungi", "quoted": "Penawaran",

@@ -19,6 +19,14 @@ router = APIRouter(prefix="/api", tags=["expenses"])
 FIN = require_section("finance")
 
 
+def _category_or_400(value):
+    """L-64/E-50: kategori di luar kamus DITOLAK (400) — dulu `BBM` diam-diam jadi `other` sehingga
+    biaya BBM tercatat "lain-lain" di laba-rugi per kategori. Huruf besar/spasi dinormalkan."""
+    from services.refs import must_be_choice
+    raw = str(value if value is not None else "").strip().lower()
+    return must_be_choice(raw, EXPENSE_CATEGORIES, field_label="Kategori biaya", default="other")
+
+
 @router.get("/expenses")
 async def list_expenses(booking_id: str = Query(default=None), trip_id: str = Query(default=None),
                         limit: int = Query(default=300, le=1000), skip: int = Query(default=0, ge=0),
@@ -44,7 +52,7 @@ async def create_expense(body: ExpenseCreate, user=Depends(FIN)):
         trip = await db.trips.find_one({"id": body.trip_id}, {"_id": 0})
         if not trip:
             raise HTTPException(status_code=400, detail="Trip tidak ditemukan")
-    category = body.category if body.category in EXPENSE_CATEGORIES else "other"
+    category = _category_or_400(body.category)
     doc = {
         "id": new_id("exp"),
         "booking_id": body.booking_id or None,
@@ -85,7 +93,7 @@ async def update_expense(expense_id: str, body: ExpenseUpdate, user=Depends(FIN)
         updates["booking_id"] = bid
         updates["booking_code"] = (booking or {}).get("code")
     if data.get("category") is not None:
-        updates["category"] = data["category"] if data["category"] in EXPENSE_CATEGORIES else "other"
+        updates["category"] = _category_or_400(data["category"])
     if data.get("amount") is not None:
         updates["amount"] = money(data["amount"])
     if data.get("note") is not None:

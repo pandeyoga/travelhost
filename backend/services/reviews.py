@@ -26,6 +26,7 @@ COLLECTION = "review_requests"
 TTL_DAYS = 45
 MAX_QUOTE_CHARS = 1200
 STATUS_SENT = "sent"
+STATUS_SKIPPED = "skipped"   # L-56: tak terkirim (nomor kosong/opt-out/gagal) — dulu tetap "sent"
 STATUS_SUBMITTED = "submitted"
 STATUS_EXPIRED = "expired"
 
@@ -64,9 +65,16 @@ async def create_request(db, booking: dict, *, actor: dict | None = None,
     bid = booking.get("id")
     if not bid:
         raise ReviewError("Pesanan tidak dikenal")
+    from services.identity import booking_contact_phone
+    # L-56/A1-19: satu fungsi nomor kontak (contact_phone → phone → telepon master pelanggan).
+    # Dulu hanya `contact_phone`, jadi booking ERP/penawaran/rombongan tak pernah dikirimi.
+    phone = await booking_contact_phone(db, booking)
     existing = await db[COLLECTION].find_one(
         {"booking_id": bid, "status": {"$ne": STATUS_EXPIRED}}, {"_id": 0})
     if existing:
+        if phone and not (existing.get("phone") or "").strip():
+            await db[COLLECTION].update_one({"id": existing["id"]}, {"$set": {"phone": phone}})
+            existing["phone"] = phone
         return existing
     token = secrets.token_urlsafe(18)
     expires = (datetime.now(timezone.utc) + timedelta(days=TTL_DAYS)).replace(
@@ -76,7 +84,7 @@ async def create_request(db, booking: dict, *, actor: dict | None = None,
         "booking_code": booking.get("code") or "",
         "customer_id": booking.get("customer_id") or "",
         "customer_name": booking.get("customer_name") or booking.get("contact_name") or "Pelanggan",
-        "phone": booking.get("contact_phone") or booking.get("phone") or "",
+        "phone": phone,
         "route": " → ".join([x for x in [booking.get("origin"), booking.get("destination")] if x]),
         "status": STATUS_SENT, "source": source,
         "created_by": (actor or {}).get("id") or "",
@@ -100,9 +108,16 @@ async def send_request(db, req: dict) -> dict:
         result = await send_wa(db, req["phone"], text=text,
                               customer_id=req.get("customer_id") or None,
                               contact_name=req.get("customer_name"), source="review_request")
-    await db[COLLECTION].update_one(
-        {"id": req["id"]},
-        {"$set": {"sent_at": now_iso(), "send_status": result.get("status") or "unknown"}})
+    delivered = result.get("status") in ("sent", "delivered", "read")
+    patch = {"send_status": result.get("status") or "unknown",
+             "send_error": result.get("reason") or result.get("error") or ""}
+    if delivered:
+        patch.update({"sent_at": now_iso(), "status": STATUS_SENT})
+    elif req.get("status") != STATUS_SUBMITTED:
+        # Tidak terkirim → JUJUR `skipped` (laporan funnel tak lagi mengira sudah dikirim).
+        # WA `failed` karena transport tetap dicoba ulang oleh retry_failed (pesan tercatat).
+        patch["status"] = STATUS_SKIPPED
+    await db[COLLECTION].update_one({"id": req["id"]}, {"$set": patch})
     return result
 
 
@@ -195,15 +210,20 @@ async def scan_due(db, limit: int = 25) -> int:
     jalur lain). Idempotent karena `create_request` dedupe per pesanan.
     """
     sent = 0
-    rows = await db.bookings.find({"status": "completed"},
-                                  {"_id": 0, "id": 1, "code": 1, "customer_id": 1,
+    # L-56: dulu 200 booking pertama menurut `id` acak → setelah 200 booking selesai, pesanan baru
+    # tak pernah terpindai. Kini yang baru selesai lebih dulu, dalam jendela masa berlaku tautan.
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=TTL_DAYS)).isoformat()
+    rows = await db.bookings.find({"status": "completed", "end_datetime": {"$gte": cutoff}},
+                                  {"_id": 0, "id": 1, "code": 1, "customer_id": 1, "phone": 1,
                                    "customer_name": 1, "contact_name": 1, "contact_phone": 1,
-                                   "origin": 1, "destination": 1}).sort("id", 1).to_list(200)
+                                   "origin": 1, "destination": 1}).sort("end_datetime", -1).to_list(500)
+    asked = set()
+    if rows:
+        asked = set(await db[COLLECTION].distinct("booking_id", {"booking_id": {"$in": [b["id"] for b in rows]}}))
     for bk in rows:
         if sent >= limit:
             break
-        exists = await db[COLLECTION].find_one({"booking_id": bk["id"]}, {"_id": 0, "id": 1})
-        if exists:
+        if bk["id"] in asked:
             continue
         try:
             await request_and_send(db, bk, source="scheduler")

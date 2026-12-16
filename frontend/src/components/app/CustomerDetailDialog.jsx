@@ -8,8 +8,10 @@ import {
 } from "@/components/ui/dialog";
 import { StatusPill, PaymentPill } from "@/components/shared/StatusPill";
 import { formatCurrency, formatDateTime, formatQty } from "@/utils/formatters";
+import { BOOKING_STATUS } from "@/lib/statusLabels";
 
-const STATUS_TONE = { confirmed: "info", ongoing: "warning", completed: "success", cancelled: "danger", draft: "neutral" };
+// L-64: warna status booking dari kamus SSOT (lib/statusLabels) — dulu salinan lokal tanpa pending/hold.
+const STATUS_TONE = Object.fromEntries(Object.entries(BOOKING_STATUS).map(([k, v]) => [k, v.tone]));
 const QUO_TONE = { draft: "neutral", sent: "info", accepted: "success", rejected: "danger", expired: "warning", converted: "purple" };
 const TL_ICON = { booking: CalendarRange, quotation: FileText, lead: UserPlus, conversation: MessageSquare };
 

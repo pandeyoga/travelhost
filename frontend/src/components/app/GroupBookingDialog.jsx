@@ -15,16 +15,14 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { formatCurrency } from "@/utils/formatters";
 import DestinationSelect from "@/components/app/DestinationSelect";
 import PickupPointSelect from "@/components/app/PickupPointSelect";
+import { wibInputToIso } from "@/lib/wibTime";
 
 const MIN_UNITS = 2;
 const MAX_UNITS = 30;
 const NO_DRIVER = "__none__";
 
-function toIso(localValue) {
-  if (!localValue) return "";
-  const d = new Date(localValue);
-  return Number.isNaN(d.getTime()) ? "" : d.toISOString();
-}
+// L-50/R5-12: jam yang diketik = WIB (zona bisnis), dikirim ber-offset +07:00 — bukan zona browser.
+const toIso = wibInputToIso;
 const newKey = () => (crypto?.randomUUID?.() || `grp-${Date.now()}-${Math.random()}`);
 
 export default function GroupBookingDialog({ open, onOpenChange, onCreated }) {

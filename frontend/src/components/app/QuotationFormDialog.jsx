@@ -7,14 +7,15 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import DestinationSelect from "@/components/app/DestinationSelect";
+import PickupPointSelect from "@/components/app/PickupPointSelect";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { formatCurrency } from "@/utils/formatters";
 import { VEHICLE_TYPES } from "@/lib/vehicleTypes";
 
 // Tipe armada (sinkron dgn backend services/pricing.VEHICLE_TYPES).
 const EMPTY = {
-  lead_id: "", customer_name: "", phone: "", email: "", destination: "", trip_date: "",
-  pax: 1, vehicle_type: "hiace_premio", days: 1, distance_km: 0, notes: "", valid_days: 7,
+  lead_id: "", customer_name: "", phone: "", email: "", origin: "", destination: "", trip_date: "",
+  pax: 1, units: 1, vehicle_type: "hiace_premio", days: 1, distance_km: 0, notes: "", valid_days: 7,
 };
 
 function Fld({ label, children }) {
@@ -77,7 +78,8 @@ export default function QuotationFormDialog({ open, onOpenChange, onSaved, lead 
     try {
       const { data } = await apiClient.post("/quotations", {
         lead_id: form.lead_id || null, customer_name: form.customer_name, phone: form.phone, email: form.email,
-        destination: form.destination, trip_date: form.trip_date || null, pax: Number(form.pax) || 1,
+        origin: form.origin || "", destination: form.destination, trip_date: form.trip_date || null,
+        pax: Number(form.pax) || 1, units: Math.min(30, Math.max(1, Number(form.units) || 1)),
         vehicle_type: form.vehicle_type, days: Number(form.days) || 1, distance_km: Number(form.distance_km) || 0,
         notes: form.notes, valid_days: Number(form.valid_days) || 7,
       });
@@ -113,6 +115,8 @@ export default function QuotationFormDialog({ open, onOpenChange, onSaved, lead 
             <Fld label="Destinasi (master)"><DestinationSelect value={form.destination} onChange={(v) => set("destination", v)} testId="qf-destination" optionsPath="/leads/destination-options" /></Fld>
             <Fld label="Tanggal Trip"><Input type="date" value={form.trip_date} onChange={(e) => set("trip_date", e.target.value)} data-testid="qf-trip-date" /></Fld>
             <Fld label="Pax"><Input type="number" value={form.pax} onChange={(e) => set("pax", e.target.value)} data-testid="qf-pax" /></Fld>
+            <Fld label="Titik Jemput (opsional)"><PickupPointSelect value={form.origin} onChange={(v) => set("origin", v)} testId="qf-origin" /></Fld>
+            <Fld label="Jumlah Unit Armada"><Input type="number" min="1" max="30" value={form.units} onChange={(e) => set("units", e.target.value)} data-testid="qf-units" /></Fld>
           </div>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <Fld label="Tipe Armada">
@@ -128,7 +132,7 @@ export default function QuotationFormDialog({ open, onOpenChange, onSaved, lead 
             <button type="button" onClick={doPreview} disabled={pricing} className="inline-flex items-center gap-1 text-[12px] font-semibold text-[#007AFF] hover:underline disabled:opacity-50" data-testid="qf-preview">
               {pricing ? <Loader2 size={12} className="animate-spin" /> : <Calculator size={12} />} Pratinjau Harga
             </button>
-            {preview ? <span className="text-[13px] font-bold tabular-nums text-[#1C1C1E]" data-testid="qf-preview-total">Total: {formatCurrency(preview.total)}</span> : null}
+            {preview ? <span className="text-[13px] font-bold tabular-nums text-[#1C1C1E]" data-testid="qf-preview-total">Total: {formatCurrency(preview.total * Math.max(1, Number(form.units) || 1))}{Number(form.units) > 1 ? ` (${form.units} unit)` : ""}</span> : null}
           </div>
           {preview && Array.isArray(preview.breakdown) ? (
             <div className="rounded-lg border border-[#E5E5EA] bg-[#FAFAFC] px-3 py-2 text-[12px]" data-testid="qf-breakdown">

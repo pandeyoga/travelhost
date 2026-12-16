@@ -12,6 +12,7 @@ import PodDialog from "@/components/app/PodDialog";
 import DispatchDetailDialog from "@/components/app/DispatchDetailDialog";
 import ConfirmDialog from "@/components/shared/ConfirmDialog";
 import { formatQty } from "@/utils/formatters";
+import { shiftDate, wibToday } from "@/lib/wibTime";
 import { bookingStatusLabel, bookingStatusTone, tripStatusLabel, tripStatusTone } from "@/lib/statusLabels";
 
 function Pill({ label, tone }) {
@@ -27,13 +28,13 @@ function Stat({ icon: Icon, label, value, tone = "#007AFF", testId }) {
   );
 }
 
-const utcDate = (offset = 0) => { const d = new Date(); d.setUTCDate(d.getUTCDate() + offset); return d.toISOString().slice(0, 10); };
+// L-48/E-27: "Hari Ini" = tanggal WIB (wibToday; dulu tanggal UTC → antara 00.00–06.59 WIB tombol menunjuk kemarin).
 const timeOf = (iso) => { if (!iso) return "-"; const d = new Date(iso); return Number.isNaN(d.getTime()) ? "-" : d.toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit" }); };
 
 export default function Dispatch() {
   const { user } = useAuth();
   const canManage = user && (user.role === "owner" || user.role === "ops_admin");
-  const [date, setDate] = useState(utcDate(0));
+  const [date, setDate] = useState(wibToday(0));
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -84,19 +85,19 @@ export default function Dispatch() {
 
   const s = data?.summary || {};
   const rows = data?.departures || [];
-  const isToday = date === utcDate(0);
-  const isTomorrow = date === utcDate(1);
+  const isToday = date === wibToday(0);
+  const isTomorrow = date === wibToday(1);
 
   return (
     <div className="space-y-4" data-testid="dispatch-page">
       {/* Pemilih tanggal */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1.5">
-          <button className={`secondary-button ${isToday ? "!border-[#007AFF] !text-[#007AFF]" : ""}`} onClick={() => setDate(utcDate(0))} data-testid="dispatch-today-btn">Hari Ini</button>
-          <button className={`secondary-button ${isTomorrow ? "!border-[#007AFF] !text-[#007AFF]" : ""}`} onClick={() => setDate(utcDate(1))} data-testid="dispatch-tomorrow-btn">Besok</button>
-          <button className="icon-button !h-9 !w-9" title="Hari sebelumnya" onClick={() => { const d = new Date(date); d.setUTCDate(d.getUTCDate() - 1); setDate(d.toISOString().slice(0, 10)); }}><ChevronLeft size={16} /></button>
+          <button className={`secondary-button ${isToday ? "!border-[#007AFF] !text-[#007AFF]" : ""}`} onClick={() => setDate(wibToday(0))} data-testid="dispatch-today-btn">Hari Ini</button>
+          <button className={`secondary-button ${isTomorrow ? "!border-[#007AFF] !text-[#007AFF]" : ""}`} onClick={() => setDate(wibToday(1))} data-testid="dispatch-tomorrow-btn">Besok</button>
+          <button className="icon-button !h-9 !w-9" title="Hari sebelumnya" onClick={() => setDate(shiftDate(date, -1))}><ChevronLeft size={16} /></button>
           <input type="date" className="h-9 w-[150px] rounded-[10px] border border-[#E2E3E7] bg-white px-3 text-[13px]" value={date} onChange={(e) => setDate(e.target.value)} data-testid="dispatch-date" />
-          <button className="icon-button !h-9 !w-9" title="Hari berikutnya" onClick={() => { const d = new Date(date); d.setUTCDate(d.getUTCDate() + 1); setDate(d.toISOString().slice(0, 10)); }}><ChevronRight size={16} /></button>
+          <button className="icon-button !h-9 !w-9" title="Hari berikutnya" onClick={() => setDate(shiftDate(date, 1))}><ChevronRight size={16} /></button>
         </div>
       </div>
 

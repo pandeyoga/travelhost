@@ -5,6 +5,7 @@ import apiClient from "@/services/apiClient";
 import { useAuth } from "@/context/AuthContext";
 import { LoadingState, EmptyState, ErrorState } from "@/components/shared/DataStates";
 import { formatQty, formatDateTime } from "@/utils/formatters";
+import { wibDate, wibToday } from "@/lib/wibTime";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import DriverTaskCard from "@/components/app/DriverTaskCard";
 import DriverPodDialog from "@/components/app/DriverPodDialog";
@@ -102,20 +103,22 @@ export default function DriverWorkspace() {
 
   const notDriver = !isManager && summary && summary.is_driver === false;
 
-  const todayStr = new Date().toISOString().slice(0, 10);
+  // L-48/E-27: "hari ini" = hari WIB; jadwal dibandingkan per tanggal WIB (dulu potongan string UTC →
+  // tugas besok 05.00 WIB masuk "Hari ini").
+  const todayStr = wibToday();
   const byStart = (a, b) => String(a.start_datetime || "").localeCompare(String(b.start_datetime || ""));
   const active = tasks.filter((t) => ACTIVE_ST.includes(t.trip_status)).sort(byStart);
   const upcoming = tasks
     .filter((t) => WAITING_ST.includes(t.trip_status) && t.booking_status !== "cancelled")
     .sort(byStart);
-  const upcomingToday = upcoming.filter((t) => String(t.start_datetime || "").slice(0, 10) <= todayStr);
-  const upcomingLater = upcoming.filter((t) => String(t.start_datetime || "").slice(0, 10) > todayStr);
+  const upcomingToday = upcoming.filter((t) => wibDate(t.start_datetime || 0) <= todayStr);
+  const upcomingLater = upcoming.filter((t) => wibDate(t.start_datetime || 0) > todayStr);
   const history = tasks.filter((t) => t.trip_status === "completed").sort((a, b) => byStart(b, a));
   // Tugas yang dibatalkan ops tetap terlihat (jadwal kemarin s/d mendatang) — dulu hilang diam-diam.
-  const yesterday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+  const yesterday = wibToday(-1);
   const cancelledTasks = tasks
     .filter((t) => (t.trip_status === "cancelled" || t.booking_status === "cancelled")
-      && String(t.start_datetime || "").slice(0, 10) >= yesterday)
+      && wibDate(t.start_datetime || 0) >= yesterday)
     .sort(byStart);
 
   const cardProps = { busy: false, onAck, onDepart, onPickup, onArrived, onCheckout };

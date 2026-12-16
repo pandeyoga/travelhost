@@ -143,10 +143,12 @@ function DashboardOverview() {
                       <p className="truncate text-[13px] font-semibold text-[#1C1C1E]">{b.code} · {b.customer_name}</p>
                       <p className="text-[11.5px] text-[#6B6B73]">{b.vehicle_name} · {formatDateTime(b.start_datetime)}</p>
                     </div>
-                    <div className="flex flex-shrink-0 items-center gap-2">
-                      <span className="text-[13px] font-bold tabular-nums text-[#1C1C1E]">{formatCurrency(b.total_amount)}</span>
-                      <PaymentPill value={b.payment_status} />
-                    </div>
+                    {b.total_amount !== undefined ? (
+                      <div className="flex flex-shrink-0 items-center gap-2">
+                        <span className="text-[13px] font-bold tabular-nums text-[#1C1C1E]">{formatCurrency(b.total_amount)}</span>
+                        <PaymentPill value={b.payment_status} />
+                      </div>
+                    ) : null}
                   </div>
                 ))}
               </div>

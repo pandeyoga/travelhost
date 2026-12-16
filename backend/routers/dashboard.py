@@ -9,7 +9,9 @@ from fastapi import APIRouter, Depends
 from core_utils import safe_doc
 from db import get_db
 from dependencies import get_current_user
+from permissions_config import SECTION_ACCESS
 from services.geo import parse_iso
+from services.rbac_scope import scope_bookings_query
 
 router = APIRouter(prefix="/api", tags=["dashboard"])
 
@@ -68,10 +70,16 @@ async def dashboard(user=Depends(get_current_user)):
     outstanding_ar = float(ar_rows[0]["t"]) if ar_rows else 0.0
 
     reminders = await _build_reminders(db)
-    recent = await db.bookings.find(
-        {}, {"_id": 0, "id": 1, "code": 1, "customer_name": 1, "vehicle_name": 1,
-             "start_datetime": 1, "total_amount": 1, "payment_status": 1, "status": 1},
-    ).sort("created_at", -1).to_list(6)
+    # INV-RBAC-05: booking terbaru hanya untuk peran ber-section "bookings"; sopir hanya miliknya &
+    # TANPA nominal/status bayar; marketing tidak menerima data booking (dulu: 6 booking terbaru
+    # lengkap dgn nama pelanggan, total & status bayar terkirim ke SEMUA peran — audit A2-01).
+    proj = {"_id": 0, "id": 1, "code": 1, "customer_name": 1, "vehicle_name": 1, "start_datetime": 1, "status": 1}
+    recent = []
+    if role in SECTION_ACCESS.get("bookings", set()):
+        if role in ("owner", "ops_admin"):
+            proj.update({"total_amount": 1, "payment_status": 1})
+        recent = await db.bookings.find(await scope_bookings_query(db, user, {}), proj) \
+            .sort("created_at", -1).to_list(6)
 
     base = {
         "role": role,
@@ -91,6 +99,7 @@ async def dashboard(user=Depends(get_current_user)):
         base["total_revenue"] = round(total_revenue, 2)
         base["revenue_month"] = round(revenue_month, 2)
         base["outstanding_ar"] = round(outstanding_ar, 2)
-    if role == "driver":
-        base["my_active_bookings"] = active_bookings
+    if role == "driver":  # dulu = jumlah booking aktif SELURUH perusahaan
+        base["my_active_bookings"] = await db.bookings.count_documents(
+            await scope_bookings_query(db, user, {"status": {"$in": _ACTIVE}}))
     return base

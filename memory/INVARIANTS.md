@@ -6,9 +6,10 @@
 > `Guard("INV-…", "…")` di tiap penjaga — bukan ditulis ulang dari ingatan. Rincian kelas bug,
 > riwayat, dan cara uji ada di docstring masing-masing berkas penjaga.
 >
-> Invariant DOMAIN data (INV-1 … INV-23: total booking, status bayar, anti double-booking,
-> share token, dll.) tetap ber-SSOT di `docs/03_DATA_MODEL.md` §Invariants dan diperiksa
-> `scripts/verify_data_integrity.py`.
+> Invariant DOMAIN data (INV-1 … INV-27: total booking, status bayar, anti double-booking,
+> share token, relasi, armada↔trip, invoice booking batal, dll.) ber-SSOT di `docs/03_DATA_MODEL.md`
+> §Invariants dan diperiksa `scripts/verify_data_integrity.py` — ringkasannya ada di bagian
+> "Invarian domain data" di bawah (diselaraskan 2026-12-16, audit L-76: dulu hanya menyebut INV-1…23).
 
 ## Aturan
 1. Penjaga baru (`scripts/guardrails/verify_*.py`) WAJIB: mendeklarasikan `Guard("INV-XXX-NN", …)`,
@@ -46,6 +47,44 @@
 | **INV-REF-02** | Destinasi booking = relasi ke master destinations (bukan teks bebas) | `scripts/guardrails/verify_ssot_relations.py` | — |
 | **INV-STR-01** | Field teks dari luar wajib berbatas panjang (max_length) | `scripts/guardrails/verify_string_bounds.py` | `selftest_booking_guards.py` |
 | **INV-THEME-01** | Kontras & pewarisan tema (glass, portal, offset mengapung) | `scripts/guardrails/verify_theme_contrast.py` | `selftest_theme_contrast.py` |
+
+## Invarian domain data (diperiksa `scripts/verify_data_integrity.py`)
+Pemeriksa kini BACA-SAJA dan bisa diarahkan ke DB mana pun (seed, produksi, salinan uji pulih):
+`python scripts/verify_data_integrity.py --mongo-url … --db … --production [--json out.json]`
+(audit L-75). Invarian uang bertanda ★ juga dipantau terjadwal DI PRODUKSI oleh
+`backend/services/integrity_monitor.py` (scheduler, default tiap 60 mnt, hasil di koleksi
+`integrity_runs`, notifikasi ops `integrity_alert`, ringkasan owner `GET /api/integrity/summary`;
+TIDAK memperbaiki otomatis — audit L-80).
+
+| ID | Invarian | Catatan |
+|---|---|---|
+| INV-1 | `total_amount == base_price + Σ add_ons` | |
+| INV-2 ★ | `paid_amount == Σ payments.amount` (refund = pembayaran negatif); `paid ≤ total` **kecuali booking batal** | dulu booking batal dengan uang tertahan dianggap pelanggaran |
+| INV-3 | `payment_status` turunan paid/total | |
+| INV-4 | tak ada booking aktif tumpang-tindih per armada | uji paralel nyata: `scripts/verify_concurrency.py` C2 |
+| INV-5 | `trip.profit == revenue − Σ expenses(trip)` | |
+| INV-6 | lokasi GPS monoton + lat/lng sah | |
+| INV-7 | `lead.stage` ∈ himpunan sah | |
+| INV-8 ★ | nomor unik: `bookings.code`, `invoices.number`, `payments.receipt_no`, `quotations.number` | juga indeks unik DB; uji paralel C3 |
+| INV-10 | snapshot nama terisi untuk booking ≥ confirmed | |
+| INV-11 | uang bilangan bulat rupiah | |
+| INV-21 | jendela perawatan tak tumpang-tindih booking aktif | |
+| INV-22 | token share sah & unik lintas jenis | |
+| INV-23 | pesan merujuk percakapan yang ada | |
+| INV-24 | payroll akrual/kas sinkron dgn keuangan | |
+| INV-25 | relasi (FK) sesuai **registri relasi tunggal** `backend/services/relations.py` | kebijakan `restrict` / `restrict_active` + snapshot; sama dgn penjaga hapus (tes `test_fix_infra.py`) dan `scripts/verify_schema.py` S2 |
+| INV-26 | armada `on_trip` ⇒ ada trip aktif; trip DIMULAI (to_pickup/on_trip) ⇒ armada `on_trip` (kecuali perawatan/nonaktif/terjual) | trip `standby` TIDAK menuntut `on_trip` (dulu positif palsu) |
+| INV-27 ★ | tak ada invoice terbuka (draft/sent/partial, bukan denda, tidak diarsip) untuk booking batal | |
+
+## Migrasi data & proses
+- Migrasi data **berversi** di `backend/services/migrations.py`, dijalankan otomatis saat startup (fase
+  `pre` sebelum indeks, `post` sesudahnya) dan tercatat di koleksi `schema_migrations` (`_id` = nama).
+  Dilarang menambah blok perbaikan data heuristik langsung di `server.py::_startup` (audit L-79).
+- Konkurensi: satu worker uvicorn TIDAK berarti request berurutan — asyncio menyelang request di tiap
+  `await`. Invarian dijaga operasi atomik/kunci/indeks unik dan dibuktikan uji paralel nyata (L-78).
+- Gate CI: `.github/workflows/backend.yml` (flake8 F/E9, guardrail statis, Mongo efemeral + pemeriksa
+  integritas + uji konkurensi); review manusia modul uang lewat `.github/CODEOWNERS` (L-81).
+- Register temuan hidup: `memory/BUG_REGISTRY.md` → register gabungan audit.
 
 ## Catatan per fitur
 - **INV-22 (domain) — share token sah**, kini mencakup DUA jenis tautan publik: `trip_shares`

@@ -22,8 +22,8 @@ cd /app
 # 1) Snapshot kondisi sistem (service, env, jumlah dok DB, file-size, compliance, handoff terakhir)
 bash scripts/load_context.sh
 
-# 2) Cek handoff sesi sebelumnya (apa yang sudah/ belum selesai)
-cat memory/SESSION_HANDOFF.md
+# 2) Cek status temuan/bug terbuka (SESSION_HANDOFF.md tidak ada lagi — audit L-76, 2026-12-16)
+cat memory/BUG_REGISTRY.md   # → register hidup docs/audit/2026-12-16-audit-data-lanjutan.md §8.1
 
 # 3) Lihat fase yang sedang berjalan SAJA (jangan baca semua roadmap)
 sed -n '/IN PROGRESS/,/^## PHASE/p' docs/09_ROADMAP.md
@@ -62,7 +62,7 @@ Receipt **merah / tidak ada** = pekerjaan **BELUM** selesai. Titik.
 ```
 docs/   → SSOT (acuan). 00_INDEX = peta. AGENT_START_HERE (ini) = gerbang. PLAYBOOKS = resep.
 scripts/→ GATES (penegak). gate.sh = orkestrator tunggal. preflight.py = anti-duplikasi.
-memory/ → SESSION_HANDOFF, SESSION_LOG, BUG_REGISTRY, DELIVERY_MANIFEST, GATE_RECEIPT, test_credentials.
+memory/ → INVARIANTS (SSOT invariant), BUG_REGISTRY (→ register audit), GATE_RECEIPT, PRD, test_credentials.
 backend/→ FastAPI (routers thin + services). frontend/ → React + shadcn (dual-surface).
 ```
 

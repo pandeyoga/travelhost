@@ -1,0 +1,49 @@
+# CODEOWNERS — review manusia WAJIB untuk perubahan pada modul uang, booking, data & deploy
+# (audit 2026-12-16 L-81 / R1-15; keputusan pemilik KP-15 & KP-16: owner = pemilik data keuangan).
+# Berlaku setelah branch protection `main` mengaktifkan "Require review from Code Owners"
+# (GitHub → Settings → Branches). Baris TERAKHIR yang cocok menang.
+# Default sementara: pemilik repo sebagai owner semua jalur di bawah — tambahkan reviewer kedua
+# (mis. akuntan/konsultan teknis) bila sudah ada.
+
+# --- Uang: pembayaran, invoice, biaya, keuangan, payroll, fee sopir, mitra
+/backend/routers/payments.py            @pandeyoga
+/backend/routers/invoices.py            @pandeyoga
+/backend/routers/expenses.py            @pandeyoga
+/backend/routers/finance.py             @pandeyoga
+/backend/routers/payroll.py             @pandeyoga
+/backend/routers/driver_fees.py         @pandeyoga
+/backend/routers/subcharters.py         @pandeyoga
+/backend/routers/partners.py            @pandeyoga
+/backend/routers/documents.py           @pandeyoga
+/backend/routers/pricing.py             @pandeyoga
+/backend/routers/addons.py              @pandeyoga
+/backend/routers/quotations.py          @pandeyoga
+/backend/routers/reports.py             @pandeyoga
+/backend/services/payments_core.py      @pandeyoga
+/backend/services/finance*.py           @pandeyoga
+/backend/services/payroll*.py           @pandeyoga
+/backend/services/driver_fee_ledger.py  @pandeyoga
+/backend/services/subcharter.py         @pandeyoga
+/backend/services/documents.py          @pandeyoga
+/backend/services/numbering.py          @pandeyoga
+/backend/services/counters.py           @pandeyoga
+/backend/services/pricing.py            @pandeyoga
+/backend/services/quotations.py         @pandeyoga
+/backend/services/reports.py            @pandeyoga
+
+# --- Booking (status, pembatalan/refund, grup, pemesanan publik)
+/backend/routers/booking*.py            @pandeyoga
+/backend/services/booking_*.py          @pandeyoga
+
+# --- Integritas data, migrasi, skema & deploy (kehilangan data = tak bisa dibatalkan)
+/backend/db.py                          @pandeyoga
+/backend/server.py                      @pandeyoga
+/backend/schemas*.py                    @pandeyoga
+/backend/services/migrations.py         @pandeyoga
+/backend/services/relations.py          @pandeyoga
+/backend/services/integrity_monitor.py  @pandeyoga
+/scripts/migrate_*.py                   @pandeyoga
+/scripts/verify_data_integrity.py       @pandeyoga
+/scripts/seed_data.py                   @pandeyoga
+/deploy/                                @pandeyoga
+/.github/                               @pandeyoga

@@ -14,6 +14,7 @@ Kontrak rute (semua /api):
 Urutan rute: literal/sub-path sebelum /{id} berparameter.
 """
 import os
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -198,7 +199,8 @@ async def assign_trip(booking_id: str, body: AssignTripRequest, user=Depends(DIS
     # RC-16 (anti-TOCTOU): cek-final bentrok + tulis assignment HARUS serial per armada.
     # (Celah lama: assign tak dibungkus vehicle_lock → 2 assign paralel ke armada+waktu sama
     #  bisa sama-sama lolos find_conflicts lalu sama-sama menulis → double-book.)
-    async with availability.vehicle_lock(db, body.vehicle_id):
+    # R4-09: sopir ikut dikunci (armada → sopir) — dispatch paralel dulu memberi 1 sopir 2 trip bertumpuk.
+    async with availability.vehicle_lock(db, body.vehicle_id), availability.driver_lock(db, body.driver_id):
         # INV-4: cek bentrok armada (kecuali booking ini sendiri)
         conflicts = await availability.find_conflicts(
             db, body.vehicle_id, bk.get("start_datetime"), bk.get("end_datetime"), exclude_id=booking_id)
@@ -343,7 +345,8 @@ async def upload_pod(trip_id: str, photo: UploadFile = File(default=None),
         data = await photo.read()
         if len(data) > MAX_POD_BYTES:
             raise HTTPException(status_code=400, detail="Ukuran foto maksimal 6 MB")
-        fname = f"{trip_id}_{int(datetime.now(timezone.utc).timestamp())}{ext}"
+        # R3-11: /api/uploads tersaji tanpa login → nama berkas tak boleh bisa ditebak (dulu trip_id+detik).
+        fname = f"{trip_id}_{int(datetime.now(timezone.utc).timestamp())}_{uuid.uuid4().hex}{ext}"
         (POD_DIR / fname).write_bytes(data)
         photo_url = f"/api/uploads/pod/{fname}"
     if not photo_url and not recipient_name and not note:

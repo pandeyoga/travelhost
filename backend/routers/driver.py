@@ -17,6 +17,7 @@ Sinkron: Dashboard `_ACTIVE` & guard hapus driver memakai {confirmed, ongoing}.
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 
 import os
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -272,7 +273,8 @@ async def upload_pod(trip_id: str, photo: UploadFile = File(default=None),
         data = await photo.read()
         if len(data) > MAX_POD_BYTES:
             raise HTTPException(status_code=400, detail="Ukuran foto maksimal 6 MB")
-        fname = f"{trip_id}_{int(datetime.now(timezone.utc).timestamp())}{ext}"
+        # R3-11: /api/uploads tersaji tanpa login → nama berkas tak boleh bisa ditebak (dulu trip_id+detik).
+        fname = f"{trip_id}_{int(datetime.now(timezone.utc).timestamp())}_{uuid.uuid4().hex}{ext}"
         (POD_DIR / fname).write_bytes(data)
         photo_url = f"/api/uploads/pod/{fname}"
     if not photo_url and not recipient_name and not note:

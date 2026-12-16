@@ -458,3 +458,30 @@ def test_driver_with_fee_balance_cannot_be_deleted():
     finally:
         db.driver_fee_entries.delete_many({"driver_id": did})
         db.drivers.delete_one({"id": did})
+
+
+def test_parallel_bookings_same_driver_only_one_wins():
+    """R4-09/E-24: cek sopir dulu di luar kunci armada → booking paralel (armada beda, sopir sama) semua lolos."""
+    from concurrent.futures import ThreadPoolExecutor
+    db = _db()
+    owner = _login("owner@demo.local")
+    y = random.randint(2060, 2095)
+    s, e = f"{y}-04-01T01:00:00+00:00", f"{y}-04-02T01:00:00+00:00"
+    av = requests.post(f"{API}/booking-groups/availability", headers=owner, timeout=30,
+                       json={"start_datetime": s, "end_datetime": e}).json()["vehicles"]
+    free = [v for v in av if v["available"]][:4]
+    drv = db.drivers.find_one({}, {"_id": 0, "id": 1})
+    cust = db.customers.find_one({}, {"_id": 0, "id": 1})
+    if len(free) < 2 or not drv or not cust:
+        pytest.skip("seed kurang")
+    mk = lambda v: requests.post(f"{API}/bookings", headers=owner, timeout=30, json={  # noqa: E731
+        "customer_id": cust["id"], "vehicle_id": v["vehicle_id"], "driver_id": drv["id"], "base_price": 1000000,
+        "start_datetime": s, "end_datetime": e})
+    with ThreadPoolExecutor(len(free)) as ex:
+        res = list(ex.map(mk, free))
+    try:
+        assert [r.status_code for r in res].count(200) == 1, [r.status_code for r in res]
+    finally:
+        for r in res:
+            if r.ok:
+                db.bookings.delete_one({"id": r.json()["id"]})

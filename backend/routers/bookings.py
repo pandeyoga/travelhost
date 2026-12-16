@@ -7,6 +7,7 @@ Urutan rute: literal (/calendar, /availability) sebelum /{booking_id}.
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 
+from contextlib import nullcontext
 from io import BytesIO
 from typing import Optional
 
@@ -237,7 +238,10 @@ async def create_booking(body: BookingCreate, user=Depends(MANAGER)):
     # paralel utk armada+waktu sama bisa sama-sama lolos find_conflicts lalu sama-sama insert
     # (terbukti empiris: 13 dari 16 request paralel membuat double-booking). MongoDB standalone
     # (tanpa transaksi) → pakai mutex per-armada (booking_locks) supaya bagian kritis serial.
-    async with vehicle_lock(db, body.vehicle_id):
+    # R4-09/E-24: sopir juga dikunci (urutan tetap: armada → sopir) & dicek ulang DI DALAM kunci —
+    # dulu cek sopir hanya di luar kunci armada: 2 booking paralel (armada beda, sopir sama) lolos.
+    async with vehicle_lock(db, body.vehicle_id), \
+            (driver_lock(db, body.driver_id) if body.driver_id else nullcontext()):
         conflicts = await find_conflicts(db, body.vehicle_id, start_iso, end_iso)
         if conflicts:
             codes = ", ".join(c.get("code", c.get("id")) for c in conflicts)
@@ -246,6 +250,10 @@ async def create_booking(body: BookingCreate, user=Depends(MANAGER)):
         if maint:
             titles = ", ".join((m.get("title") or m.get("type") or "perawatan") for m in maint)
             raise HTTPException(status_code=400, detail=f"Armada dalam masa perawatan: {titles}")
+        if body.driver_id:
+            dconf = await find_driver_conflicts(db, body.driver_id, start_iso, end_iso)
+            if dconf:
+                raise HTTPException(status_code=400, detail=f"Driver bentrok dengan booking aktif: {dconf[0].get('code')}")
         await db.bookings.insert_one(doc)
     # Hold belum 'confirmed' → jangan emit booking.confirmed (WA konfirmasi menyusul saat DP masuk).
     if status == "confirmed":

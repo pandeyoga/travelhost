@@ -460,3 +460,47 @@ content_redirects.from_path → to_path (dipakai GET /api/public/redirect)
 > Tambah koleksi/field ⇒ update (1) daftar kanonik di dokumen ini, (2) `CANONICAL_COLLECTIONS`
 > di `verify_contract.py`, (3) `PREFIX`/`NO_PREFIX` di `verify_schema.py`, (4) `CANONICAL` di
 > `validate_compliance.py`, (5) `PURGE_COLLECTIONS` **dan cascade** di `scripts/guardrails/_common.py`, (6) daftar reset di `scripts/seed_data.py` — ditegakkan `INV-CMS-01`.
+
+## Perubahan data — perbaikan audit menyeluruh (2026-12-16)
+
+Koleksi/field baru dari perbaikan audit. Rinci: `docs/audit/perbaikan/*.md`; model grup lengkap (booking_groups, group_payments, group_ops, perluasan bookings/payments/invoices): `docs/audit/perbaikan/grup-spek.md` §2. Enum `payments.cash_effect` = `in`|`out`|`none` (non-kas: potongan PPh 23, realokasi grup; `False` = data lama). `sessions.token` disimpan sebagai hash sha256 (S-07). Koleksi baru: `schema_migrations` (L-79), `integrity_runs` (L-80).
+
+
+### Keuangan
+
+- `payments`: `type` + `pph23`, `reversal`; field `cash_effect` (false = non-kas), `withholding_ref`, `reverses`,
+  `reversed_by/reversed_at/reversal_reason`, refund: `refund_status (pending|paid)`, `refund_paid_at/by`, `refund_proof_url`,
+  `refund_account`; kwitansi `receipt_stamp_duty_required`.
+- `invoices`: `stamp_duty_required`, `allocated_amount`.
+- `bookings`: `adjustments[]`, `ar_written_off_at/by/amount`, `ar_write_off_reason`.
+- `drivers.bank_account {bank_name, account_number, account_name, updated_at, updated_by}`.
+- `driver_withdrawals`: `account_source (master|override|request)`, `requested_by_name`, `settled_entries[]`.
+- `driver_fee_entries`: `settled_by[]`, `settled_amount`. `expenses` (fee sopir): `paid_amount`.
+- `driver_payouts`: `created_by/created_by_name`, `trip_ids[]`; `trips.payout_id`.
+- `platform_leads`: `status (received|processed)`, `claimed_at`, `processed_at`.
+- Koleksi baru: `expense_archive`, `maintenance_archive`. Settings: `finance_controls`, `cash_opening_balance`.
+- Indeks baru (`services/finance_controls.ensure_indexes`): `driver_payouts.uniq_payout_period`, `expenses.uniq_expense_payout`
+  (parsial), `expense_archive.id`, `maintenance_archive.id` (unik), `payments.reverses` (unik parsial),
+  `payments(type, refund_status)`.
+
+
+### Data master & pesan
+
+`customers|drivers|workshops.archived/archived_at/archived_by/restored_at`; `drivers.user_linked_at/user_linked_via`;
+`users.deactivated_at/deactivated_reason`; `conversations.contact_phone_normalized`; `events.claimed_at/attempts/
+processed_at/last_error/dead`; `automation_runs.status ∈ {running, interrupted}` + `finished_at`;
+`review_requests.status = skipped` + `send_error`; `settings.driver_account_mapping`.
+
+
+### Data master — indeks
+
+`messages.wa_message_id_in_unique` (parsial `direction=in`), `conversations.channel_phone_norm_unique`,
+`drivers.user_id_unique` (parsial non-kosong), `customers.email`, `events(processed, created_at)`,
+`automation_runs(status, created_at)`. Tiap indeks dibuat terpisah; kegagalan karena data ganda tercatat ERROR
+"INDEKS GAGAL … jalankan scripts/migrate_master_identity.py".
+
+
+### Multi-unit — indeks
+
+`booking_groups {state, created_event_at}`, `group_payments.receipt_no` unik-parsial, `group_ops` (`id` unik, `idempotency_key`
+unik-parsial, `{group_id, created_at}`, `{state, created_at}`), `invoices {group_id, status}` parsial, `payment_proofs {group_id, status}` parsial.

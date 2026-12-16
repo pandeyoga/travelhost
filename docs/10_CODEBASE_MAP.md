@@ -413,3 +413,33 @@ frontend GroupBookingDialog (tulis ulang) · features/app/BookingGroupDetail.jsx
          · lib/bookingRules.canPay (anak grup → tidak)
 tests/test_booking_groups_r6.py BARU
 ```
+
+**Ronde 7 (2026-12-16) — perbaikan audit menyeluruh (6 domain; rinci `docs/audit/perbaikan/*.md`)**
+```
+KEUANGAN     services/finance_controls.py   pemisahan tugas (S-11), rekening master sopir, refund bertahap,
+                                            koreksi/pembalik pembayaran (L-18), saldo kas awal (L-20)
+             frontend FinanceRefunds.jsx    antrean refund (keputusan → transfer + bukti)
+OPERASIONAL  services/ops_integrity.py      trip aktif unik per booking (L-43), snapshot nama/koordinat aktif
+                                            (L-63), cancel_fields seragam (L-68), validasi tanggal bisnis (L-49)
+             services/geo.parse_input_dt    waktu tanpa zona = WIB (L-50); frontend lib/wibTime.js
+KEAMANAN     services/session_tokens.py     token sesi ter-hash (S-07); services/security_setup.py (migrasi
+                                            hash sesi, vault WA, peran aset dokumen); services/http_guards.py
+                                            (batas body, header keamanan, IP tepercaya); services/privacy.py +
+                                            routers/governance.py (UU PDP: ekspor/anonim, retensi OFF);
+                                            routers/uploads_private.py (POD terautentikasi); lib/authedMedia.js,
+                                            CustomerPrivacyActions.jsx, PrivacyGovernancePanel.jsx
+MASTER/PESAN services/master_data.py        unik pesan WA & percakapan, sopir↔akun (S-10), arsip master (L-60/61)
+             services/statuses.py           KAMUS status SSOT (L-64) ↔ frontend lib/statusLabels.js
+             scripts/migrate_master_identity.py  normalisasi identitas pelanggan (DRY-RUN, L-59)
+MULTI-UNIT   services/group_ops.py          batal sebagian + realokasi (H-10), jadwal ulang grup (H-14), active_op
+             services/group_docs.py         invoice grup (H-07) & kwitansi per penerimaan (H-06, meterai)
+             services/group_public.py       token grup HMAC + halaman publik + bukti grup (H-11);
+                                            frontend features/public/GroupStatus.jsx
+             services/payments_core.post_group_line   baris grup crash-safe (tulis baris → $inc sekali)
+INFRA        services/migrations.py (schema_migrations, L-79) · services/relations.py (registri relasi, L-75)
+             services/integrity_monitor.py + routers/integrity.py (pemantau invarian uang, L-80)
+             deploy/restore_test.sh · deploy/enable_replset.sh (opsional K-13) · backup offsite terenkripsi
+             .github/workflows/backend.yml + .github/CODEOWNERS (L-81) · memory/BUG_REGISTRY.md
+Enum payments.cash_effect = in | out | none (non-kas: PPh 23, realokasi grup; False = data lama).
+Tes: backend/tests/test_fix_{keuangan,operasional,keamanan,master,grup,infra}.py
+```

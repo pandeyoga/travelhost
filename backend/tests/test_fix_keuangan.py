@@ -305,7 +305,7 @@ def test_pph23_withholding_is_non_cash_and_large_documents_flag_stamp_duty():
         r = requests.post(f"{API}/payments", headers=owner, timeout=20,
                           json={"booking_id": f"bk_{tag}", "amount": 160000, "type": "pph23", "withholding_ref": "BP-001"})
         assert r.status_code == 200, r.text
-        assert r.json()["cash_effect"] is False and r.json()["withholding_ref"] == "BP-001"
+        assert r.json()["cash_effect"] == "none" and r.json()["withholding_ref"] == "BP-001"
         assert requests.post(f"{API}/payments/{r.json()['id']}/receipt", headers=owner, timeout=20).status_code == 400
         inv = requests.post(f"{API}/invoices", headers=owner, timeout=30, json={"booking_id": f"bk_{tag}", "kind": "full"})
         assert inv.status_code == 200, inv.text

@@ -732,3 +732,118 @@ POST /api/payments                      booking anak ber-group_code (belum batal
 Akses: owner/ops_admin (marketing & sopir 403). Penyapu hold: grup yang sudah menerima uang dipertahankan
 utuh (tugas ops); grup tanpa uang dibatalkan seluruhnya dengan satu notifikasi/WA.
 ```
+
+## 14. PERBAIKAN AUDIT MENYELURUH (2026-12-16) — ringkasan perubahan per domain
+
+Sumber rinci & status per ID: `docs/audit/perbaikan/<domain>.md`; spesifikasi multi-unit: `docs/audit/perbaikan/grup-spek.md` §3. Bagian di bawah disalin dari catatan domain.
+
+
+### 14.1 Keuangan
+
+Baru: `GET/PUT /api/finance/controls`, `GET/PUT /api/finance/cash-opening`, `POST/DELETE /api/finance/ar/{booking_id}/write-off`,
+`GET /api/finance/refunds`, `POST /api/finance/refunds/{payment_id}/pay` (multipart `proof`, `bank_name`, `account_number`,
+`account_name`, `note`), `POST /api/finance/payments/{payment_id}/reverse`, `POST /api/finance/bookings/{booking_id}/adjustments`,
+`PUT /api/drivers/{driver_id}/bank-account`.
+
+Berubah: `POST /api/payments` (`type` + `pph23`, `withholding_ref`; `penalty` hanya booking batal; 422 sidik beda; 428 bila
+kunci diwajibkan); `GET /api/finance/pl-full?basis=cash|accrual` (+`basis`; `period` divalidasi); `GET /api/finance/ar`
+(definisi baru + `kind`, `due_at`, `status`, `truncated`, `awaiting_dp`); `GET /api/finance/cashflow` (+`opening_balance`,
+`balance_basis`, `pending_refunds`; komponen kas keluar berubah); `POST /api/driver/fees/withdraw` (rekening opsional, dari
+master; + `account_source`, `requested_by_name`); `GET /api/driver/fees` (+`bank_account`); `DELETE /api/expenses/{id}`
+(`?reason=`, mengarsipkan, +`archived`); `GET /api/expenses?archived=true`; `DELETE /api/maintenance/{id}` (mengarsipkan);
+`PATCH /api/invoices/{id}` (409 buka ulang tumpang-tindih); `POST /api/payroll/payouts/*` (403 pemisahan tugas; PATCH 409);
+`POST /api/partners/{id}/settlements` (400 melebihi sisa AP).
+
+
+### 14.2 Operasional
+
+- `POST /api/quotations`, `PATCH /api/quotations/{id}`: field baru `origin` (master titik jemput) & `units` (1–30).
+  PATCH kini juga untuk status `expired`; `valid_until` tanggal-saja = akhir hari WIB; tanggal non-ISO → 400.
+- `POST /api/quotations/{id}/send|accept`: penawaran lewat masa berlaku → 400. Transisi status ber-CAS (409).
+- `POST /api/quotations/{id}/convert`: `vehicle_id` opsional bila `vehicle_ids` (rombongan) diisi; `origin`
+  WAJIB bila penawaran tak punya titik jemput; `destination` opsional (override, divalidasi master);
+  `driver_ids` opsional. Respons + `bookings` (list) & `group` (null utk 1 unit). Klaim paralel → 409.
+- Status penawaran baru: `converting` (sementara), `booking_cancelled`.
+- `PATCH /api/bookings/{id}`: booking `completed/cancelled` → ganti sopir/rute 400; kosongkan sopir pada trip
+  berjalan 400. `POST /bookings/{id}/reschedule` pada `ongoing`: hanya tanggal selesai.
+- `POST /api/bookings/{id}/cancel`: tak lagi bisa membatalkan booking yang baru saja `ongoing` (400).
+- `POST /api/dispatch/{id}/assign`: ganti armada pada trip berjalan / sopir pada trip `on_trip` → 400; trip
+  booking sudah `completed` → 400.
+- Booking: field baru `cancelled_by_name`, `cancel_kind`, `approved_by_name`; `approved_by` kini user id.
+- `PATCH /api/vehicles/{id}`: `status=available` diabaikan saat unit `on_trip/maintenance`; `inactive/sold`
+  ditolak bila ada pesanan aktif. `POST /api/vehicles` kini menyimpan konfigurasi servis preventif.
+- Lead: `assigned_to` hanya agen CRM aktif (bukan sopir) → 400; `max_length` (nama 120, teks aktivitas 4000).
+- Waktu input tanpa zona = WIB (bukan UTC) di semua endpoint booking/penawaran/grup/publik.
+- Tanggal bisnis non-ISO → 400 (perawatan, armada, lead, penawaran).
+- Indeks baru: `trips.booking_id_active_trip_unique` (unik parsial status aktif).
+- Kunci baru di `booking_locks`: `booking:<id>` (urutan booking → armada → sopir); sewa kunci diperpanjang.
+
+
+### 14.3 Keamanan
+
+**Endpoint baru**
+- `GET /api/uploads/pod/{nama}` — login wajib (pengganti mount statis untuk POD).
+- `GET /api/privacy/customers/{id}/export` (owner) · `POST /api/privacy/customers/{id}/anonymize` (owner, body `{"confirm":"ANONIMKAN"}`).
+- `GET|PUT /api/privacy/retention` (owner) · `POST /api/privacy/retention/run` (owner, `{"dry_run": bool}`).
+- `GET /api/governance/promo-policy` (section cms) · `PUT` (owner, `{"max_percent_non_owner": 0..100}`).
+
+**Endpoint berubah**
+- `POST /api/doc-assets`: field form `role` (logo|letterhead|watermark|signature|stamp; lain = other). Respons/daftar `url` bertanda tangan untuk peran non-logo; record berisi `role`.
+- `GET /api/public/media/{id}`: aset `source=documents` dengan `doc_role` ≠ logo butuh `exp`+`sig` (tanpa → 404).
+- `PATCH /api/wa/config`, `POST /api/wa/openwa/restart`: owner saja (dulu + marketing). `GET /api/wa/config` + `vault_ready`, `can_edit`. Tanpa kunci vault, kirim token → 400.
+- `GET|POST /api/wa/webhook`: verify token kosong/bawaan ditolak; POST tanpa App Secret → 403.
+- `POST /api/public/booking/lookup`: 429 per kode; 404 bila masa akses habis. `GET /api/public/booking/{code}`, `/proof`, `/cancel`: 404 bila token kedaluwarsa (30 hari setelah `end_datetime`).
+- `POST /api/auth/login`: 429 untuk password spray per IP.
+- `POST|PUT /api/content/promos…`: 403 bila persen > batas & bukan owner.
+- `POST /api/customers`, `PATCH /api/customers/{id}`, `POST /api/leads`, `PATCH /api/leads/{id}`: field `marketing_consent` (+ server mengisi `consent_at`, `consent_source`).
+- Semua respons: `chat_token`, `token_hash` tidak pernah dikirim (safe_doc). Header keamanan di semua respons API. 413 untuk body kebesaran.
+
+**Data**
+- `sessions`: `token` → `token_hash` (sha256); indeks unik parsial `token_hash`, `token` (sisa lama).
+- `doc_assets.role`, `media_assets.doc_role` (backfill otomatis).
+- `settings.wa_config.value.meta.{access_token_enc, app_secret_enc}` (plaintext dihapus saat migrasi bila kunci vault ada).
+- `settings.privacy_retention`, `settings.promo_policy` (baru).
+- `customers|leads.{marketing_consent, consent_at, consent_source}`; `*.anonymized_at|anonymized_by` setelah anonimisasi; `events.payload_purged_at`.
+- `audit_logs.ip` (baru); aksi audit baru: `export`, `bulk_read`, `anonymize`, `purge`.
+- `login_failures`: kunci baru `login-ip:{ip}` (+`email`), `lookup-code:{kode}`.
+
+**Env baru** (semua opsional): `SETTINGS_ENCRYPTION_KEY_B64` (kini diprovisi deploy), `TRUSTED_PROXY`, `MAX_BODY_BYTES`, `MAX_UPLOAD_BODY_BYTES`, `CORS_ALLOW_ANY`, `MONGO_URL` (override compose), `MONGO_ROOT_USER`/`MONGO_ROOT_PASSWORD`, `MONGO_AUTH` (install).
+
+
+### 14.4 Multi-unit (grup)
+
+Baru (owner/ops_admin): `POST /api/booking-groups/quote`, `POST /{id}/unapplied/apply`, `POST /{id}/unapplied/refund`,
+`PUT /{id}/payments/{gpid}/withholding`, `POST /{id}/payments/{gpid}/receipt` (+ `GET …/pdf`, `POST …/send-wa`),
+`POST /{id}/invoices`, `POST /{id}/cancel-units/preview`, `POST /{id}/cancel-units`, `POST /{id}/reschedule/preview`,
+`POST /{id}/reschedule`, `GET /{id}/public-link`, `POST /{id}/public-link/rotate`, `POST /{id}/proofs/{pid}/verify|reject`.
+Publik: `POST /api/public/booking/group/lookup`, `GET /api/public/booking/group/{code}?token=`, `POST /api/public/booking/group/{code}/proof`.
+
+Perilaku berubah: `POST /booking-groups` & `/availability` menolak waktu tanpa zona (400); `POST /booking-groups/{id}/payments`
+menerima `accept_unapplied`, `paid_at`, `bank_ref`, `withholding`; `POST /bookings/{id}/cancel|reschedule|confirm` untuk anak
+grup (bukan rombongan lama) → 409; `POST /invoices` anak grup → 409; `POST /payments/{id}/receipt` baris grup → 409;
+`GET /invoices?group_id=`; `GET /receipts` tanpa baris non-kas; antrean `GET /bookings/payment-proofs` memuat bukti grup.
+
+Frontend: `GroupBookingDialog.jsx` (mode paket + pratinjau `/quote`, waktu `+07:00`), `BookingGroupDetail.jsx` (titipan,
+PPh 23, kwitansi, invoice grup, batal unit dengan pratinjau, jadwal ulang, bukti transfer grup, tautan status, riwayat
+operasi), baru `features/public/GroupStatus.jsx` (rute `/booking/group`), `services/bookingApi.js` (+3 fungsi), `App.js` (1 rute).
+
+
+### 14.5 Infrastruktur & integritas
+
+- **03**: koleksi baru `schema_migrations` (`_id`=nama migrasi; `status` running|done|failed, `phase`,
+  `repeatable`, `attempts`, `runs`, `started_at`, `finished_at`, `lock_until`, `result`, `error`) dan
+  `integrity_runs` (`id` prefiks `irn_`, `created_at`, `finished_at`, `source`, `counts{paid_mismatch,overpaid,
+  open_invoice_cancelled,duplicate_numbers}`, `samples`, `bookings_checked`, `ok`; 500 terakhir). Indeks:
+  `media_folders (parent_id,name)` **UNIK**; `media_assets.import_key` unik-parsial (`import_key` string &
+  `deleted:false`, nama `import_key_active_unique`); field baru `media_assets.import_key_duplicate_of`.
+  Settings key `integrity_monitor_state`. Notifikasi `type=integrity_alert`.
+  §3 Invarian: INV-2 "paid ≤ total **kecuali booking batal**"; INV-8 + `payments.receipt_no`, `quotations.number`;
+  INV-25 = registri `backend/services/relations.py` (kebijakan restrict/restrict_active+snapshot); INV-26 definisi
+  baru (lihat `memory/INVARIANTS.md`); INV-27 baru. Drift lama E-62 yang belum disentuh: `trips.status` tanpa
+  `cancelled` di registri, `payment_status=selesai`, `invoices.type`, rujukan `memory/HANDOFF_E21_REFUND.md`
+  (tidak ada), `snooze_until` tanpa pembaca.
+- **04**: `GET /api/integrity/summary?history=1..100` (owner; `{last_run, ok, interval_minutes, labels, history[]}`),
+  `POST /api/integrity/run` (owner; dokumen run). Media folder: buat/ubah nama bentrok paralel → 400 (bukan 500);
+  hapus folder dgn subfolder bentrok nama di induk → 400.
+- **10**: modul baru `services/migrations.py`, `services/relations.py`, `services/integrity_monitor.py`,
+  `routers/integrity.py`; skrip `deploy/restore_test.sh`, `deploy/enable_replset.sh`; `.github/` (CI + CODEOWNERS).

@@ -47,7 +47,7 @@ def parse_range(days=None, start=None, end=None):
     prev_start = s - timedelta(days=length)
     return {
         "start": s.isoformat(), "end": e.isoformat(), "end_excl": end_excl.isoformat(),
-        "prev_start": prev_start.isoformat(), "prev_end_excl": prev_end.isoformat(),
+        "prev_start": prev_start.isoformat(), "prev_end_excl": s.isoformat(),
         "days": length,
         "label": f"{s.isoformat()} \u2192 {e.isoformat()}",
     }

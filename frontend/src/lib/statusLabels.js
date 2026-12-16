@@ -48,9 +48,10 @@ export const PAYMENT_STATUS = {
   belum_bayar: { label: "Belum Bayar", tone: "danger" },
   dp: { label: "DP", tone: "warning" },
   lunas: { label: "Lunas", tone: "success" },
-  // L-26/R2-08: `selesai` tak lagi ditulis backend (RC-02) — label hanya untuk data lama.
-  selesai: { label: "Selesai (data lama)", tone: "info" },
 };
+// L-26/R2-08 & L-64: `selesai` tak lagi ditulis backend (RC-02) — BUKAN bagian kamus (SSOT = services/statuses.py),
+// hanya label tampilan untuk data lama.
+const LEGACY_PAYMENT_STATUS = { selesai: { label: "Selesai (data lama)", tone: "info" } };
 export function paymentState(booking) {
   const b = booking || {};
   const paid = Number(b.paid_amount || 0);
@@ -63,5 +64,6 @@ export function paymentState(booking) {
     return fee > 0 && paid <= fee ? { label: "Denda ditahan", tone: "neutral" } : { label: "Uang tertahan", tone: "warning" };
   }
   if (b.status === "hold" && paid > 0 && dp > 0 && paid < dp) return { label: "DP kurang", tone: "danger" };
-  return PAYMENT_STATUS[b.payment_status || "belum_bayar"] || { label: b.payment_status || "-", tone: "neutral" };
+  return PAYMENT_STATUS[b.payment_status || "belum_bayar"] || LEGACY_PAYMENT_STATUS[b.payment_status]
+    || { label: b.payment_status || "-", tone: "neutral" };
 }

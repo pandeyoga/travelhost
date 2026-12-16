@@ -516,3 +516,56 @@ async def import_legacy(db, user: dict) -> dict:
                 result["errors"].append(f"{path.name}: {exc}")
             logger.warning("impor aset lama gagal (%s): %s", path.name, exc)
     return result
+
+
+# ------------------------------------------------------------ URL bertanda tangan utk aset PRIVAT
+# S-04/E-04/A1-02: bukti transfer (payment_proof) & bukti pencairan (withdrawal) dulu tersaji di
+# `/api/public/media/{id}` tanpa login (cukup tahu id). Kini aset privat HANYA tersaji dengan
+# `?exp=<unix>&sig=<hmac>` yang dibuat server saat dibaca oleh pihak berhak (ops ber-section finance,
+# pelanggan pemegang token status, sopir pemilik pencairan). Rahasia HMAC dibuat acak sekali & disimpan
+# di settings (tak perlu variabel deploy baru). <img src> tetap bisa dipakai (tanpa header Authorization).
+SIGNED_TTL_SECONDS = 6 * 3600
+_SIGN_KEY = {"v": None}
+
+
+async def _sign_key(db) -> bytes:
+    if _SIGN_KEY["v"]:
+        return _SIGN_KEY["v"]
+    import secrets
+    doc = await db.settings.find_one_and_update(
+        {"key": "media_url_secret"}, {"$setOnInsert": {"key": "media_url_secret", "value": secrets.token_hex(32)}},
+        upsert=True, return_document=True)
+    if not doc or not doc.get("value"):
+        doc = await db.settings.find_one({"key": "media_url_secret"}, {"_id": 0})
+    _SIGN_KEY["v"] = str(doc["value"]).encode()
+    return _SIGN_KEY["v"]
+
+
+def _sig(key: bytes, media_id: str, exp: int) -> str:
+    import hashlib
+    import hmac
+    return hmac.new(key, f"{media_id}:{exp}".encode(), hashlib.sha256).hexdigest()[:40]
+
+
+async def signed_url(db, url: str, ttl: int = SIGNED_TTL_SECONDS) -> str:
+    """Tambahkan exp+sig ke URL `/api/public/media/{id}[?v=..]` (URL lain dikembalikan apa adanya)."""
+    import re
+    import time
+    m = re.match(r"^/api/public/media/([A-Za-z0-9_\-]+)", str(url or ""))
+    if not m:
+        return url
+    exp = int(time.time()) + int(ttl)
+    sig = _sig(await _sign_key(db), m.group(1), exp)
+    return f"{url}{'&' if '?' in url else '?'}exp={exp}&sig={sig}"
+
+
+async def verify_signed(db, media_id: str, exp: str, sig: str) -> bool:
+    import hmac
+    import time
+    try:
+        exp_i = int(exp)
+    except (TypeError, ValueError):
+        return False
+    if exp_i < int(time.time()) or not sig:
+        return False
+    return hmac.compare_digest(_sig(await _sign_key(db), media_id, exp_i), str(sig))

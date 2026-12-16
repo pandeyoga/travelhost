@@ -607,6 +607,10 @@ DP 0% (pricing_rules.dp_percent=0)       tidak dibaca 30%. Tidak ada hold tanpa 
                                          `pending` (ACC ops); POST /bookings & /booking-groups require_dp →
                                          langsung confirmed; hold lama ber-DP 0 tidak dibatalkan penyapu (E-35)
 POST /api/subcharters/{id}/settle        mencatat SISA (biaya − Σ pelunasan parsial); unik `settle_of`
+GET  /api/public/media/{id}              aset PRIVAT (source payment_proof|withdrawal) hanya dgn ?exp=&sig=
+                                         (HMAC, 6 jam) — URL ditandatangani saat dibaca oleh pihak berhak:
+                                         GET /bookings/payment-proofs (finance), status pesanan publik (token),
+                                         unggah bukti, /driver/fees & /payroll/withdrawals. Tanpa/sig salah → 404 (S-04)
 # Audit putaran 2 — R4 (jalur tidak bahagia):
 POST /api/bookings/{id}/cancel · /reject CAS juga pada paid_amount; pembayaran masuk di sela validasi → 409 (R4-01)
 paid_amount HANYA digerakkan $inc atomik (pembayaran & refund batal); selesai-trip/booking hanya

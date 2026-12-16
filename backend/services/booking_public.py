@@ -28,6 +28,8 @@ from datetime import datetime, timedelta, timezone
 from core_utils import money, new_id, now_iso, safe_doc
 from pymongo.errors import DuplicateKeyError
 
+from services.media_lib import signed_url as ml_signed_url
+
 from services import booking_flow as bf
 from services import booking_search as bs
 from services import promos as promo_svc
@@ -377,9 +379,10 @@ async def status_payload(db, booking: dict, flow: dict = None) -> dict:
         "cancellation_reason": (booking.get("cancellation_reason") or booking.get("cancel_reason") or "")
         if status == "cancelled" else "",
         "payments": safe_doc(payments),
+        # S-04: pemegang token status = pemilik pesanan → URL bukti bertanda tangan (kedaluwarsa).
         "proofs": [{"id": p.get("id"), "status": p.get("status"),
                     "amount_claimed": money(p.get("amount_claimed")),
-                    "media_url": p.get("media_url"), "created_at": p.get("created_at"),
+                    "media_url": await ml_signed_url(db, p.get("media_url") or ""), "created_at": p.get("created_at"),
                     "reject_reason": p.get("reject_reason") or ""} for p in proofs],
     }
 

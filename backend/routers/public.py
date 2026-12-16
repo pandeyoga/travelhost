@@ -638,7 +638,7 @@ async def public_landing_lead(slug: str, body: LandingLeadCreate, request: Reque
 
 @router.get("/media/{media_id}")
 async def public_media(media_id: str, request: Request, thumb: int = Query(default=0),
-                       v: str = Query(default="")):
+                       v: str = Query(default=""), exp: str = Query(default=""), sig: str = Query(default="")):
     """Sajikan aset media halaman iklan & konten website (publik & read-only).
 
     `thumb=1` mengembalikan versi kecil (grid Media Library & kartu galeri) supaya halaman
@@ -655,6 +655,10 @@ async def public_media(media_id: str, request: Request, thumb: int = Query(defau
     from services import media_store as ms
     doc = await get_db().media_assets.find_one({"id": media_id, "deleted": {"$ne": True}}, {"_id": 0})
     if not doc:
+        raise HTTPException(status_code=404, detail="Media tidak ditemukan")
+    from services.media_lib import PRIVATE_SOURCES as _PRIV, verify_signed
+    if doc.get("source") in _PRIV and not await verify_signed(get_db(), media_id, exp, sig):
+        # S-04: bukti transfer/pencairan hanya lewat URL bertanda tangan (dibuat utk pihak berhak).
         raise HTTPException(status_code=404, detail="Media tidak ditemukan")
     version = int(doc.get("version") or 1)
     want_thumb = bool(thumb and doc.get("thumb_path"))

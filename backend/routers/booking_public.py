@@ -284,6 +284,8 @@ async def booking_proof(code: str, request: Request, token: str = Form(default="
     except bp.BookingPublicError as exc:
         raise _400(exc) from None
     fresh = await db.bookings.find_one({"id": booking["id"]}, {"_id": 0})
+    from services.media_lib import signed_url  # S-04
+    proof = {**proof, "media_url": await signed_url(db, proof.get("media_url") or "")}
     return {"uploaded": True, "proof": proof, "status": await bp.status_payload(db, fresh)}
 
 

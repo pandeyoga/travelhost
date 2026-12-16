@@ -552,3 +552,34 @@ def test_subcharter_settle_after_partial_payment_records_only_remaining():
         db.partner_settlements.delete_many({"subcharter_id": sid})
         db.subcharters.delete_one({"id": sid})
         db.events.delete_many({"ref_id": sid})
+
+
+def test_private_media_requires_signed_url():
+    """S-04: bukti transfer dulu tersaji di /api/public/media/{id} tanpa login (cukup tahu id)."""
+    db = _db()
+    owner = _login("owner@demo.local")
+    tag = _tag()
+    bk = _hold_booking(tag, hold_expires_at="2099-01-01T00:00:00+00:00")
+    db.bookings.insert_one(dict(bk))
+    png = (b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89"
+           b"\x00\x00\x00\rIDATx\x9cc\xf8\xff\xff?\x00\x05\xfe\x02\xfe\xa7V\xbd\xfa\x00\x00\x00\x00IEND\xaeB`\x82")
+    base = API.rsplit("/api", 1)[0]
+    try:
+        up = requests.post(f"{API}/public/booking/{bk['code']}/proof", timeout=20,
+                           data={"token": bk["public_token"], "amount": "300000"},
+                           files={"image": ("bukti.png", png, "image/png")})
+        assert up.status_code == 200, up.text
+        signed = up.json()["proof"]["media_url"]
+        assert "sig=" in signed and "exp=" in signed
+        raw = signed.split("?")[0]
+        assert requests.get(base + raw, timeout=20).status_code == 404
+        assert requests.get(base + signed, timeout=20).status_code == 200
+        forged = signed[:-4] + ("0000" if not signed.endswith("0000") else "1111")
+        assert requests.get(base + forged, timeout=20).status_code == 404
+        listed = requests.get(f"{API}/bookings/payment-proofs", headers=owner, params={"status": "all"}, timeout=20).json()
+        mine = [p for p in listed["proofs"] if p["booking_id"] == bk["id"]]
+        assert mine and requests.get(base + mine[0]["media_url"], timeout=20).status_code == 200
+    finally:
+        mids = [p.get("media_id") for p in db.payment_proofs.find({"booking_id": bk["id"]})]
+        db.media_assets.delete_many({"id": {"$in": mids}})
+        _cleanup(db, bk["id"])

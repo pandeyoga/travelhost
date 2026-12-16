@@ -52,6 +52,9 @@ async def list_payment_proofs(status: str = Query(default="pending"),
          "hold_expires_at": 1, "service_label": 1},
     ).to_list(300)
     by_id = {b["id"]: b for b in bookings}
+    from services.media_lib import signed_url  # S-04: bukti transfer = URL bertanda tangan
+    for r in rows:
+        r["media_url"] = await signed_url(db, r.get("media_url") or "")
     return {"proofs": safe_doc([{**r, "booking": safe_doc(by_id.get(r.get("booking_id")) or {})}
                                 for r in rows]),
             "total": await db.payment_proofs.count_documents(query),

@@ -59,6 +59,7 @@ async def my_fees(driver_id: str = Query(default=None), user=Depends(WORKSPACE))
     nums = await _fee_numbers(db, drv["id"])
     entries = await db.driver_fee_entries.find({"driver_id": drv["id"]}, {"_id": 0}).sort("created_at", -1).to_list(50)
     wds = await db.driver_withdrawals.find({"driver_id": drv["id"]}, {"_id": 0}).sort("created_at", -1).to_list(50)
+    await _sign_proofs(db, wds)
     return {"is_driver": True, "driver_id": drv["id"], "driver_name": drv.get("name"),
             **nums, "entries": safe_doc(entries), "withdrawals": safe_doc(wds)}
 
@@ -115,8 +116,18 @@ async def fee_balances(user=Depends(FIN)):
 @router.get("/payroll/withdrawals")
 async def list_withdrawals(status: str = Query(default=None), user=Depends(FIN)):
     q = {"status": status} if status else {}
-    docs = await get_db().driver_withdrawals.find(q, {"_id": 0}).sort("created_at", -1).to_list(500)
+    db = get_db()
+    docs = await db.driver_withdrawals.find(q, {"_id": 0}).sort("created_at", -1).to_list(500)
+    await _sign_proofs(db, docs)
     return safe_doc(docs)
+
+
+async def _sign_proofs(db, rows) -> None:
+    """S-04: bukti transfer pencairan (rekening sopir) hanya lewat URL bertanda tangan."""
+    from services.media_lib import signed_url
+    for r in rows:
+        if r.get("proof_url"):
+            r["proof_url"] = await signed_url(db, r["proof_url"])
 
 
 @router.post("/payroll/withdrawals/{withdrawal_id}/pay")
@@ -158,6 +169,7 @@ async def pay_withdrawal(withdrawal_id: str, proof: UploadFile = File(...),
                  before=doc, after={**doc, **patch},
                  summary=f"Bayar pencairan fee {doc.get('driver_name')} Rp {int(doc['amount']):,}".replace(",", "."))
     doc.update(patch)
+    await _sign_proofs(db, [doc])
     return safe_doc(doc)
 
 

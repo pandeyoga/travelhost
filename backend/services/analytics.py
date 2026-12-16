@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 
 from services.finance import accounts_receivable
 from services.attribution import channel_label as _channel_label
+from services.geo import wib_month_expr
 
 # Progres tahap lead (untuk funnel cohort monotonic).
 STAGE_RANK = {"new": 0, "contacted": 1, "quoted": 2, "negotiation": 3, "won": 4, "lost": 0}
@@ -363,14 +364,14 @@ async def forecast(db, months_back=6, horizon=3, metric="revenue"):
     months = _month_keys(months_back)
     if metric == "revenue":
         rows = await db.payments.aggregate([
-            {"$group": {"_id": {"$substrBytes": [{"$ifNull": ["$paid_at", ""]}, 0, 7]},
+            {"$group": {"_id": wib_month_expr({"$ifNull": ["$paid_at", ""]}),
                         "t": {"$sum": {"$ifNull": ["$amount", 0]}}}},
         ]).to_list(1000)
         by_m = {r["_id"]: float(r["t"]) for r in rows}
     else:
         rows = await db.bookings.aggregate([
             {"$match": {"status": {"$ne": "cancelled"}}},
-            {"$group": {"_id": {"$substrBytes": [{"$ifNull": ["$created_at", ""]}, 0, 7]},
+            {"$group": {"_id": wib_month_expr({"$ifNull": ["$created_at", ""]}),
                         "t": {"$sum": 1}}},
         ]).to_list(1000)
         by_m = {r["_id"]: float(r["t"]) for r in rows}

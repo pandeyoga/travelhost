@@ -9,6 +9,7 @@ INV-3: derivasi payment_status = sinyal FINANSIAL murni (RC-02) — status opera
 Dipusatkan di sini agar router tetap thin & tidak ada drift derivasi.
 """
 from core_utils import money
+from services.geo import business_month, month_range_wib
 
 
 def derive_payment_status(paid: float, total: float, status: str = None) -> str:
@@ -54,7 +55,6 @@ async def recompute_booking_payment(db, booking_id: str):
 
 
 # === Phase 5: agregasi keuangan (profit-loss, AR, invoice numbering) ===
-from datetime import datetime as _dt, timezone as _tz
 
 EXPENSE_CATEGORIES = ("bbm", "tol", "uang_jalan", "gaji_driver", "sewa_mitra", "other")
 
@@ -80,13 +80,13 @@ async def profit_loss(db, period=None) -> dict:
     revenue = Σ payments (cash-in) pada periode; expenses = Σ expenses pada periode.
     """
     if not period:
-        period = _dt.now(_tz.utc).strftime("%Y-%m")
+        period = business_month()
 
-    revenue = await _agg_sum(db, "payments", {"paid_at": {"$regex": f"^{period}"}})
+    revenue = await _agg_sum(db, "payments", {"paid_at": month_range_wib(period)})
 
     # Pengeluaran periode + breakdown kategori — via aggregation ($group), bukan scan penuh.
     exp_rows = await db.expenses.aggregate([
-        {"$match": {"created_at": {"$regex": f"^{period}"}}},
+        {"$match": {"created_at": month_range_wib(period)}},
         {"$group": {"_id": "$category", "amount": {"$sum": {"$ifNull": ["$amount", 0]}}}},
     ]).to_list(100)
     expense_total = sum(float(r["amount"]) for r in exp_rows)

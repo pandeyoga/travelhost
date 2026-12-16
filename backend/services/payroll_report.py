@@ -7,7 +7,6 @@ Agregasi read-only dari koleksi driver_payouts + expenses (gaji_driver) + paymen
 Export PDF (reportlab) + Excel (openpyxl).
 """
 from xml.sax.saxutils import escape
-from datetime import datetime, timezone
 from io import BytesIO
 
 from reportlab.lib import colors
@@ -17,6 +16,7 @@ from reportlab.lib.units import mm
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
+from services.geo import business_month, month_range_wib, wib_month_expr
 
 STATUS_LABEL = {"draft": "Draft", "approved": "Disetujui", "paid": "Dibayar"}
 
@@ -26,7 +26,7 @@ def _month(s):
 
 
 async def build(db, period=None) -> dict:
-    period = period or datetime.now(timezone.utc).strftime("%Y-%m")
+    period = period or business_month()
     year = period[:4]
     payouts = await db.driver_payouts.find({}, {"_id": 0}).to_list(10000)
 
@@ -66,7 +66,7 @@ async def build(db, period=None) -> dict:
     # "total_sdm" supaya rekap per sopir = "Biaya SDM" (dulu fee/pencairan tak muncul per sopir).
     fee_rows = await db.expenses.aggregate([
         {"$match": {"category": "gaji_driver", "payout_id": {"$in": [None, ""]},
-                    "created_at": {"$regex": f"^{period}"}}},
+                    "created_at": month_range_wib(period)}},
         {"$group": {"_id": "$driver_id", "t": {"$sum": {"$ifNull": ["$amount", 0]}}}}]).to_list(1000)
     for r in fee_rows:
         row = per_driver.get(r["_id"])
@@ -89,12 +89,12 @@ async def build(db, period=None) -> dict:
     # Biaya SDM vs revenue (periode)
     payroll_cost_rows = await db.expenses.aggregate([
         {"$match": {"category": "gaji_driver"}},
-        {"$group": {"_id": {"$substrBytes": [{"$ifNull": ["$created_at", ""]}, 0, 7]},
+        {"$group": {"_id": wib_month_expr({"$ifNull": ["$created_at", ""]}),
                     "t": {"$sum": {"$ifNull": ["$amount", 0]}}}},
     ]).to_list(1000)
     payroll_cost = round(sum(float(r["t"]) for r in payroll_cost_rows if r["_id"] == period), 2)
     rev_rows = await db.payments.aggregate([
-        {"$group": {"_id": {"$substrBytes": [{"$ifNull": ["$paid_at", ""]}, 0, 7]},
+        {"$group": {"_id": wib_month_expr({"$ifNull": ["$paid_at", ""]}),
                     "t": {"$sum": {"$ifNull": ["$amount", 0]}}}},
     ]).to_list(1000)
     revenue = round(sum(float(r["t"]) for r in rev_rows if r["_id"] == period), 2)

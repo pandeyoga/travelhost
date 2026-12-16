@@ -281,3 +281,21 @@ def test_remaining_cancellation_fee_can_be_paid():
         for c in ("payments", "invoices", "trips", "notification_tasks"):
             db[c].delete_many({"booking_id": bk["id"]})
         db.events.delete_many({"ref_id": bk["id"]})
+
+
+def test_month_boundaries_follow_wib_calendar():
+    """E-27/E-26: laporan & nomor dulu memotong string UTC — transaksi 1 Des 00.30 WIB (= 30 Nov 17.30
+    UTC) masuk November."""
+    from services.geo import business_month, month_range_wib, wib_month_expr
+    assert business_month("2026-11-30T17:30:00+00:00") == "2026-12"
+    assert business_month("2026-11-30T16:59:00+00:00") == "2026-11"
+    assert business_month("2026-12-01") == "2026-12"
+    r = month_range_wib("2026-12")
+    assert r == {"$gte": "2026-11-30T17:00:00+00:00", "$lt": "2026-12-31T17:00:00+00:00"}
+    db = _db()
+    db.r6_month_probe.insert_many([{"v": "2026-11-30T17:30:00.123456+00:00"}, {"v": "2026-11-30T16:59:00+00:00"}])
+    try:
+        got = [x["m"] for x in db.r6_month_probe.aggregate([{"$project": {"_id": 0, "m": wib_month_expr("$v")}}])]
+        assert got == ["2026-12", "2026-11"]
+    finally:
+        db.r6_month_probe.drop()

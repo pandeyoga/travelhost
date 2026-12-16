@@ -55,6 +55,31 @@ def parse_iso(value) -> Optional[datetime]:
     return dt.astimezone(timezone.utc)
 
 
+def business_month(value=None) -> str:
+    """'YYYY-MM' menurut kalender WIB untuk ISO/datetime (None → bulan ini). Tanggal murni apa adanya."""
+    s = str(value or "")
+    if value is not None and len(s) == 10:
+        return s[:7]
+    d = business_date(value)
+    return d.strftime("%Y-%m") if d else s[:7]
+
+
+def month_range_wib(period: str) -> dict:
+    """Filter Mongo field ISO-UTC yang jatuh di bulan WIB `YYYY-MM` (pengganti regex "^YYYY-MM" atas
+    string UTC — dulu transaksi 1 Des 00.00–06.59 WIB masuk laporan November; audit E-27)."""
+    y, m = (int(x) for x in str(period)[:7].split("-"))
+    lo = datetime(y, m, 1, tzinfo=BUSINESS_TZ).astimezone(timezone.utc)
+    hi = datetime(y + (m == 12), m % 12 + 1, 1, tzinfo=BUSINESS_TZ).astimezone(timezone.utc)
+    return {"$gte": lo.isoformat(), "$lt": hi.isoformat()}
+
+
+def wib_month_expr(expr):
+    """Ekspresi agregasi: string ISO → 'YYYY-MM' WIB (data tak terbaca → potongan string lama)."""
+    return {"$ifNull": [{"$dateToString": {"format": "%Y-%m", "timezone": "+07:00", "date": {
+        "$dateFromString": {"dateString": expr, "onError": None, "onNull": None}}}},
+        {"$substrBytes": [expr, 0, 7]}]}
+
+
 def window_bounds(start, end):
     """SSOT jendela berbasis tanggal (perawatan armada): (mulai, selesai-eksklusif) UTC aware.
 

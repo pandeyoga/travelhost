@@ -10,7 +10,6 @@ Periode = bulan efektif trip (end_at → start_at → created_at, ambil YYYY-MM)
 Tidak menulis DB. Export PDF (reportlab) + Excel (openpyxl).
 """
 from xml.sax.saxutils import escape
-from datetime import datetime, timezone
 from io import BytesIO
 
 from reportlab.lib import colors
@@ -20,18 +19,15 @@ from reportlab.lib.units import mm
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
+from services.geo import business_month, wib_month_expr
 
 # ekspresi bulan efektif trip: end_at → start_at → created_at (YYYY-MM)
-_EFF_MONTH = {
-    "$substrBytes": [
-        {"$ifNull": ["$end_at", {"$ifNull": ["$start_at", {"$ifNull": ["$created_at", ""]}]}]},
-        0, 7,
-    ]
-}
+_EFF_MONTH = wib_month_expr(  # bulan WIB (E-27)
+    {"$ifNull": ["$end_at", {"$ifNull": ["$start_at", {"$ifNull": ["$created_at", ""]}]}]})
 
 
 async def build(db, period=None) -> dict:
-    period = period or datetime.now(timezone.utc).strftime("%Y-%m")
+    period = period or business_month()
 
     pipeline = [
         {"$addFields": {"_eff": _EFF_MONTH}},

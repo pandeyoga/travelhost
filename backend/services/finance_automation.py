@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from services.finance import EXPENSE_CATEGORIES, accounts_receivable
 from services.analytics import _month_keys, _next_months
 from services.events import emit
+from services.geo import business_month, month_range_wib, wib_month_expr
 
 
 def _now():
@@ -22,7 +23,7 @@ def _now():
 
 
 def _month(dt_str):
-    return (dt_str or "")[:7]
+    return business_month(dt_str) if dt_str else ""  # bulan WIB (E-27)
 
 
 def _maint_date(m):
@@ -46,16 +47,16 @@ async def _payments_by_booking(db):
 async def pl_full(db, period=None):
     """P&L komprehensif: revenue (cash-in) - opex - maintenance, total & per unit."""
     if not period:
-        period = _now().strftime("%Y-%m")
+        period = business_month()
 
     rev_rows = await db.payments.aggregate([
-        {"$match": {"paid_at": {"$regex": f"^{period}"}}},
+        {"$match": {"paid_at": month_range_wib(period)}},
         {"$group": {"_id": None, "t": {"$sum": {"$ifNull": ["$amount", 0]}}}},
     ]).to_list(1)
     revenue = float(rev_rows[0]["t"]) if rev_rows else 0.0
 
     exp_rows = await db.expenses.aggregate([
-        {"$match": {"created_at": {"$regex": f"^{period}"}}},
+        {"$match": {"created_at": month_range_wib(period)}},
         {"$group": {"_id": "$category", "amount": {"$sum": {"$ifNull": ["$amount", 0]}}}},
     ]).to_list(100)
     opex_total = sum(float(r["amount"]) for r in exp_rows)
@@ -85,7 +86,7 @@ async def pl_full(db, period=None):
     # Per unit: revenue trip yang SELESAI pada periode (end_at) — dulu created_at & ikut trip
     # batal/masa depan; opex = expense yg terkait trip itu (incl. fee sopir akrual) + maintenance.
     trips = await db.trips.find(
-        {"status": "completed", "end_at": {"$regex": f"^{period}"}},
+        {"status": "completed", "end_at": month_range_wib(period)},
         {"_id": 0, "id": 1, "vehicle_id": 1, "revenue": 1}).to_list(5000)
     rev_by_veh, trip_to_veh, trip_ids = {}, {}, []
     for t in trips:
@@ -226,7 +227,7 @@ async def sync_invoice_statuses(db):
 async def cashflow(db, months_back=6, horizon=3):
     months = _month_keys(months_back)
     pay_rows = await db.payments.aggregate([
-        {"$group": {"_id": {"$substrBytes": [{"$ifNull": ["$paid_at", ""]}, 0, 7]},
+        {"$group": {"_id": wib_month_expr({"$ifNull": ["$paid_at", ""]}),
                     "t": {"$sum": {"$ifNull": ["$amount", 0]}}}},
     ]).to_list(1000)
     cin = {r["_id"]: float(r["t"]) for r in pay_rows}
@@ -237,7 +238,7 @@ async def cashflow(db, months_back=6, horizon=3):
     #  - akrual fee sopir (source=driver_fee)         → DILEWATI; kasnya = pencairan di bawah
     exp_rows = await db.expenses.aggregate([
         {"$match": {"source": {"$ne": "driver_fee"}, "paid": {"$ne": False}}},
-        {"$group": {"_id": {"$substrBytes": [{"$ifNull": ["$paid_at", {"$ifNull": ["$created_at", ""]}]}, 0, 7]},
+        {"$group": {"_id": wib_month_expr({"$ifNull": ["$paid_at", {"$ifNull": ["$created_at", ""]}]}),
                     "t": {"$sum": {"$ifNull": ["$amount", 0]}}}},
     ]).to_list(1000)
     cout = {r["_id"]: float(r["t"]) for r in exp_rows}
@@ -245,7 +246,7 @@ async def cashflow(db, months_back=6, horizon=3):
     # terhitung di atas).
     wd_rows = await db.driver_withdrawals.aggregate([
         {"$match": {"status": "paid", "expense_id": {"$in": [None, ""]}}},
-        {"$group": {"_id": {"$substrBytes": [{"$ifNull": ["$paid_at", ""]}, 0, 7]},
+        {"$group": {"_id": wib_month_expr({"$ifNull": ["$paid_at", ""]}),
                     "t": {"$sum": {"$ifNull": ["$amount", 0]}}}},
     ]).to_list(1000)
     for r in wd_rows:

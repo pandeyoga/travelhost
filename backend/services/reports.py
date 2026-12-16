@@ -8,6 +8,7 @@ import re
 from datetime import datetime, timezone
 
 from services.finance import _agg_sum, accounts_receivable, EXPENSE_CATEGORIES
+from services.geo import business_month, month_range_wib, wib_month_expr
 
 _PERIOD_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 
@@ -45,9 +46,8 @@ async def summary(db, period=None) -> dict:
     & status booking selalu total sepanjang masa, sehingga memilih "Oktober" tetap menampilkan
     angka semua bulan. Piutang, top customer & ringkasan invoice tetap posisi saat ini (snapshot).
     """
-    period = period if period and _PERIOD_RE.match(str(period)) else \
-        datetime.now(timezone.utc).strftime("%Y-%m")
-    in_period = {"$regex": f"^{period}"}
+    period = period if period and _PERIOD_RE.match(str(period)) else business_month()
+    in_period = month_range_wib(period)  # bulan WIB (E-27)
     # Totalan via aggregation server-side (tanpa memuat semua dokumen ke memori).
     revenue_total = await _agg_sum(db, "payments", {"paid_at": in_period})
     # Biaya = pengeluaran + perawatan SELESAI (definisi sama dgn Keuangan → Laba-Rugi/pl_full).
@@ -60,11 +60,11 @@ async def summary(db, period=None) -> dict:
     # Tren 6 bulan yang BERAKHIR di periode terpilih — group by bulan (YYYY-MM) di DB.
     months = _last_months(6, period)
     rev_rows = await db.payments.aggregate([
-        {"$group": {"_id": {"$substrBytes": [{"$ifNull": ["$paid_at", ""]}, 0, 7]},
+        {"$group": {"_id": wib_month_expr({"$ifNull": ["$paid_at", ""]}),
                     "t": {"$sum": {"$ifNull": ["$amount", 0]}}}},
     ]).to_list(1000)
     exp_rows_m = await db.expenses.aggregate([
-        {"$group": {"_id": {"$substrBytes": [{"$ifNull": ["$created_at", ""]}, 0, 7]},
+        {"$group": {"_id": wib_month_expr({"$ifNull": ["$created_at", ""]}),
                     "t": {"$sum": {"$ifNull": ["$amount", 0]}}}},
     ]).to_list(1000)
     rev_by_m = {r["_id"]: float(r["t"]) for r in rev_rows}

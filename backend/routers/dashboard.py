@@ -10,7 +10,7 @@ from core_utils import safe_doc
 from db import get_db
 from dependencies import get_current_user
 from permissions_config import SECTION_ACCESS
-from services.geo import parse_iso
+from services.geo import business_month, month_range_wib, parse_iso
 from services.rbac_scope import scope_bookings_query
 
 router = APIRouter(prefix="/api", tags=["dashboard"])
@@ -58,9 +58,8 @@ async def dashboard(user=Depends(get_current_user)):
         ]).to_list(1)
         return float(rows[0]["t"]) if rows else 0.0
 
-    month_prefix = datetime.now(timezone.utc).strftime("%Y-%m")
     total_revenue = await _sum("payments", {})
-    revenue_month = await _sum("payments", {"paid_at": {"$regex": f"^{month_prefix}"}})
+    revenue_month = await _sum("payments", {"paid_at": month_range_wib(business_month())})  # bulan WIB
 
     ar_rows = await db.bookings.aggregate([
         {"$match": {"status": {"$ne": "cancelled"}}},

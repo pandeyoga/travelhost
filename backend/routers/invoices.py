@@ -355,7 +355,7 @@ async def list_receipts(booking_id: str = Query(default=None), only_issued: bool
                         limit: int = Query(default=300, le=1000), user=Depends(FIN)):
     """Daftar pembayaran + status kwitansinya (receipt_no terisi = sudah terbit)."""
     db = get_db()
-    q = {"amount": {"$gt": 0}}  # refund (payment negatif) bukan penerimaan → tak berkwitansi
+    q = {"amount": {"$gt": 0}, "cash_effect": {"$ne": "none"}}  # refund & realokasi grup (non-kas) tak berkwitansi
     if booking_id:
         q["booking_id"] = booking_id
     if only_issued:

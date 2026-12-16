@@ -53,6 +53,7 @@ import Quotation from "@/features/public/Quotation";
 import BookingRequest from "@/features/public/BookingRequest";
 import BookingWizard from "@/features/public/BookingWizard";
 import BookingStatus from "@/features/public/BookingStatus";
+import GroupStatus from "@/features/public/GroupStatus";
 import ThankYou from "@/features/public/ThankYou";
 import Blog from "@/features/public/Blog";
 import BlogDetail from "@/features/public/BlogDetail";
@@ -84,6 +85,8 @@ function App() {
             <Route path="/quotation" element={<Quotation />} />
             <Route path="/booking" element={<BookingWizard />} />
             <Route path="/booking/status" element={<BookingStatus />} />
+            {/* H-11 — status pesanan GRUP multi-unit (tautan ber-token HMAC dari WA) */}
+            <Route path="/booking/group" element={<GroupStatus />} />
             {/* Jalur lama "minta penawaran tanpa unit" (paket wisata / lepas kunci / kebutuhan khusus) */}
             <Route path="/booking/permintaan" element={<BookingRequest />} />
             <Route path="/thank-you" element={<ThankYou />} />

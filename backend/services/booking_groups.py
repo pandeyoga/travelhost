@@ -25,6 +25,7 @@ halaman publik & bukti transfer grup: services/group_public.py.
 import asyncio
 import hashlib
 import json
+import logging
 import re
 import uuid
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -53,6 +54,7 @@ OP_LEASE_SECONDS = 30
 OP_WAIT_SECONDS = 8.0
 FINANCE_GROUP, FINANCE_LEGACY = "group", "per_unit_legacy"
 _TZ_SUFFIX = re.compile(r"(Z|[+-]\d{2}:?\d{2})$")
+logger = logging.getLogger("travel_fleet.booking_groups")
 
 
 class GroupError(HTTPException):
@@ -1150,21 +1152,25 @@ async def sweep(db) -> dict:
         res = await db.booking_groups.update_one({"id": g["id"], "state": "creating"},
                                                  {"$set": {"state": "failed", "active_op": None, "updated_at": now_iso()}})
         failed += res.modified_count
-    async for gp in db.group_payments.find({"state": "planned", "created_at": {"$lt": grace}}, {"_id": 0}):
+    # Realokasi/refund milik operasi batal unit (`op_id`) dilanjutkan oleh `resume_op`, bukan di sini.
+    async for gp in db.group_payments.find({"state": "planned", "created_at": {"$lt": grace},
+                                            "op_id": {"$in": [None, ""]}}, {"_id": 0}):
         g = await db.booking_groups.find_one({"id": gp["group_id"]}, {"_id": 0})
         if not g:
             continue
         try:
             async with group_op(db, g["id"], "sweep-payment", wait=0):
                 cur = await db.group_payments.find_one({"id": gp["id"], "state": "planned"}, {"_id": 0})
-                if cur and cur.get("kind") == "refund":
+                if cur and cur.get("kind") == "refund" and cur.get("source") == "titipan":
                     await _finish_titipan_refund(db, cur)
-                elif cur:
+                elif cur and cur.get("kind") == "receipt":
                     await _apply(db, g, cur, {"id": "system", "name": "Penyapu grup"},
                                  notify=not cur.get("applications"))
             resumed += 1
         except HTTPException:
             pass  # sibuk / sudah ditandai needs_review
+        except Exception as exc:  # noqa: BLE001 — satu dokumen rusak tak boleh menghentikan penyapu
+            logger.warning("penyapu grup: pembayaran %s gagal dilanjutkan: %s", gp.get("id"), exc)
     from services.group_ops import resume_op
     async for op in db.group_ops.find({"state": {"$in": ["planned", "applying"]}, "created_at": {"$lt": grace}},
                                       {"_id": 0}):
@@ -1173,6 +1179,8 @@ async def sweep(db) -> dict:
             ops += 1
         except HTTPException:
             pass
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("penyapu grup: operasi %s gagal dilanjutkan: %s", op.get("id"), exc)
     async for g in db.booking_groups.find({"state": "active", "created_event_at": None,
                                            "updated_at": {"$lt": grace}}, {"_id": 0}):
         await deliver_created_event(db, g)

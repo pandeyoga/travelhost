@@ -657,3 +657,37 @@ def test_group_validation_offset_customer_and_note(owner, fleet):
         assert db.booking_groups.find_one({"id": g["id"]})["note"] == "catatan grup rahasia"
     finally:
         _cleanup(db, g["id"])
+
+
+def test_interrupted_cancel_op_resumed_by_sweeper_once(owner, fleet):
+    """H-08/H-10: proses mati SESUDAH status unit berubah tetapi SEBELUM uang dipindah → penyapu melanjutkan
+    rencana tersimpan (bukan menghitung ulang), sekali saja."""
+    db = _db()
+    g = _create(owner, fleet, n=2, price=1_000_000)
+    try:
+        _pay(owner, g["id"], 1_500_000)
+        u1, u2 = sorted(_detail(owner, g["id"])["bookings"], key=lambda b: b["group_index"])
+        plan = requests.post(f"{API}/booking-groups/{g['id']}/cancel-units/preview", headers=owner, timeout=30,
+                             json={"booking_ids": [u1["id"]]}).json()
+        assert plan["realloc_total"] == 500_000 and plan["refund_total"] == 500_000
+        opid = f"gop_t{_tag()}"
+        old = "2020-01-01T00:00:00+00:00"
+        db.group_ops.insert_one({
+            "id": opid, "group_id": g["id"], "group_code": g["code"], "kind": "cancel_units", "state": "applying",
+            "plan": {k: plan[k] for k in ("units", "moves", "reallocate", "fee_total", "retained_total",
+                                          "realloc_total", "refund_total")},
+            "params": {"booking_ids": [u1["id"]], "fees": {}, "reallocate": True, "refund_method": "transfer",
+                       "reason": "crash", "realloc_gp_id": f"gpy_r{_tag()}", "refund_gp_id": f"gpy_f{_tag()}"},
+            "idempotency_key": None, "actor": None, "created_at": old, "finished_at": None, "event_at": None})
+        db.bookings.update_one({"id": u1["id"]}, {"$set": {"status": "cancelled", "group_op_id": opid}})  # langkah 1 sudah
+        from services.booking_groups import sweep
+        _run(sweep)
+        _run(sweep)
+        assert db.group_ops.find_one({"id": opid})["state"] == "applied"
+        by = {b["id"]: b for b in db.bookings.find({"group_id": g["id"]})}
+        assert by[u1["id"]]["paid_amount"] == 0 and by[u2["id"]]["paid_amount"] == 1_000_000
+        assert db.payments.count_documents({"booking_id": u1["id"], "type": "refund"}) == 1
+        assert db.events.count_documents({"type": "booking.cancelled", "ref_id": g["id"]}) == 1
+        _cash_invariant(db, g["id"])
+    finally:
+        _cleanup(db, g["id"])

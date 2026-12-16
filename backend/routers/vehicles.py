@@ -10,6 +10,8 @@ from db import get_db
 from dependencies import require_role, require_section
 from schemas import VehicleCreate, VehicleUpdate
 from services.audit import record
+from services.ops_integrity import biz_dates_or_400, refresh_active_snapshot
+from services.availability import BLOCKED_VEHICLE_STATUSES
 from services.refs import (VEHICLE_OWNERSHIPS, VEHICLE_STATUSES, must_be_choice,
                            vehicle_type_or_400)
 from services.trips import vehicle_stats
@@ -59,6 +61,8 @@ async def list_vehicles(status: str = Query(default=None), limit: int = Query(de
 @router.post("/vehicles")
 async def create_vehicle(body: VehicleCreate, user=Depends(MANAGER)):
     db = get_db()
+    biz_dates_or_400(kir_expiry=body.kir_expiry, tax_expiry=body.tax_expiry,  # L-49
+                     last_service_date=body.last_service_date, next_service_date=body.next_service_date)
     plate = (body.plate_number or "").strip()
     if plate and await db.vehicles.find_one({"plate_number": plate}):
         raise HTTPException(status_code=400, detail="Nomor plat sudah terdaftar")
@@ -82,6 +86,9 @@ async def create_vehicle(body: VehicleCreate, user=Depends(MANAGER)):
         "kir_expiry": body.kir_expiry, "tax_expiry": body.tax_expiry,
         "last_service_date": body.last_service_date, "next_service_date": body.next_service_date,
         "odometer": float(body.odometer or 0), "features": body.features or [],
+        # L-44: konfigurasi servis preventif dari form dulu tak tersimpan saat armada DIBUAT (hanya PATCH).
+        "service_interval_km": body.service_interval_km, "service_interval_days": body.service_interval_days,
+        "last_service_odometer": body.last_service_odometer,
         "photos": body.photos or [], "gallery": body.gallery or [],
         "tour_scenes": body.tour_scenes or [], "specs": body.specs or [],
         "highlights": body.highlights or [], "year": body.year, "color": body.color,
@@ -155,6 +162,8 @@ async def update_vehicle(vehicle_id: str, body: VehicleUpdate, user=Depends(MANA
     if not before:
         raise HTTPException(status_code=404, detail="Kendaraan tidak ditemukan")
     updates = {k: v for k, v in body.model_dump(exclude_unset=True).items() if v is not None}
+    biz_dates_or_400(**{k: updates.get(k) for k in ("kir_expiry", "tax_expiry", "last_service_date",
+                                                     "next_service_date")})  # L-49
     if "plate_number" in updates:
         plate = updates["plate_number"].strip()
         clash = await db.vehicles.find_one({"plate_number": plate, "id": {"$ne": vehicle_id}})
@@ -175,6 +184,20 @@ async def update_vehicle(vehicle_id: str, body: VehicleUpdate, user=Depends(MANA
         updates["status"] = must_be_choice(updates["status"], VEHICLE_STATUSES,
                                            field_label="Status armada",
                                            default=before.get("status"))
+        # L-41/R2-06: lifecycle (master) ≠ status operasional. Form master yang mengirim 'available' tak
+        # boleh menimpa 'on_trip'/'maintenance' yang dimiliki trip & perawatan (dulu unit di jalan/bengkel
+        # tampil "Tersedia" setelah sekadar ganti nama).
+        if updates["status"] == "available" and before.get("status") in ("on_trip", "maintenance"):
+            updates.pop("status")
+        elif updates["status"] in BLOCKED_VEHICLE_STATUSES and before.get("status") != updates["status"]:
+            # E-57: unit dinonaktifkan/dijual padahal masih punya pesanan aktif → pesanan yatim di lapangan.
+            live = await db.bookings.find(
+                {"vehicle_id": vehicle_id, "status": {"$in": ["pending", "hold", "confirmed", "ongoing"]},
+                 "end_datetime": {"$gte": now_iso()}}, {"_id": 0, "code": 1}).to_list(5)
+            if live:
+                raise HTTPException(status_code=400, detail=(
+                    f"Armada masih punya pesanan aktif ({', '.join(b.get('code') or '-' for b in live)}) — "
+                    "pindahkan/jadwal ulang dulu sebelum menonaktifkan/menjual"))
     if "ownership" in updates:
         updates["ownership"] = must_be_choice(updates["ownership"], VEHICLE_OWNERSHIPS,
                                                field_label="Kepemilikan",
@@ -198,6 +221,8 @@ async def update_vehicle(vehicle_id: str, body: VehicleUpdate, user=Depends(MANA
         updates["publish_to_web"] = bool(body.publish_to_web)
     if updates:
         await db.vehicles.update_one({"id": vehicle_id}, {"$set": updates})
+    if updates.get("name") and updates["name"] != before.get("name"):  # L-63: pesanan aktif ikut nama baru
+        await refresh_active_snapshot(db, "vehicle_id", vehicle_id, "vehicle_name", updates["name"])
     doc = await db.vehicles.find_one({"id": vehicle_id}, {"_id": 0})
     await record(db, actor=user, action="update", entity_type="vehicle", entity_id=vehicle_id,
                  before=before, after=doc, summary=f"Ubah armada {doc.get('name')} ({doc.get('code')})")

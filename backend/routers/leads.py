@@ -7,7 +7,6 @@ Catatan urutan rute: sub-path statis (/pipeline,/agents,/reminders) DIDEKLARASIK
 SEBELUM /leads/{lead_id} agar tidak ditangkap route berparameter.
 """
 import re
-from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
@@ -22,6 +21,8 @@ from services.crm import (LEAD_STAGE_SET, LEAD_STAGES, OPEN_STAGES, STAGE_LABEL,
 from services.events import emit
 from services.growth import apply_lead_growth
 from services.identity import ensure_customer, find_customer_by_identity, normalize_phone
+from services.geo import business_date, parse_input_dt
+from services.ops_integrity import biz_dates_or_400
 from services.refs import destination_or_400
 
 router = APIRouter(prefix="/api", tags=["leads"])
@@ -31,6 +32,18 @@ CRM = require_section("crm")
 async def _users_map(db):
     docs = await db.users.find({}, {"_id": 0, "id": 1, "name": 1}).to_list(500)
     return {u["id"]: u.get("name") for u in docs}
+
+
+async def _agent_or_400(db, user_id):
+    """L-69/E-58: lead hanya boleh ditugaskan ke agen CRM AKTIF (peran yang membuka section 'crm').
+    Dulu cukup "user ada" — lead bisa ditugaskan ke akun sopir yang tak punya menu CRM sama sekali."""
+    from permissions_config import SECTION_ACCESS
+    u = await db.users.find_one({"id": user_id}, {"_id": 0, "role": 1, "status": 1})
+    if not u:
+        raise HTTPException(status_code=400, detail="Agen tidak ditemukan")
+    if u.get("role") not in SECTION_ACCESS.get("crm", set()) or u.get("status", "active") != "active":
+        raise HTTPException(status_code=400, detail="Lead hanya bisa ditugaskan ke agen CRM aktif (bukan sopir)")
+    return user_id
 
 
 def _enrich(lead, umap):
@@ -96,16 +109,13 @@ async def lead_reminders(limit: int = Query(default=2000, le=2000), user=Depends
     docs = await db.leads.find(
         {"stage": {"$in": list(OPEN_STAGES)}, "trip_date": {"$ne": None}}, {"_id": 0}).to_list(limit)
     umap = await _users_map(db)
-    today = datetime.now(timezone.utc).date()
+    today = business_date()  # L-48: "hari ini" = WIB (dulu UTC → H-1 meleset 7 jam)
     out = []
     for d in docs:
-        try:
-            dt = datetime.fromisoformat(str(d.get("trip_date")).replace("Z", "+00:00"))
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-        except Exception:
+        dt = parse_input_dt(d.get("trip_date"))  # tanggal-saja = hari WIB
+        if not dt:
             continue
-        days = (dt.date() - today).days
+        days = (business_date(dt) - today).days
         if days < 0:
             bucket = "overdue"
         elif days <= 1:
@@ -138,11 +148,11 @@ async def create_lead(body: LeadCreate, user=Depends(CRM)):
     db = get_db()
     # INV-REF-02 batch 2: destinasi lead ERP wajib dari master (jalur publik: normalisasi lunak).
     destination = await destination_or_400(db, body.destination, field_label="Destinasi lead")
+    biz_dates_or_400(trip_date=body.trip_date)  # L-49
     stage = body.stage if body.stage in LEAD_STAGE_SET else "new"
     assigned = body.assigned_to
     if assigned:
-        if not await db.users.find_one({"id": assigned}):
-            raise HTTPException(status_code=400, detail="Agen tidak ditemukan")
+        await _agent_or_400(db, assigned)
     else:
         assigned = await auto_assign_agent(db)
     val = float(body.value or 0)
@@ -205,8 +215,11 @@ async def update_lead(lead_id: str, body: LeadUpdate, user=Depends(CRM)):
     if "destination" in updates and updates["destination"] != lead.get("destination"):
         updates["destination"] = await destination_or_400(db, updates["destination"],
                                                           field_label="Destinasi lead")
-    if updates.get("assigned_to") and not await db.users.find_one({"id": updates["assigned_to"]}):
-        raise HTTPException(status_code=400, detail="Agen tidak ditemukan")
+    if updates.get("assigned_to"):
+        await _agent_or_400(db, updates["assigned_to"])
+    biz_dates_or_400(trip_date=updates.get("trip_date"))  # L-49
+    if "phone" in updates:  # E-58: kunci identitas (Contact 360/WA masuk) ikut nomor baru
+        updates["phone_normalized"] = normalize_phone(updates["phone"])
     if "value" in updates:
         updates["value"] = float(updates["value"] or 0)
     if updates:
@@ -273,8 +286,7 @@ async def assign_lead(lead_id: str, body: LeadAssign, user=Depends(CRM)):
         raise HTTPException(status_code=404, detail="Lead tidak ditemukan")
     target = body.assigned_to
     if target:
-        if not await db.users.find_one({"id": target}):
-            raise HTTPException(status_code=400, detail="Agen tidak ditemukan")
+        await _agent_or_400(db, target)
     else:
         target = await auto_assign_agent(db)
     await db.leads.update_one({"id": lead_id}, {"$set": {"assigned_to": target, "last_activity_at": now_iso()}})

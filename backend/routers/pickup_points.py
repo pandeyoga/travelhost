@@ -99,7 +99,9 @@ async def update_pickup_point(point_id: str, body: PickupPointUpdate, user=Depen
         if await _name_taken(db.pickup_points, new_name, exclude_id=point_id):
             raise HTTPException(status_code=400, detail=f"Nama '{new_name}' sudah dipakai baris master lain")
         updates["name"] = new_name
-        res = await db.bookings.update_many({"origin": old_name}, {"$set": {"origin": new_name}})
+        # L-63/A1-29 (K-10a): pesanan selesai/batal = snapshot beku (dokumen yang sudah terbit tak berubah).
+        res = await db.bookings.update_many({"origin": old_name, "status": {"$nin": ["completed", "cancelled"]}},
+                                            {"$set": {"origin": new_name}})
         cascaded = res.modified_count
     if body.active is not None:
         updates["active"] = bool(body.active)
@@ -217,9 +219,15 @@ async def update_master_destination(dest_id: str, body: MasterDestinationUpdate,
             raise HTTPException(status_code=400, detail=f"Nama '{new_name}' sudah dipakai destinasi lain")
         updates["name"] = new_name
         for coll in ("bookings", "leads", "quotations"):
-            res = await db[coll].update_many({"destination": old_name},
-                                             {"$set": {"destination": new_name}})
+            q = {"destination": old_name}
+            if coll == "bookings":  # L-63 (K-10a): pesanan selesai/batal tetap snapshot beku
+                q["status"] = {"$nin": ["completed", "cancelled"]}
+            res = await db[coll].update_many(q, {"$set": {"destination": new_name}})
             cascade[coll] = res.modified_count
+            if coll == "bookings" and res.modified_count:
+                await db.trips.update_many(  # nama tujuan trip aktif ikut (koordinat tempatnya sama)
+                    {"dest_name": old_name, "status": {"$in": ["standby", "to_pickup", "on_trip"]}},
+                    {"$set": {"dest_name": new_name}})
     if body.ops_active is not None:
         updates["ops_active"] = bool(body.ops_active)
     if not updates:

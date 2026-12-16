@@ -28,7 +28,7 @@ from services import booking_flow as bf
 from services import booking_public as bp
 from services import booking_search as bs
 from services import promos as promo_svc
-from services.geo import parse_iso
+from services.geo import parse_input_dt, parse_iso
 from services.pricing import available_vehicle_types, get_dp_percent, get_pricing_rules
 from services.ratelimit import allow, client_ip
 
@@ -47,7 +47,7 @@ def _400(exc) -> HTTPException:
 
 async def _end_iso(db, body, flow):
     """Rentang waktu terpakai: sewa harian dari input tamu, bandara dari durasi rute."""
-    start_dt = parse_iso(body.start_datetime)
+    start_dt = parse_input_dt(body.start_datetime)  # L-50: waktu tanpa zona = WIB
     if not start_dt:
         raise _400("Format tanggal mulai tidak valid")
     route = None
@@ -58,7 +58,7 @@ async def _end_iso(db, body, flow):
             raise _400(exc) from None
         end_dt = bp.transfer_window(route, flow, start_dt)
     else:
-        end_dt = parse_iso(getattr(body, "end_datetime", "") or "")
+        end_dt = parse_input_dt(getattr(body, "end_datetime", "") or "")
         days = getattr(body, "days", None)
         if not end_dt and days:
             from datetime import timedelta

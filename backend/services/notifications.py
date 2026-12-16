@@ -258,6 +258,7 @@ async def scan(db):
     # Multi-unit: grup = satu transaksi. Bila SALAH SATU unit grup sudah menerima uang, SEMUA unit hold grup
     # dipertahankan (dulu unit tanpa uang disapu sendiri-sendiri → grup terpecah, R5-02).
     from services.booking_groups import groups_with_money
+    from services.ops_integrity import SYSTEM_ACTOR, cancel_fields
     paid_groups = await groups_with_money(db, [b.get("group_id") for b in holds if b.get("group_code")])
     for bk in holds:
         if bk.get("group_code") and bk.get("group_id") in paid_groups:
@@ -319,7 +320,9 @@ async def scan(db):
             # CAS paid_amount: pembayaran yang masuk di sela pemindaian membatalkan auto-cancel ini.
             {"id": bk["id"], "status": "hold", "proof_status": {"$ne": "pending"},
              "paid_amount": {"$in": [0, 0.0, None]}},
-            {"$set": {"status": "cancelled", "hold_expired_at": now_iso()}})
+            # L-68: penyapu menulis bentuk pembatalan yang sama dgn jalur lain (dulu hanya hold_expired_at).
+            {"$set": {**cancel_fields("hold_expired", "Hold DP kedaluwarsa — DP tidak masuk sebelum batas waktu",
+                                      actor=SYSTEM_ACTOR), "hold_expired_at": now_iso()}})
         if not cancelled:
             continue
         if bk.get("promo_id"):  # kuota promo kembali (sama dgn pembatalan oleh pelanggan)

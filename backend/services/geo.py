@@ -55,6 +55,48 @@ def parse_iso(value) -> Optional[datetime]:
     return dt.astimezone(timezone.utc)
 
 
+def parse_input_dt(value) -> Optional[datetime]:
+    """L-50/E-66: waktu dari INPUT API (form/integrasi) → datetime aware UTC; None bila tak terbaca.
+
+    Beda dgn `parse_iso` (untuk data TERSIMPAN, naif = UTC lama): waktu TANPA zona di input ditafsirkan
+    sebagai jam dinding WIB (zona bisnis) secara eksplisit — "2027-01-10T08:00" = 08.00 WIB (dulu 15.00
+    WIB), tanggal-saja "2027-01-10" = 00.00 WIB. Waktu ber-offset/`Z` dipakai apa adanya. Form ERP kini
+    selalu mengirim offset +07:00, jadi penafsiran ini hanya menyentuh klien API/integrasi lama.
+    """
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        dt = value
+    else:
+        s = str(value).strip()
+        if not s:
+            return None
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(s)
+        except ValueError:
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=BUSINESS_TZ)
+    return dt.astimezone(timezone.utc)
+
+
+def is_business_date(value) -> bool:
+    """L-49: tanggal/waktu bisnis wajib ISO-8601 ('YYYY-MM-DD' atau tanggal-waktu ISO). '31/12/2026',
+    '2026-13-01', teks bebas → False. Dipakai validator skema (422) sebelum nilai masuk DB."""
+    s = str(value or "").strip()
+    if not s:
+        return True
+    if len(s) == 10:
+        try:
+            date.fromisoformat(s)
+            return True
+        except ValueError:
+            return False
+    return len(s) >= 16 and s[4] == "-" and s[10] in "T " and parse_input_dt(s) is not None
+
+
 def business_month(value=None) -> str:
     """'YYYY-MM' menurut kalender WIB untuk ISO/datetime (None → bulan ini). Tanggal murni apa adanya."""
     s = str(value or "")

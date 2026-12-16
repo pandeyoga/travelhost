@@ -358,6 +358,8 @@ async def _startup():
         await _ix(db.payment_proofs.create_index("booking_id", unique=True, name="booking_id_pending_unique",
                                                  partialFilterExpression={"status": "pending"}),
                   "payment_proofs.booking_id UNIK (pending)")
+        from services import ops_integrity as _ops  # L-43 trip aktif unik per booking; L-71 kode rute kosong
+        await _ix(_ops.ensure_indexes(db), "ops_integrity.ensure_indexes")
     except Exception as exc:  # index opsional; jangan gagalkan boot
         logger.warning("index init skip: %s", exc)
     try:  # B-02: event lama dgn dedupe_key null memblokir event tanpa kunci berikutnya (indeks sparse)

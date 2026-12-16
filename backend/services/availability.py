@@ -13,6 +13,7 @@ sama-sama menulis → double-booking. `vehicle_lock()` menyediakan MUTEX per-arm
 serial per armada. Ada takeover lock basi + TTL index sebagai jaring pengaman crash.
 """
 import asyncio
+import logging
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -23,12 +24,19 @@ from pymongo.errors import DuplicateKeyError
 
 from services.geo import parse_iso, window_bounds
 
+logger = logging.getLogger("travel_fleet")
+
 ACTIVE_BOOKING_STATUSES = {"hold", "confirmed", "ongoing"}  # E18: 'hold' mereservasi armada (DP-gate)
 
 # --- MUTEX per-armada (anti-TOCTOU RC-16) ---
 _LOCK_STALE_SECONDS = 20      # lock lebih tua dari ini dianggap basi (holder crash) → boleh diambil alih
 _LOCK_ACQUIRE_TIMEOUT = 8.0   # batas tunggu total saat berebut lock
 _LOCK_POLL = 0.03
+# L-46/R1-16: SEWA (lease) diperpanjang selama pemegang masih hidup. Dulu `acquired_at` tak pernah
+# diperbarui → bagian kritis > 20 dtk (grup 30 unit, DB lambat) dianggap basi & diambil alih proses
+# lain → dua proses di bagian kritis bersamaan. Kini detak tiap ~5 dtk menyegarkan `acquired_at`;
+# pengambilalihan hanya terjadi bila pemegang benar-benar mati (berhenti berdetak).
+_LOCK_HEARTBEAT = 5.0
 
 
 async def _acquire_lock(db, key: str, busy_detail: str) -> tuple:
@@ -56,18 +64,57 @@ async def _acquire_lock(db, key: str, busy_detail: str) -> tuple:
 async def _release_lock(db, held: tuple) -> None:
     key, owner = held
     try:
-        await db.booking_locks.delete_one({"_id": key, "owner": owner})
+        res = await db.booking_locks.delete_one({"_id": key, "owner": owner})
+        if not res.deleted_count:
+            logger.warning("kunci %s sudah tidak dimiliki saat dilepas (diambil alih/kedaluwarsa)", key)
     except Exception:  # noqa: BLE001 — release tidak boleh menutupi error bisnis
         pass
 
 
+class LockHandle:
+    """Pegangan kunci yang sedang dipegang. `verify()` = cek pemilik sebelum tulis kritis (token pagar):
+    bila sewa hilang (proses tersendat > masa basi lalu diambil alih), tulis DITOLAK (409) alih-alih dua
+    proses sama-sama menulis."""
+
+    def __init__(self, db, key: str, owner: str):
+        self.db, self.key, self.owner, self.lost = db, key, owner, False
+
+    async def verify(self) -> None:
+        mine = await self.db.booking_locks.find_one({"_id": self.key, "owner": self.owner}, {"_id": 1})
+        if self.lost or not mine:
+            from fastapi import HTTPException
+            raise HTTPException(status_code=409, detail="Proses terlalu lama & kunci diambil alih permintaan lain — ulangi")
+
+
+async def _heartbeat(handle: LockHandle) -> None:
+    while True:
+        await asyncio.sleep(_LOCK_HEARTBEAT)
+        try:
+            res = await handle.db.booking_locks.update_one(
+                {"_id": handle.key, "owner": handle.owner},
+                {"$set": {"acquired_at": datetime.now(timezone.utc)}})
+            if not res.matched_count:
+                handle.lost = True
+                return
+        except Exception:  # noqa: BLE001 — DB sesaat tak terjangkau: coba lagi detak berikutnya
+            continue
+
+
 @asynccontextmanager
 async def named_lock(db, key: str, busy_detail: str = "Data sedang diproses permintaan lain, coba lagi sebentar"):
-    """Mutex per-kunci bebas (mis. `driver-fee:<id>` untuk saldo fee sopir)."""
+    """Mutex per-kunci bebas (mis. `driver-fee:<id>` untuk saldo fee sopir). Sewa diperpanjang selama
+    blok berjalan (L-46); `async with named_lock(...) as h: await h.verify()` sebelum tulis kritis."""
     held = await _acquire_lock(db, key, busy_detail)
+    handle = LockHandle(db, *held)
+    beat = asyncio.create_task(_heartbeat(handle))
     try:
-        yield
+        yield handle
     finally:
+        beat.cancel()
+        try:
+            await beat
+        except BaseException:  # noqa: BLE001 — CancelledError dari detak sendiri
+            pass
         await _release_lock(db, held)
 
 

@@ -32,7 +32,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from services.availability import ACTIVE_BOOKING_STATUSES, MAINT_BLOCKING_STATUSES, overlaps
-from services.geo import parse_iso, window_bounds
+from services.geo import BUSINESS_TZ, business_date, parse_iso, window_bounds
 
 # Statuses yang relevan untuk dimensi sopir (pending ikut: sopir sudah dijanjikan).
 DRIVER_SCOPE_STATUSES = set(ACTIVE_BOOKING_STATUSES) | {"pending"}
@@ -78,7 +78,7 @@ def _last_day(year: int, month: int) -> str:
 def resolve_window(month: Optional[str] = None, start: Optional[str] = None,
                    end: Optional[str] = None, now: Optional[datetime] = None):
     """Kembalikan (start_date, end_date, label) — keduanya 'YYYY-MM-DD'."""
-    now = now or datetime.now(timezone.utc)
+    now = (now or datetime.now(timezone.utc)).astimezone(BUSINESS_TZ)  # L-48: bulan berjalan = bulan WIB
     if start and end:
         s, e = start[:10], end[:10]
         if e < s:
@@ -98,6 +98,7 @@ def _fmt(iso: str) -> str:
     dt = parse_iso(iso)
     if not dt:
         return "-"
+    dt = dt.astimezone(BUSINESS_TZ)  # L-48: jam ditampilkan WIB (dulu jam UTC terbaca sbg jam lokal)
     return f"{dt.day} {_MONTHS[dt.month - 1][:3]} {dt.strftime('%H:%M')}"
 
 
@@ -167,8 +168,9 @@ async def departure_attention(db, month: Optional[str] = None, start: Optional[s
 
     items = []
     for b in candidates:
-        # Hanya laporkan keberangkatan yang JATUH di rentang tampilan.
-        day = (b.get("start_datetime") or "")[:10]
+        # Hanya laporkan keberangkatan yang JATUH di rentang tampilan — hari WIB (L-48/E-27: dulu potongan
+        # string UTC → berangkat 1 Des 05.00 WIB hilang dari Desember, padahal kalender menampilkannya).
+        day = str(business_date(b.get("start_datetime")) or (b.get("start_datetime") or "")[:10])
         if not (w_start <= day <= w_end):
             continue
         risks = []

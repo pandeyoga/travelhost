@@ -306,7 +306,12 @@ class TestMaintenanceLogic:
     def test_dua_in_progress_satu_selesai(self, owner):
         vehs = owner.get(f"{BASE}/api/vehicles?limit=200", timeout=40).json()
         vehs = vehs if isinstance(vehs, list) else vehs.get("items", [])
-        veh = next((v for v in vehs if v["id"] != STATE.get("vehicle_id")), vehs[0])
+        # L-41 (audit 2026-12-16): status armada setelah perawatan kini DITURUNKAN — unit yang tripnya
+        # sedang berjalan kembali 'on_trip', bukan 'available'. Uji ini tentang dua perawatan, jadi pakai
+        # unit tanpa trip berjalan (seed punya trip on_trip pada unit pertama).
+        busy = {t.get("vehicle_id") for st in ("to_pickup", "on_trip")
+                for t in owner.get(f"{BASE}/api/trips?status={st}", timeout=40).json()}
+        veh = next((v for v in vehs if v["id"] != STATE.get("vehicle_id") and v["id"] not in busy), vehs[0])
         STATE["mnt_vehicle"] = veh["id"]
         STATE["mnt_vehicle_status0"] = veh.get("status")
         ids = []

@@ -2,7 +2,15 @@ services:
   mongo:
     image: mongo:7
     restart: unless-stopped
-    command: ["mongod", "--quiet", "--logpath", "/dev/null"]
+    # L-73: log mongod tidak lagi dibuang ke /dev/null (dulu crash/korupsi tak bisa didiagnosis) —
+    # masuk log docker dengan rotasi 3×10 MB. L-74: MONGO_EXTRA_ARGS="--replSet rs0" diisi oleh
+    # deploy/enable_replset.sh (OPSIONAL, keputusan pemilik K-13); kosong = standalone seperti dulu.
+    command: mongod --quiet ${MONGO_EXTRA_ARGS:-}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     volumes:
       - mongo_data:/data/db
     healthcheck:
@@ -21,7 +29,8 @@ services:
       mongo:
         condition: service_healthy
     environment:
-      MONGO_URL: mongodb://mongo:27017
+      # Replica set (enable_replset.sh) → MONGO_URL_INTERNAL=mongodb://mongo:27017/?replicaSet=rs0
+      MONGO_URL: ${MONGO_URL_INTERNAL:-mongodb://mongo:27017}
       DB_NAME: ${DB_NAME:-travel}
       CORS_ORIGINS: ${CORS_ORIGINS:-*}
       PUBLIC_SITE_URL: ${PUBLIC_SITE_URL:-}

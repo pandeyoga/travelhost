@@ -35,6 +35,12 @@ if [ "${1:-}" != "--no-pull" ]; then
   git log --oneline -1
 fi
 
+# L-73: instalasi lama belum punya cron uji pulih bulanan → pasang (idempoten).
+if command -v crontab >/dev/null 2>&1 && ! crontab -l 2>/dev/null | grep -q 'deploy/restore_test.sh'; then
+  ( crontab -l 2>/dev/null; echo "30 3 1 * * bash $DEPLOY_DIR/restore_test.sh >> /var/log/travel-restore-test.log 2>&1" ) | crontab - \
+    && echo "Cron uji pulih bulanan dipasang (tgl 1, 03:30)"
+fi
+
 say "Susun Caddyfile"
 bash "$DEPLOY_DIR/render_caddyfile.sh"
 

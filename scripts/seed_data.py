@@ -58,6 +58,14 @@ async def run():
         from motor.motor_asyncio import AsyncIOMotorClient
     db = AsyncIOMotorClient(MONGO_URL)[DB_NAME]
 
+    # E-21/K-11 (audit 2026-12-16): seed MENGOSONGKAN koleksi di bawah — termasuk users & transaksi.
+    # Tolak berjalan bila DB berisi akun non-demo (instalasi asli), kecuali dipaksa sadar.
+    real_users = await db.users.count_documents({"email": {"$not": {"$regex": r"@demo\.local$"}}})
+    if real_users and os.environ.get("SEED_FORCE") != "1":
+        print(f"[SEED DITOLAK] DB '{DB_NAME}' berisi {real_users} akun non-demo — seed akan menghapus "
+              "data asli. Jalankan hanya di DB kosong/demo, atau set SEED_FORCE=1 bila memang disengaja.")
+        sys.exit(2)
+
     COLLECTIONS = ["users", "sessions", "vehicles", "drivers", "customers", "leads",
                    "lead_activities", "conversations", "messages", "bookings", "trips", "locations",
                    "trip_shares", "schedule_shares", "payments", "expenses", "invoices", "notification_tasks", "broadcasts",

@@ -12,6 +12,10 @@ Invarian (sinkron `memory/INVARIANTS.md` §Invarian domain):
   * INV-2b  `paid_amount ≤ total_amount` kecuali booking `cancelled` (uang tertahan/denda)
   * INV-27  tak ada invoice terbuka (draft/sent/partial, bukan denda, tidak diarsip) untuk booking batal
   * INV-8   nomor bisnis unik: bookings.code, invoices.number, payments.receipt_no, quotations.number
+  * INV-G1..G16 (multi-unit, H-20) — services/group_integrity.compute: anak = unit_count, indeks unik,
+    Σ baris + titipan = nominal, realokasi Σ=0, hold seragam, gerbang DP serentak, kas grup, paket,
+    operasi macet/perlu ditinjau, + kepatuhan validator `$jsonSchema`. Disimpan terpisah (`group_counts`)
+    agar `counts` invarian uang inti tetap stabil.
 
 Semua fungsi `compute*` BACA-SAJA (find/aggregate tanpa $out/$merge) sehingga juga dipakai skrip
 pemeriksa yang dijalankan ke DB mana pun.
@@ -99,8 +103,12 @@ def _signature(counts: dict) -> str:
 
 async def run(db, *, source: str = "scheduler") -> dict:
     """Jalankan pemeriksaan, simpan hasil, buat notifikasi ops bila menyimpang. Tanpa perbaikan otomatis."""
+    from services import group_integrity
     started = now_iso()
     res = await compute(db)
+    grp = await group_integrity.compute(db, sample=SAMPLE)
+    res = {**res, "group_counts": grp["counts"], "group_samples": grp["samples"],
+           "groups_checked": grp["groups_checked"], "ok": res["ok"] and grp["ok"]}
     doc = {"id": new_id("irn"), "created_at": started, "finished_at": now_iso(), "source": source, **res}
     await db[RUNS].insert_one(dict(doc))
     await db.settings.update_one({"key": STATE_KEY},
@@ -111,13 +119,17 @@ async def run(db, *, source: str = "scheduler") -> dict:
         from services.notifications import create_task
         day = datetime.now(timezone.utc).strftime("%Y%m%d")
         parts = [f"{LABELS[k]}: {n}" for k, n in res["counts"].items() if n]
-        await create_task(db, f"integrity:{day}:{_signature(res['counts'])}", {
+        parts += [f"grup {'skema' if k == 'schema' else 'INV-' + k} ({group_integrity.LABELS[k]}): {n}"
+                  for k, n in res["group_counts"].items() if n]
+        sig = _signature({**res["counts"], **{f"grp_{k}": n for k, n in res["group_counts"].items()}})
+        await create_task(db, f"integrity:{day}:{sig}", {
             "type": "integrity_alert", "title": "Pemeriksaan integritas data: ada selisih",
             "body": "; ".join(parts) + ". Tidak diperbaiki otomatis — tinjau di ringkasan integritas "
                     "(GET /api/integrity/summary) lalu koreksi lewat modul terkait.",
             "target_role": "manager", "ref_type": "integrity_run", "ref_id": doc["id"],
             "scheduled_at": started})
-        logger.error("INTEGRITAS: selisih data uang terdeteksi %s", res["counts"])
+        logger.error("INTEGRITAS: selisih data uang terdeteksi %s grup %s", res["counts"],
+                     {k: n for k, n in res["group_counts"].items() if n})
     old = await db[RUNS].find({}, {"_id": 0, "id": 1}).sort("created_at", -1).skip(KEEP_RUNS).to_list(1000)
     if old:
         await db[RUNS].delete_many({"id": {"$in": [o["id"] for o in old]}})
@@ -141,12 +153,14 @@ async def run_if_due(db) -> dict | None:
 
 async def summary(db, history: int = 10) -> dict:
     """Ringkasan untuk owner: run terakhir + riwayat singkat."""
+    from services import group_integrity
     runs = await db[RUNS].find({}, {"_id": 0}).sort("created_at", -1).to_list(max(1, history))
     last = runs[0] if runs else None
     return {"last_run": last, "ok": (last or {}).get("ok"), "interval_minutes": interval_minutes(),
-            "labels": LABELS,
+            "labels": LABELS, "group_labels": group_integrity.LABELS,
             "history": [{"id": r["id"], "created_at": r["created_at"], "ok": r.get("ok"),
-                         "counts": r.get("counts"), "source": r.get("source")} for r in runs]}
+                         "counts": r.get("counts"), "group_counts": r.get("group_counts"),
+                         "source": r.get("source")} for r in runs]}
 
 
 async def ensure_indexes(db):

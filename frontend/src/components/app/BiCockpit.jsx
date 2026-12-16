@@ -25,7 +25,7 @@ function Delta({ pct }) {
   );
 }
 
-function Kpi({ icon: Icon, label, metric, color, currency, testId }) {
+function Kpi({ icon: Icon, label, metric, color, currency, testId, sub }) {
   const v = metric?.value ?? 0;
   return (
     <div className="kpi-card" data-testid={testId}>
@@ -35,6 +35,7 @@ function Kpi({ icon: Icon, label, metric, color, currency, testId }) {
         <span className="ml-auto"><Delta pct={metric?.delta_pct} /></span>
       </div>
       <p className="kpi-value tabular-nums">{currency ? formatCurrency(v) : (label.includes("%") || label === "Konversi" ? `${v}%` : formatQty(v))}</p>
+      {sub ? <p className="text-[11px] text-[#6B6B73]" data-testid={`${testId}-sub`}>{sub}</p> : null}
     </div>
   );
 }
@@ -140,7 +141,9 @@ export default function BiCockpit() {
           <div className="grid grid-cols-2 gap-3 lg:grid-cols-6" data-testid="bi-kpis">
             <Kpi icon={Banknote} label="Pendapatan" metric={m.revenue} color="#0058CC" currency testId="bi-kpi-revenue" />
             <Kpi icon={TrendingUp} label="Laba" metric={m.profit} color="#34C759" currency testId="bi-kpi-profit" />
-            <Kpi icon={CalendarRange} label="Booking" metric={m.bookings} color="#5856D6" testId="bi-kpi-bookings" />
+            {/* L-65: "Booking" = TRANSAKSI (rombongan N unit = 1); jumlah unit ditampilkan terpisah. */}
+            <Kpi icon={CalendarRange} label="Transaksi" metric={m.bookings} color="#5856D6" testId="bi-kpi-bookings"
+              sub={m.booking_units ? `${formatQty(m.booking_units.value ?? 0)} unit` : null} />
             <Kpi icon={Users2} label="Lead" metric={m.leads} color="#FF9500" testId="bi-kpi-leads" />
             <Kpi icon={Target} label="Konversi" metric={m.conversion_rate} color="#30B0C7" testId="bi-kpi-conversion" />
             <Kpi icon={Wallet} label="Piutang" metric={m.outstanding_ar} color="#FF3B30" currency testId="bi-kpi-ar" />

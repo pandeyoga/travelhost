@@ -307,6 +307,15 @@ def report_xlsx(data: dict) -> bytes:
         ws4.append([row.get("name"), float(row.get("lifetime_value", 0)), int(row.get("total_trips", 0))])
     _autosize(ws4)
 
+    tvu = data.get("transactions_vs_units") or {}
+    if tvu:  # L-65/C-11: rombongan N unit = 1 transaksi; unit = basis utilisasi armada
+        ws5 = wb.create_sheet("Transaksi vs Unit")
+        _header(ws5, ["Jenis", "Transaksi", "Unit", "Nilai (Rp)"])
+        for label, part in (("Tunggal", tvu.get("single") or {}), ("Grup (multi-unit)", tvu.get("group") or {})):
+            ws5.append([label, int(part.get("transactions", 0)), int(part.get("units", 0)), float(part.get("value", 0))])
+        ws5.append(["Total", int(tvu.get("transactions", 0)), int(tvu.get("units", 0)), float(tvu.get("value", 0))])
+        _autosize(ws5)
+
     buf = BytesIO()
     defuse_formulas(wb)  # R4-30
     wb.save(buf)

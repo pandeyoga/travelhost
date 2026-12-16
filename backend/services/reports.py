@@ -92,6 +92,8 @@ async def summary(db, period=None) -> dict:
     bookings_by_status = [{"status": s, "count": c[0], "transactions": c[1]}
                           for s, c in status_count.items()]
 
+    transactions_vs_units = await txn_vs_units(db, in_period)
+
     util_rows = await db.bookings.aggregate([
         {"$match": {"status": {"$ne": "cancelled"}, "vehicle_id": {"$ne": None},
                     "start_datetime": in_period}},
@@ -150,4 +152,33 @@ async def summary(db, period=None) -> dict:
         "top_customers": top_customers,
         "fleet_utilization": fleet_utilization,
         "invoices": invoice_summary,
+        "transactions_vs_units": transactions_vs_units,
     }
+
+
+async def txn_vs_units(db, in_period: dict) -> dict:
+    """Laporan "transaksi vs unit" (L-65/C-11, KP-34 "keduanya"): booking non-batal yang BERANGKAT pada
+    periode, dihitung per TRANSAKSI (rombongan GRP N unit = 1, kunci `TXN_KEY_EXPR`) dan per UNIT (dokumen
+    booking — basis utilisasi armada), dipecah tunggal vs grup, dengan nilai Σ total_amount. Baca-saja."""
+    is_group = {"$cond": [{"$gt": ["$group_id", ""]}, 1, 0]}
+    rows = await db.bookings.aggregate([
+        {"$match": {"start_datetime": in_period, "status": {"$ne": "cancelled"}}},
+        {"$group": {"_id": TXN_KEY_EXPR, "u": {"$sum": 1}, "g": {"$max": is_group},
+                    "v": {"$sum": {"$ifNull": ["$total_amount", 0]}}}},
+        {"$group": {"_id": "$g", "txn": {"$sum": 1}, "units": {"$sum": "$u"}, "value": {"$sum": "$v"}}},
+    ]).to_list(5)
+    by = {int(r["_id"] or 0): r for r in rows}
+    single, group = by.get(0, {}), by.get(1, {})
+
+    def part(r):
+        return {"transactions": int(r.get("txn", 0)), "units": int(r.get("units", 0)),
+                "value": round(float(r.get("value", 0) or 0), 2)}
+    s_part, g_part = part(single), part(group)
+    txn = s_part["transactions"] + g_part["transactions"]
+    units = s_part["units"] + g_part["units"]
+    value = s_part["value"] + g_part["value"]
+    return {"transactions": txn, "units": units, "value": round(value, 2),
+            "single": s_part, "group": g_part,
+            "avg_units_per_group": round(g_part["units"] / g_part["transactions"], 2) if g_part["transactions"] else 0,
+            "avg_value_per_transaction": round(value / txn, 2) if txn else 0,
+            "group_unit_share_pct": round(g_part["units"] / units * 100, 1) if units else 0}

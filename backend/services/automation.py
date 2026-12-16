@@ -342,6 +342,9 @@ def default_rules():
         rule("Instruksi DP setelah disetujui", "WA nominal DP + batas waktu + tautan status saat ops ACC + Minta DP (dulu tak ada pesan).",
              "booking.hold_created",
              [{"type": "send_wa", "params": {"text": "Halo {customer_name}, pesanan {code} ({start_datetime}) sudah kami setujui dan unit {vehicle_name} kami tahan untuk Anda sampai {hold_expires_at}. Mohon transfer DP Rp {dp_amount}. {status_hint} Terima kasih, {company}."}}]),
+        rule("Info perpanjangan batas DP", "WA ke pelanggan saat ops memperpanjang batas hold/DP (grup: satu WA untuk semua unit).",
+             "booking.hold_extended",
+             [{"type": "send_wa", "params": {"text": "Halo {customer_name}, batas waktu DP pesanan {code} ({vehicle_name}) kami perpanjang sampai {hold_expires_at}. Sisa DP yang perlu ditransfer Rp {dp_amount}. {status_hint} Terima kasih, {company}."}}]),
         rule("Bukti DP masuk", "Notifikasi ops/keuangan saat pelanggan mengunggah bukti transfer.",
              "booking.payment_proof_uploaded",
              [{"type": "create_notification", "params": {"title": "Bukti DP masuk: {code}", "body": "{customer_name} — Rp {amount}. Verifikasi di Booking → Bukti Transfer."}}]),
@@ -392,7 +395,8 @@ def default_rules():
 
 # Rule sistem yang ditambahkan SETELAH instalasi awal — hanya ini yang dipasang sync_system_rules
 # pada DB lama yang belum punya penanda (rule lama yang tak ada berarti sengaja dihapus admin).
-SYNC_ADDED_RULES = {"Info hold hangus ke pelanggan", "Instruksi DP setelah disetujui", "Bukti DP masuk", "Bukti DP ditolak"}
+SYNC_ADDED_RULES = {"Info hold hangus ke pelanggan", "Instruksi DP setelah disetujui", "Bukti DP masuk", "Bukti DP ditolak",
+                    "Info perpanjangan batas DP"}
 _SYNC_KEY = "automation_system_rules"
 
 

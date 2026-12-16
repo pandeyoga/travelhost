@@ -36,6 +36,7 @@ EVENT_TYPES = {
     "booking.rescheduled": "Booking dijadwalkan ulang",
     "booking.requested": "Permintaan booking (publik) masuk",
     "booking.hold_expired": "Booking hold kedaluwarsa (DP telat)",
+    "booking.hold_extended": "Batas DP/hold diperpanjang",
     "payment.recorded": "Pembayaran tercatat",
     "booking.departure_due": "Keberangkatan ≤ 24 jam",
     "trip.assigned": "Trip ditugaskan (driver+unit)",

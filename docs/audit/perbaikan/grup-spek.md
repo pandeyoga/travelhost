@@ -181,6 +181,10 @@ per unit tetap; endpoint uang grup → 409.
 | G15 | waktu ber-zona; `business_date` WIB | `aware_iso`, `wib_date` |
 | G16 | paket: Σ `package_share` = `package_total` saat dibuat | `split_package` |
 
+Semua baris di atas kini juga **diperiksa dari data** (`services/group_integrity.compute`, baca-saja) oleh
+`scripts/verify_data_integrity.py` (L5) dan pemantau terjadwal produksi; tulis koleksi grup dijaga guardrail AST
+INV-GROUP-01 dan validator `$jsonSchema` (ronde 2, [`grup2.md`](grup2.md)).
+
 ## 7. Matriks dampak pembaca (yang diubah)
 
 | Pembaca | Keputusan |
@@ -221,8 +225,12 @@ per unit tetap; endpoint uang grup → 409.
 
 ## 9. Sisa / di luar cakupan
 
-- Validator koleksi `$jsonSchema`, INV-G di `scripts/verify_data_integrity.py`, guardrail AST INV-GROUP-01 (penulis tunggal).
-- Pembalikan (`reversal`) pembayaran grup salah catat & detektor duplikat lunak (NH-03, NH-16); perpanjangan hold grup (`extend_hold`).
+- ~~Validator koleksi `$jsonSchema`, INV-G di `scripts/verify_data_integrity.py`, guardrail AST INV-GROUP-01~~ —
+  dibangun ronde 2 ([`grup2.md`](grup2.md)): `services/group_integrity.py` (validator moderate/warn + `compute` INV-G1..G16,
+  juga di pemantau terjadwal `integrity_monitor`), `scripts/guardrails/verify_group_writers.py`.
+- ~~Detektor duplikat lunak (NH-03, NH-16); perpanjangan hold grup (`extend_hold`); laporan "transaksi vs unit" (L-65)~~ —
+  ronde 2 (`POST /{id}/extend-hold`, `possible_duplicates`, `reports.transactions_vs_units`).
+- Pembalikan (`reversal`) pembayaran grup salah catat (masih lewat titipan/refund/batal unit).
 - Grup multi-pelanggan, realokasi lintas grup, manifest penumpang, penghentian dini unit `ongoing` (sengaja tidak).
-- Laporan "transaksi vs unit" (L-65) dan konversi penawaran → grup (L-66).
+- Konversi penawaran → grup (L-66): dibangun domain lain; penulis `booking_groups.quotation_id` kini `booking_groups.link_quotation`.
 - Alur pajak PPh 23 sebagai baris non-kas yang dialokasikan (menunggu konsultan); meterai elektronik.

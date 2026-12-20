@@ -1,7 +1,7 @@
 // DayListPanel.jsx — daftar keberangkatan pada tanggal terpilih (kolom kanan kalender).
 import { CalendarRange, ChevronRight, Plus, Bus } from "lucide-react";
 import { RiskBadge } from "./RiskIndicators";
-import { STATUS_SHORT, timeOfIso, severityStyleOf, segPrefix } from "./calendarCore";
+import { STATUS_SHORT, timeOfIso, severityStyleOf, segPrefix, usesUnit } from "./calendarCore";
 import { formatDate } from "@/utils/formatters";
 
 function Dot({ color }) {
@@ -9,17 +9,20 @@ function Dot({ color }) {
 }
 
 // Kelompok pemakaian unit pada tanggal terpilih (booking multi-hari tampil di setiap harinya).
+// Booking batal tidak memakai unit → kelompok sendiri di akhir, tidak ikut hitungan "unit terpakai".
 const GROUPS = [
-  { key: "dep", label: "Berangkat", test: (p) => p === "single" || p === "start" },
-  { key: "mid", label: "Sedang dalam perjalanan", test: (p) => p === "middle" },
-  { key: "ret", label: "Kembali", test: (p) => p === "end" },
+  { key: "dep", label: "Berangkat", test: (p, e) => usesUnit(e) && (p === "single" || p === "start") },
+  { key: "mid", label: "Sedang dalam perjalanan", test: (p, e) => usesUnit(e) && p === "middle" },
+  { key: "ret", label: "Kembali", test: (p, e) => usesUnit(e) && p === "end" },
+  { key: "cxl", label: "Dibatalkan · unit tidak terpakai", test: (p, e) => !usesUnit(e) },
 ];
 
 export default function DayListPanel({
   selectedDay, list, colorOf, riskOf, canManage, onOpenEvent, onCreate,
 }) {
   const riskCount = list.filter((e) => riskOf(e)).length;
-  const groups = GROUPS.map((g) => ({ ...g, items: list.filter((e) => g.test((e._seg && e._seg.pos) || "single")) }))
+  const usedCount = list.filter(usesUnit).length;
+  const groups = GROUPS.map((g) => ({ ...g, items: list.filter((e) => g.test((e._seg && e._seg.pos) || "single", e)) }))
     .filter((g) => g.items.length);
   return (
     <div className="space-y-3" data-testid="dc-daylist">
@@ -29,7 +32,7 @@ export default function DayListPanel({
           <p className="text-[15px] font-bold text-[#1C1C1E]">{formatDate(selectedDay)}</p>
         </div>
         <div className="flex flex-col items-end gap-1">
-          <span className="status-pill tone-info">{list.length} unit terpakai</span>
+          <span className="status-pill tone-info" data-testid="dc-daylist-used">{usedCount} unit terpakai</span>
           {riskCount ? <span className="status-pill tone-warning" data-testid="dc-daylist-riskcount">{riskCount} perlu perhatian</span> : null}
         </div>
       </div>
@@ -54,7 +57,7 @@ export default function DayListPanel({
             const sv = risk ? severityStyleOf(risk.severity) : null;
             return (
               <button key={e.id} onClick={() => onOpenEvent(selectedDay, e.id)} data-testid={`dc-daylist-item-${e.id}`}
-                className="flex w-full items-center gap-3 rounded-xl border bg-white p-3 text-left transition hover:border-[#007AFF] hover:shadow-[0_2px_10px_rgba(0,0,0,0.05)]"
+                className={`flex w-full items-center gap-3 rounded-xl border bg-white p-3 text-left transition hover:border-[#007AFF] hover:shadow-[0_2px_10px_rgba(0,0,0,0.05)] ${usesUnit(e) ? "" : "opacity-60"}`}
                 style={{ borderColor: sv ? sv.border : "#EFF0F2", background: sv ? sv.bg : "#fff" }}>
                 <span className="grid h-10 w-14 shrink-0 place-items-center rounded-lg text-center text-[11.5px] font-bold leading-tight tabular-nums"
                   style={{ background: "rgba(0,122,255,0.08)", color: "#0058CC" }}>{e._seg ? segPrefix(e) : timeOfIso(e.start_datetime)}</span>

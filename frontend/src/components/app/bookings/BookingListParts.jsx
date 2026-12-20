@@ -6,7 +6,7 @@ import {
   Wallet, Pencil, CalendarClock, ShieldCheck, Users, Clock, MessageCircle, CheckCircle2, XCircle, Ban,
 } from "lucide-react";
 import { bookingStatusLabel, bookingStatusTone, paymentState } from "@/lib/statusLabels";
-import { EDITABLE, canComplete, canPay, canSendInvoiceWa, isWebSource } from "@/lib/bookingRules";
+import { EDITABLE, canComplete, canPay, canSendInvoiceWa, groupPath, isGroupManaged, isWebSource } from "@/lib/bookingRules";
 import { formatCurrency, formatDateTime } from "@/utils/formatters";
 
 // Sumber pesanan menentukan SOP: pesanan online menunggu ACC/DP & bisa hangus sendiri,
@@ -78,6 +78,24 @@ function ActionButton({ icon: Icon, label, onClick, disabled, testId, color, com
   );
 }
 
+// Unit grup GRP-xxxx: bayar/jadwal ulang/batal per unit ditolak server (409) → satu tautan ke halaman grup.
+function GroupManageLink({ r, compact, testId }) {
+  const label = `Kelola di grup ${r.group_code}`;
+  if (compact) {
+    return (
+      <Link to={groupPath(r)} className="icon-button !h-7 !w-7 shrink-0 !text-[#0A5BD3]" title={`${label} — bayar, jadwal ulang & batal unit dilakukan di halaman grup`}
+        aria-label={label} data-testid={testId}>
+        <Users size={13} />
+      </Link>
+    );
+  }
+  return (
+    <Link to={groupPath(r)} className="secondary-button !px-2.5 !py-1.5 !text-[12px] !text-[#0A5BD3]" aria-label={label} data-testid={testId}>
+      <Users size={13} /> {label}
+    </Link>
+  );
+}
+
 export const hasRowActions = (r) => r.status === "pending" || canSendInvoiceWa(r) || canPay(r)
   || EDITABLE.includes(r.status) || canComplete(r);
 
@@ -99,14 +117,16 @@ export function BookingRowActions({ row: r, busyId, on, compact = true, testPref
     );
   }
   const items = [];
+  const inGroup = isGroupManaged(r);
+  if (inGroup && r.group_id && EDITABLE.includes(r.status)) items.push(<GroupManageLink key="grp" r={r} compact={compact} testId={tid("group")} />);
   if (canSendInvoiceWa(r)) items.push(btn({ key: "wa", icon: MessageCircle, label: "Kirim invoice WA", color: "!text-[#127A36]", disabled: busy, onClick: () => on.invoiceWa(r), testId: tid("invoice-wa") }));
   if (canPay(r)) items.push(btn({ key: "pay", icon: Wallet, label: "Bayar", onClick: () => on.pay(r), testId: tid("pay") }));
   if (EDITABLE.includes(r.status)) {
     items.push(btn({ key: "edit", icon: Pencil, label: "Edit", onClick: () => on.edit(r), testId: tid("edit") }));
-    items.push(btn({ key: "rs", icon: CalendarClock, label: "Jadwal ulang", onClick: () => on.reschedule(r), testId: tid("reschedule") }));
+    if (!inGroup) items.push(btn({ key: "rs", icon: CalendarClock, label: "Jadwal ulang", onClick: () => on.reschedule(r), testId: tid("reschedule") }));
   }
   if (canComplete(r)) items.push(btn({ key: "done", icon: CheckCircle2, label: "Selesai", color: "!text-[#126E2C]", disabled: busy, onClick: () => on.complete(r), testId: tid("complete") }));
-  if (EDITABLE.includes(r.status)) items.push(btn({ key: "cancel", icon: XCircle, label: "Batal", color: "!text-[#A8221A]", disabled: busy, onClick: () => on.cancel(r), testId: tid("cancel") }));
+  if (EDITABLE.includes(r.status) && !inGroup) items.push(btn({ key: "cancel", icon: XCircle, label: "Batal", color: "!text-[#A8221A]", disabled: busy, onClick: () => on.cancel(r), testId: tid("cancel") }));
   if (!items.length) return <span className="text-[12px] text-[#B0B1B8]">—</span>;
   return <div className={`flex flex-wrap gap-1 ${compact ? "justify-end" : ""}`}>{items}</div>;
 }

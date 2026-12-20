@@ -46,3 +46,43 @@ export function shiftDate(ymd, days) {
 export function wibToday(offset = 0) {
   return shiftDate(wibDate(), offset);
 }
+
+// --- Kalender (L-50 lanjutan, 2026-12-20) -------------------------------------------------------
+// Kalender Keberangkatan & jadwal publik dulu mengelompokkan hari & menulis jam dengan zona PERANGKAT:
+// di laptop ber-zona UTC/WITA booking 24 Des 14.00 → 26 Des 04.00 WIB hilang dari 26 Des dan jamnya
+// bergeser. Semua kunci hari "YYYY-MM-DD" & label jam di kalender kini WIB lewat helper di bawah.
+const DAY_MS = 86400000;
+// Waktu tanpa zona ("2026-12-20T05:00") = jam dinding WIB (sama dgn utils/formatters & backend).
+const NAIVE_DT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/;
+
+// ISO/Date → Date (instan). Tidak valid → Date NaN.
+export function toInstant(value) {
+  if (value instanceof Date) return new Date(value.getTime());
+  if (value === null || value === undefined || value === "") return new Date(NaN);
+  return new Date(typeof value === "string" && NAIVE_DT.test(value) ? `${value}+07:00` : value);
+}
+
+// Jam dinding WIB "HH.mm" (gaya id-ID) dari ISO; "" bila tidak valid.
+export function wibClock(value) {
+  const d = toInstant(value);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit", timeZone: BUSINESS_TZ });
+}
+
+// Jam WIB pecahan (0–<24) dari ISO, mis. 14.5 = 14.30 WIB; NaN bila tidak valid.
+export function wibHours(value) {
+  const t = toInstant(value).getTime();
+  if (Number.isNaN(t)) return NaN;
+  return (((t + OFFSET_MS) % DAY_MS) + DAY_MS) % DAY_MS / 3600000;
+}
+
+// Instan (ms) pukul 00.00 WIB pada tanggal "YYYY-MM-DD".
+export function wibDayStartMs(ymd) {
+  return new Date(`${ymd}T00:00:00${OFFSET}`).getTime();
+}
+
+// "YYYY-MM-DD" → Date LOKAL pada tanggal kalender itu (untuk grid/label bulan — bukan instan waktu).
+export function calendarDateOf(ymd) {
+  const [y, m, d] = String(ymd || "").split("-").map(Number);
+  return y && m && d ? new Date(y, m - 1, d) : new Date(NaN);
+}

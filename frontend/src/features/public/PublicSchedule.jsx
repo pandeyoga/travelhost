@@ -13,16 +13,18 @@ import LanguageSwitch from "@/components/public/LanguageSwitch";
 import SelectField from "@/components/shared/SelectField";
 import CalendarMonthGrid from "@/components/app/calendar/CalendarMonthGrid";
 import {
-  MONTHS, STATUS_TONE, TONE_DOT, bucketByDay, buildGrid, dayKey, dayKeyOfIso, spanDayKeys, ymOf,
+  MONTHS, STATUS_TONE, TONE_DOT, bucketByDay, buildGrid, dateOfKey, dayKey, dayKeyOfIso, spanDayKeys, usesUnit, ymOf,
 } from "@/components/app/calendar/calendarCore";
+import { wibToday } from "@/lib/wibTime";
 import ScheduleTable, { dayTitle } from "@/components/public/schedule/ScheduleTable";
 import ScheduleDetailDialog from "@/components/public/schedule/ScheduleDetailDialog";
 import { formatDateTime, formatQty } from "@/utils/formatters";
 import { useLangValue } from "@/hooks/useLang";
 import { bi } from "@/lib/i18n";
 
-// Hari pemakaian unit (booking multi-hari tampil di setiap tanggalnya, sama dengan kalender ERP).
-const daysOf = (i) => spanDayKeys(i.start_datetime, i.end_datetime);
+// Hari pemakaian unit (booking multi-hari tampil di setiap tanggalnya, sama dengan kalender ERP; hari WIB).
+// Batal tidak memakai unit → hanya tanggal berangkatnya (sama dengan grid).
+const daysOf = (i) => spanDayKeys(i.start_datetime, usesUnit(i) ? i.end_datetime : i.start_datetime);
 
 const REFRESH_MS = 120000;
 const ERROR_EN = {
@@ -93,7 +95,7 @@ export default function PublicSchedule() {
       .some((v) => String(v || "").toLowerCase().includes(q));
   }), [items, vehicle, query]);
 
-  const todayKey = dayKey(new Date());
+  const todayKey = wibToday();
   const upcoming = items.filter((i) => (daysOf(i).slice(-1)[0] || dayKeyOfIso(i.start_datetime) || "") >= todayKey).length;
 
   // Bulan awal tampilan kalender: hari ini bila masuk periode, selain itu bulan jadwal pertama.
@@ -104,7 +106,7 @@ export default function PublicSchedule() {
     const hi = data.period?.end ? new Date(data.period.end) : null;
     const now = new Date();
     const inPeriod = (!lo || now >= lo) && (!hi || now <= hi);
-    setViewDate(inPeriod || !first ? now : new Date(first.start_datetime));
+    setViewDate(dateOfKey(inPeriod || !first ? todayKey : dayKeyOfIso(first.start_datetime) || todayKey));
   }, [data, items, todayKey, viewDate]);
 
   const calEvents = useMemo(() => filtered.map((i) => ({ ...i, id: i.ref, code: i.ref })), [filtered]);
@@ -112,7 +114,7 @@ export default function PublicSchedule() {
   const cells = useMemo(() => (viewDate ? buildGrid(viewDate) : []), [viewDate]);
   const monthLabel = viewDate ? `${(lang === "en" ? MONTHS_EN : MONTHS)[viewDate.getMonth()]} ${viewDate.getFullYear()}` : "";
   const stepMonth = (d) => { setViewDate((v) => new Date(v.getFullYear(), v.getMonth() + d, 1)); setSelectedDay(null); };
-  const gotoToday = () => { setViewDate(new Date()); setSelectedDay(null); };
+  const gotoToday = () => { setViewDate(dateOfKey(wibToday())); setSelectedDay(null); };
   const openRef = (ref) => setSelected(items.find((i) => i.ref === ref) || null);
 
   const viewYm = viewDate ? ymOf(viewDate) : "";

@@ -25,6 +25,7 @@ import { Eye, ReceiptText } from "lucide-react";
 import { useAuth } from "@/context/AuthContext";
 import { canAccess } from "@/config/navigationConfig";
 import { CAT_LABEL, lastMonths } from "@/lib/financeLabels";
+import { INVOICE_STATUS } from "@/lib/statusLabels";
 
 const TABS = [
   ["pl", "Laba-Rugi", TrendingUp],
@@ -38,23 +39,21 @@ const TABS = [
   ["payroll", "Payroll", Users],
   ["fees", "Fee Driver", Banknote],
 ];
-const INV_STATUS = {
-  draft: { l: "Draft", tone: "neutral" },
-  sent: { l: "Terkirim", tone: "info" },
-  partial: { l: "Sebagian", tone: "warning" },
-  paid: { l: "Lunas", tone: "success" },
-  void: { l: "Batal", tone: "danger" },
-};
+// Label status invoice = SSOT lib/statusLabels (sama dengan PDF invoice & halaman grup).
+const INV_STATUS = Object.fromEntries(Object.entries(INVOICE_STATUS).map(([k, v]) => [k, { l: v.label, tone: v.tone }]));
 const KIND_TONE = { dp: "tone-warning", settlement: "tone-info", full: "tone-neutral" };
 
+// Ponsel (≈390px): angka rupiah 24px dulu melebar keluar kartu. Sekarang baris KPI selebar halaman
+// (2 kolom < lg, 4 kolom ≥ lg), font mengecil saat kartu sempit, dan angka sangat besar turun baris
+// di spasi ("Rp" / angka), bukan meluap.
 function Kpi({ icon: Icon, label, value, color, isPct }) {
   return (
-    <div className="kpi-card" data-testid={`fin-kpi-${label}`}>
-      <div className="kpi-top">
-        <span className="kpi-icon" style={{ background: `${color}18` }}><Icon size={16} style={{ color }} /></span>
-        <span className="kpi-label">{label}</span>
+    <div className="kpi-card min-w-0 !p-3 sm:!p-4" data-testid={`fin-kpi-${label}`}>
+      <div className="kpi-top min-w-0">
+        <span className="kpi-icon shrink-0" style={{ background: `${color}18` }}><Icon size={16} style={{ color }} /></span>
+        <span className="kpi-label truncate">{label}</span>
       </div>
-      <p className="kpi-value tabular-nums">{isPct ? `${value || 0}%` : formatCurrency(value || 0)}</p>
+      <p className="kpi-value tabular-nums break-words !text-[18px] sm:!text-[24px] lg:!text-[18px] xl:!text-[24px]">{isPct ? `${value || 0}%` : formatCurrency(value || 0)}</p>
     </div>
   );
 }
@@ -105,13 +104,13 @@ export default function Finance() {
   return (
     <div className="space-y-4" data-testid="finance-page">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="grid flex-1 grid-cols-2 gap-3 sm:grid-cols-4">
+        <div className="grid w-full grid-cols-2 gap-2 sm:gap-3 lg:grid-cols-4">
           <Kpi icon={Banknote} label="Pemasukan" value={s.revenue} color="#0058CC" />
           <Kpi icon={Receipt} label="Pengeluaran" value={s.expenses} color="#FF3B30" />
           <Kpi icon={TrendingUp} label="Laba Bersih" value={s.profit} color="#34C759" />
           <Kpi icon={Wallet} label="Piutang (AR)" value={s.outstanding_ar} color="#FF9500" />
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Calendar size={15} className="text-[#8E8E93]" />
           <Select value={period} onValueChange={setPeriod}>
             <SelectTrigger className="w-[160px]" data-testid="finance-period"><SelectValue /></SelectTrigger>

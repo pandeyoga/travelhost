@@ -5,14 +5,16 @@
 import { useState } from "react";
 import { AlertTriangle, ChevronDown, ChevronUp, ShieldCheck, ArrowRight, RefreshCw } from "lucide-react";
 import { RiskBadge, RiskChip, SeverityDot } from "./RiskIndicators";
-import { severityStyleOf, timeOfIso, MONTHS_SHORT } from "./calendarCore";
+import { dayKeyOfIso, severityStyleOf, timeOfIso, MONTHS_SHORT } from "./calendarCore";
 
 const PREVIEW = 4;
 
+// Tanggal & jam WIB (bukan zona perangkat).
 const whenLabel = (iso) => {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "-";
-  return `${d.getDate()} ${MONTHS_SHORT[d.getMonth()]} · ${timeOfIso(iso)}`;
+  const dk = dayKeyOfIso(iso);
+  if (!dk) return "-";
+  const [, m, d] = dk.split("-").map(Number);
+  return `${d} ${MONTHS_SHORT[m - 1]} · ${timeOfIso(iso)}`;
 };
 
 export default function AttentionPanel({

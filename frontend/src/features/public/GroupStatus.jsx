@@ -112,6 +112,16 @@ export default function GroupStatus() {
   const tone = TONE_CLS[bookingStatusTone(status?.status)] || TONE_CLS.neutral;
   const accounts = status?.payment?.bank_accounts || [];
   const due = status ? (status.dp_outstanding > 0 ? status.dp_outstanding : status.outstanding) : 0;
+  // Instruksi transfer mengikuti tahap: "Transfer DP …" (teks pengaturan alur) HANYA selama menunggu DP;
+  // setelah dikonfirmasi = instruksi pelunasan; lunas/batal/selesai = tanpa instruksi & rekening.
+  const awaitingDp = status?.status === "hold" || Number(status?.dp_outstanding || 0) > 0;
+  const openStatus = ["hold", "confirmed", "ongoing"].includes(status?.status);
+  const instruction = !status || due <= 0 || !openStatus ? ""
+    : awaitingDp ? (status.payment?.instructions || bi("Transfer DP grup sesuai nominal di atas, lalu unggah bukti transfer di bawah.",
+      "Transfer the group deposit shown above, then upload the transfer receipt below.", lang))
+      : bi("Transfer sisa pembayaran sesuai nominal di atas ke salah satu rekening, lalu unggah bukti transfer di bawah. Tim kami memverifikasi maksimal 1×24 jam kerja.",
+        "Transfer the remaining balance shown above to one of the accounts, then upload the transfer receipt below. We verify within 1 business day.", lang);
+  const retained = Number(status?.retained_cancelled || 0);
 
   return (
     <div>
@@ -199,8 +209,16 @@ export default function GroupStatus() {
                   {status.dp_outstanding > 0 ? bi("DP grup yang perlu ditransfer", "Group deposit to transfer", lang) : bi("Sisa pembayaran", "Remaining balance", lang)}:{" "}
                   <b className="font-mono tabular-nums text-foreground" data-testid="group-amount-due">{formatCurrency(due)}</b>
                 </p>
-              ) : <p className="mt-2 text-[13.5px] text-muted-foreground">{bi("Tidak ada tagihan terbuka.", "No open balance.", lang)}</p>}
-              {accounts.length ? (
+              ) : <p className="mt-2 text-[13.5px] text-muted-foreground" data-testid="group-no-balance">{bi("Tidak ada tagihan terbuka.", "No open balance.", lang)}</p>}
+              {retained > 0 ? (
+                <p className="mt-2 text-[13px] text-muted-foreground" data-testid="group-retained-cancelled">
+                  {bi("Denda pembatalan ditahan", "Cancellation fee retained", lang)}: <b className="tabular-nums text-foreground">{formatCurrency(retained)}</b>
+                </p>
+              ) : null}
+              {instruction ? (
+                <p className="mt-2 text-[12.5px] leading-relaxed text-muted-foreground" data-testid="group-payment-instruction">{instruction}</p>
+              ) : null}
+              {accounts.length && due > 0 && openStatus ? (
                 <div className="mt-3 space-y-2">
                   {accounts.map((a, i) => (
                     <div key={i} className="rounded-xl border border-border px-4 py-3 text-[13px]">

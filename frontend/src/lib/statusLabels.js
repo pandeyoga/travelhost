@@ -67,3 +67,48 @@ export function paymentState(booking) {
   return PAYMENT_STATUS[b.payment_status || "belum_bayar"] || LEGACY_PAYMENT_STATUS[b.payment_status]
     || { label: b.payment_status || "-", tone: "neutral" };
 }
+
+// --- Dokumen & keuangan (halaman grup GRP-xxxx, Keuangan) ---------------------------------------
+// Dulu halaman grup menampilkan nilai mentah (draft/partial/paid/void, applied/needs_review, transfer/cash).
+// Invoice: sama dengan backend services/documents.STATUS_LABEL (dipakai PDF invoice).
+export const INVOICE_STATUS = {
+  draft: { label: "Draft", tone: "neutral" },
+  sent: { label: "Terkirim", tone: "info" },
+  partial: { label: "Dibayar sebagian", tone: "warning" },
+  paid: { label: "Lunas", tone: "success" },
+  void: { label: "Dibatalkan", tone: "danger" },
+};
+export const invoiceStatusLabel = (s) => (INVOICE_STATUS[s] || {}).label || s || "-";
+export const invoiceStatusTone = (s) => (INVOICE_STATUS[s] || {}).tone || "neutral";
+
+// Metode bayar: sama dengan backend services/documents.METHOD_LABEL. PAYMENT_METHOD_OPTIONS = pilihan form.
+export const PAYMENT_METHOD = {
+  transfer: "Transfer bank", cash: "Tunai", qris: "QRIS", ewallet: "E-wallet", card: "Kartu", other: "Lainnya",
+  refund: "Pengembalian",
+};
+export const PAYMENT_METHOD_OPTIONS = ["transfer", "cash", "qris"].map((v) => ({ v, l: PAYMENT_METHOD[v] }));
+export const paymentMethodLabel = (m) => PAYMENT_METHOD[m] || m || "-";
+
+// Status penerapan pembayaran / operasi grup (planned → applied; needs_review = perlu ditinjau owner).
+export const GROUP_OP_STATE = {
+  planned: { label: "Sedang diproses", tone: "warning" },
+  applying: { label: "Sedang diproses", tone: "warning" },
+  applied: { label: "Diterapkan", tone: "success" },
+  needs_review: { label: "Perlu ditinjau", tone: "danger" },
+  failed: { label: "Gagal", tone: "danger" },
+};
+export const groupOpStateLabel = (s) => (GROUP_OP_STATE[s] || {}).label || s || "-";
+export const groupOpStateTone = (s) => (GROUP_OP_STATE[s] || {}).tone || "neutral";
+
+// Bukti transfer pelanggan (halaman grup & antrean bukti).
+export const PROOF_STATUS = {
+  pending: { label: "Menunggu verifikasi", tone: "warning" },
+  verified: { label: "Diverifikasi", tone: "success" },
+  rejected: { label: "Ditolak", tone: "danger" },
+};
+export const proofStatusLabel = (s) => (PROOF_STATUS[s] || {}).label || s || "-";
+export const proofStatusTone = (s) => (PROOF_STATUS[s] || {}).tone || "neutral";
+
+// Potongan PPh 23 pada penerimaan grup: data bukti potong (bukan kas).
+export const WITHHOLDING_STATUS = { pending: "bukti potong tertunda", received: "bukti potong diterima" };
+export const withholdingStatusLabel = (s) => WITHHOLDING_STATUS[s] || s || "-";

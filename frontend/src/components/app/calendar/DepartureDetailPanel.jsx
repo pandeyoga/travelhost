@@ -1,12 +1,14 @@
 // DepartureDetailPanel.jsx — detail satu keberangkatan + tindakan ops + peringatan risiko.
+import { Link } from "react-router-dom";
 import {
   ArrowLeft, MapPin, Phone, Bus, User, Clock, Route as RouteIcon, CalendarDays,
   CheckCircle2, StickyNote, ChevronRight, ShieldCheck, Wallet, Pencil, CalendarClock,
-  AlertTriangle, Ban,
+  AlertTriangle, Ban, Users,
 } from "lucide-react";
 import { StatusPill } from "@/components/shared/StatusPill";
 import { PaymentStatePill } from "@/components/app/bookings/BookingListParts";
-import { canComplete, canPay as canPayBooking, isWebSource } from "@/lib/bookingRules";
+import { canComplete, canPay as canPayBooking, groupPath, isGroupManaged, isWebSource } from "@/lib/bookingRules";
+import { paymentMethodLabel } from "@/lib/statusLabels";
 import { LoadingState } from "@/components/shared/DataStates";
 import SelectField from "@/components/shared/SelectField";
 import { formatCurrency, formatDateTime, formatDate } from "@/utils/formatters";
@@ -61,6 +63,8 @@ export default function DepartureDetailPanel({
   const payments = Array.isArray(b.payments) ? b.payments : [];
   const canAssign = canManage && !["cancelled", "completed"].includes(b.status);
   const canPay = canPayBooking(b);
+  // Unit grup GRP-xxxx: bayar/jadwal ulang/batal per unit dijawab 409 → kelola di halaman grup.
+  const inGroup = isGroupManaged(b) && Boolean(b.group_id);
 
   return (
     <div className="space-y-4" data-testid="dc-detail">
@@ -134,7 +138,7 @@ export default function DepartureDetailPanel({
           <div className="mt-2 space-y-1 border-t border-[#EFF0F2] pt-2" data-testid="dc-payments">
             {payments.map((p, i) => (
               <div key={p.id || i} className="flex items-center justify-between text-[12px] text-[#6B6B73]">
-                <span>{formatDate(p.paid_at)} · {p.method || "pembayaran"}</span>
+                <span>{formatDate(p.paid_at)} · {p.method ? paymentMethodLabel(p.method) : "pembayaran"}</span>
                 <span className="tabular-nums">{formatCurrency(p.amount)}</span>
               </div>
             ))}
@@ -158,12 +162,18 @@ export default function DepartureDetailPanel({
               {canPay ? <button className="secondary-button" onClick={onPay} data-testid="dc-pay"><Wallet size={14} /> Bayar</button> : null}
               {ACTIVE.includes(b.status) ? (
                 <>
+                  {inGroup ? (
+                    <Link to={groupPath(b)} className="secondary-button !text-[#0A5BD3]" data-testid="dc-group-manage"
+                      title="Pembayaran, jadwal ulang & pembatalan unit grup dilakukan di halaman grup">
+                      <Users size={14} /> Kelola di grup {b.group_code}
+                    </Link>
+                  ) : null}
                   <button className="secondary-button" onClick={onEdit} data-testid="dc-edit"><Pencil size={14} /> Edit</button>
-                  <button className="secondary-button" onClick={onReschedule} data-testid="dc-reschedule"><CalendarClock size={14} /> Jadwal ulang</button>
+                  {!inGroup ? <button className="secondary-button" onClick={onReschedule} data-testid="dc-reschedule"><CalendarClock size={14} /> Jadwal ulang</button> : null}
                   {canComplete(b) ? (
                     <button className="secondary-button" disabled={busy} onClick={onComplete} data-testid="dc-complete"><CheckCircle2 size={14} /> Selesai</button>
                   ) : null}
-                  <button className="secondary-button !text-[#A8221A]" disabled={busy} onClick={onCancel} data-testid="dc-cancel">Batal</button>
+                  {!inGroup ? <button className="secondary-button !text-[#A8221A]" disabled={busy} onClick={onCancel} data-testid="dc-cancel">Batal</button> : null}
                 </>
               ) : null}
             </>

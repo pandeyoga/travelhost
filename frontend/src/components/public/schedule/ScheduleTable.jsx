@@ -4,6 +4,7 @@ import { ChevronRight } from "lucide-react";
 import { PaymentPill } from "@/components/shared/StatusPill";
 import { bi } from "@/lib/i18n";
 import { STATUS_TONE, dayKeyOfIso, statusLabel, timeOfIso } from "@/components/app/calendar/calendarCore";
+import { BUSINESS_TZ, toInstant } from "@/lib/wibTime";
 
 export const dayTitle = (dk, lang) => {
   const [y, m, d] = String(dk).split("-").map(Number);
@@ -11,15 +12,16 @@ export const dayTitle = (dk, lang) => {
     { weekday: "long", day: "numeric", month: "long", year: "numeric" });
 };
 
+// Tanggal WIB (sama dengan jam di sebelahnya), bukan zona perangkat penerima tautan.
 const dateShort = (iso, lang) => {
-  const d = new Date(iso);
+  const d = toInstant(iso);
   return Number.isNaN(d.getTime()) ? "-" : d.toLocaleDateString(lang === "en" ? "en-GB" : "id-ID",
-    { weekday: "short", day: "numeric", month: "short", year: "numeric" });
+    { weekday: "short", day: "numeric", month: "short", year: "numeric", timeZone: BUSINESS_TZ });
 };
 
 const dayMonth = (iso, lang) => {
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? "" : d.toLocaleDateString(lang === "en" ? "en-GB" : "id-ID", { day: "numeric", month: "short" });
+  const d = toInstant(iso);
+  return Number.isNaN(d.getTime()) ? "" : d.toLocaleDateString(lang === "en" ? "en-GB" : "id-ID", { day: "numeric", month: "short", timeZone: BUSINESS_TZ });
 };
 
 export function SchedulePill({ status, lang, testId }) {

@@ -1,7 +1,7 @@
 // CalendarWeekTimeline.jsx — timeline mingguan (kolom hari x baris jam) + penanda risiko.
 import { CalendarRange } from "lucide-react";
 import {
-  WEEKDAYS, HOUR_PX, dayKey, pad, timeOfIso, severityStyleOf,
+  WEEKDAYS, HOUR_PX, dayKey, pad, timeOfIso, severityStyleOf, usesUnit,
 } from "./calendarCore";
 
 export default function CalendarWeekTimeline({
@@ -63,14 +63,16 @@ export default function CalendarWeekTimeline({
                 const height = Math.max((sg.endH - sg.startH) * HOUR_PX - 2, 18);
                 const widthPct = 100 / sg.laneCount;
                 const leftPct = sg.lane * widthPct;
+                const muted = !usesUnit(sg.e);  // batal: penanda redup di jam berangkat, unit tidak terpakai
                 return (
                   <button key={`${sg.e.id}-${si}`}
                     onClick={(ev) => { ev.stopPropagation(); onOpenEvent(dk, sg.e.id); }}
                     data-testid={`dc-weekevent-${sg.e.id}`}
                     data-risk={risk ? risk.risk_types.join(",") : undefined}
                     data-severity={risk ? risk.severity : undefined}
-                    title={`${sg.e.code} · ${sg.e.customer_name || ""} · ${sg.e.vehicle_name || ""}${risk ? ` · ⚠ ${risk.risks.map((r) => r.label).join(", ")}` : ""}`}
-                    className="absolute overflow-hidden rounded-md px-1.5 py-0.5 text-left text-white shadow-sm transition hover:brightness-105"
+                    data-cancelled={muted ? "1" : undefined}
+                    title={`${sg.e.code} · ${muted ? "Dibatalkan · " : ""}${sg.e.customer_name || ""} · ${sg.e.vehicle_name || ""}${risk ? ` · ⚠ ${risk.risks.map((r) => r.label).join(", ")}` : ""}`}
+                    className={`absolute overflow-hidden rounded-md px-1.5 py-0.5 text-left text-white shadow-sm transition hover:brightness-105 ${muted ? "line-through opacity-50" : ""}`}
                     style={{
                       top, height, left: `calc(${leftPct}% + 2px)`, width: `calc(${widthPct}% - 4px)`,
                       background: color, borderLeft: "3px solid rgba(0,0,0,0.18)",

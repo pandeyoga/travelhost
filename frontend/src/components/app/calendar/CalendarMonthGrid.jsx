@@ -2,7 +2,7 @@
 import { CalendarRange } from "lucide-react";
 import { RiskIcon } from "./RiskIndicators";
 import {
-  WEEKDAYS, dayKey, severityStyleOf, CONFLICT_TYPES, isDeparture, segPrefix, segTitle,
+  WEEKDAYS, dayKey, severityStyleOf, CONFLICT_TYPES, isDeparture, segPrefix, segTitle, usesUnit,
 } from "./calendarCore";
 
 // Sudut chip mengikuti posisi hari: sisi yang "bersambung" ke hari lain dibuat lurus.
@@ -46,7 +46,10 @@ export default function CalendarMonthGrid({
           const isSel = dk === selectedDay;
           const list = byDay[dk] || [];
           const dayRisk = list.some((e) => riskOf(e));
-          const departing = list.filter(isDeparture).length;
+          // "Unit terpakai" = booking yang memakai unit; batal tetap tampil redup tapi tidak dihitung.
+          const used = list.filter(usesUnit);
+          const departing = used.filter(isDeparture).length;
+          const cancelled = list.length - used.length;
           return (
             <button key={dk} type="button" onClick={() => onSelectDay(dk)} data-testid={`dc-cell-${dk}`}
               className={`flex min-h-[104px] flex-col rounded-xl border p-1.5 text-left transition ${isSel ? "border-[#007AFF] ring-1 ring-[#007AFF]" : "border-[#EFF0F2] hover:border-[#C7D6F5]"} ${inMonth ? "bg-white" : "bg-[#FAFAFB]"}`}>
@@ -54,10 +57,10 @@ export default function CalendarMonthGrid({
                 <span className={`grid h-6 min-w-6 place-items-center rounded-full px-1 text-[12px] font-semibold ${isToday ? "bg-[#007AFF] text-white" : inMonth ? "text-[#1C1C1E]" : "text-[#C7C7CC]"}`}>{cell.getDate()}</span>
                 <span className="flex items-center gap-1">
                   {dayRisk ? <span className="h-1.5 w-1.5 rounded-full bg-[#FF9500]" title="Ada jadwal yang perlu perhatian" /> : null}
-                  {list.length ? (
+                  {used.length ? (
                     <span className="rounded-full bg-[#F1F2F6] px-1.5 text-[10px] font-bold tabular-nums text-[#6B6B73]"
-                      title={`${list.length} unit terpakai · ${departing} berangkat · ${list.length - departing} sedang jalan/kembali`}
-                      data-testid={`dc-cell-count-${dk}`}>{list.length}</span>
+                      title={`${used.length} unit terpakai · ${departing} berangkat · ${used.length - departing} sedang jalan/kembali${cancelled ? ` · ${cancelled} batal (tidak dihitung)` : ""}`}
+                      data-testid={`dc-cell-count-${dk}`}>{used.length}</span>
                   ) : null}
                 </span>
               </div>
@@ -67,6 +70,7 @@ export default function CalendarMonthGrid({
                   const sv = risk ? severityStyleOf(risk.severity) : null;
                   const isConflict = Boolean(risk && risk.risk_types.some((t) => CONFLICT_TYPES.includes(t)));
                   const pos = (e._seg && e._seg.pos) || "single";
+                  const muted = !usesUnit(e);
                   return (
                     <span key={e.id} role="button" tabIndex={0} data-seg={pos}
                       onClick={(ev) => { ev.stopPropagation(); onOpenEvent(dk, e.id); }}
@@ -75,8 +79,9 @@ export default function CalendarMonthGrid({
                       data-risk={risk ? risk.risk_types.join(",") : undefined}
                       data-severity={risk ? risk.severity : undefined}
                       data-conflict={isConflict ? "1" : undefined}
+                      data-cancelled={muted ? "1" : undefined}
                       title={`${e.code} · ${segTitle(e)} · ${e.customer_name || ""} · ${e.vehicle_name || ""}${risk ? ` · ⚠ ${risk.risks.map((r) => r.label).join(", ")}` : ""}`}
-                      className={`flex items-center gap-1 ${SEG_RADIUS[pos] || "rounded-md"} px-1.5 py-0.5 text-[10.5px] font-medium text-[#1C1C1E] transition hover:brightness-95`}
+                      className={`flex items-center gap-1 ${SEG_RADIUS[pos] || "rounded-md"} px-1.5 py-0.5 text-[10.5px] font-medium text-[#1C1C1E] transition hover:brightness-95 ${muted ? "line-through opacity-50" : ""}`}
                       style={{
                         background: sv ? sv.bg : (pos === "middle" || pos === "end" ? "rgba(60,60,67,0.09)" : "rgba(60,60,67,0.05)"),
                         borderLeft: pos === "middle" || pos === "end" ? `3px dashed ${colorOf(e)}` : `3px solid ${colorOf(e)}`,

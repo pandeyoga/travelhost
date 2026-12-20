@@ -1,12 +1,14 @@
 // BookingGroupDetail — satu transaksi multi-unit (GRP-xxxx): ringkasan TURUNAN dari unit (server), daftar unit,
 // pembayaran grup + alokasinya (titipan, PPh 23, kwitansi per penerimaan), invoice grup, batal sebagian dengan
 // PRATINJAU (denda → realokasi → refund), jadwal ulang subset, bukti transfer grup, tautan status publik,
-// perpanjang batas hold semua unit serentak, peringatan pembayaran ganda (lunak — tidak memblokir).
+// perpanjang batas hold semua unit serentak, peringatan pembayaran ganda (lunak — tidak memblokir),
+// penyesuaian tagihan per unit. Aksi uang berdampak (kembalikan titipan, balik salah catat, verifikasi
+// bukti) memakai dialog berdampak di components/app/bookings/GroupActionDialogs (bukan window.prompt).
 import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { toast } from "sonner";
 import {
-  AlertTriangle, ArrowLeft, Ban, CalendarClock, Copy, FileText, Hourglass, Link2, Loader2, Receipt, Send, Users, Wallet,
+  AlertTriangle, ArrowLeft, Ban, CalendarClock, Copy, FileText, Hourglass, Link2, Loader2, PlusCircle, Receipt, Send, Users, Wallet,
 } from "lucide-react";
 import apiClient from "@/services/apiClient";
 import { useResource } from "@/hooks/useResource";
@@ -17,10 +19,17 @@ import {
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { BookingStatusPill, PaymentStatePill } from "@/components/app/bookings/BookingListParts";
-import { bookingStatusLabel, bookingStatusTone } from "@/lib/statusLabels";
+import {
+  ReversePaymentDialog, TitipanRefundDialog, UnitAdjustmentDialog, VerifyProofDialog,
+} from "@/components/app/bookings/GroupActionDialogs";
+import ConfirmDialog from "@/components/shared/ConfirmDialog";
+import { useAuth } from "@/context/AuthContext";
+import {
+  PAYMENT_METHOD_OPTIONS as METHODS, bookingStatusLabel, bookingStatusTone, groupOpStateLabel, groupOpStateTone,
+  invoiceStatusLabel, invoiceStatusTone, paymentMethodLabel, proofStatusLabel, proofStatusTone, withholdingStatusLabel,
+} from "@/lib/statusLabels";
 import { formatCurrency, formatDateTime } from "@/utils/formatters";
 
-const METHODS = [{ v: "transfer", l: "Transfer" }, { v: "cash", l: "Tunai" }, { v: "qris", l: "QRIS" }];
 const LINE_TYPE = { dp: "DP", settlement: "pelunasan", realokasi: "realokasi", refund: "refund" };
 const KIND_LABEL = { receipt: "Penerimaan", refund: "Pengembalian", reallocation: "Realokasi antar-unit", reversal: "Pembalik salah catat" };
 const INV_KIND = [{ v: "dp", l: "DP grup" }, { v: "settlement", l: "Pelunasan" }, { v: "full", l: "Tagihan penuh" }];
@@ -399,26 +408,18 @@ function CancelGroupDialog({ open, onOpenChange, group, onSaved }) {
   );
 }
 
-function PaymentRow({ g, p, reload }) {
+// Satu penerimaan/pengembalian grup. Aksi berdampak membuka dialog di halaman (onRefund/onReverse).
+function PaymentRow({ g, p, reload, isOwner, userId, onRefund, onReverse }) {
   const titip = Number(p.unapplied_amount || 0);
   const act = async (fn, ok) => { try { await fn(); toast.success(ok); reload(); } catch (e) { err(e, "Gagal"); } };
-  const refund = () => {
-    const v = window.prompt(`Kembalikan titipan (maks ${formatCurrency(titip)}). Nominal:`, String(titip));
-    if (!v) return;
-    act(() => apiClient.post(`/booking-groups/${g.id}/unapplied/refund`, { group_payment_id: p.id, amount: Number(v), idempotency_key: newKey() }),
-      "Titipan dikembalikan");
-  };
-  // L-18: pembalik penerimaan salah catat (owner) — baris negatif berpasangan per unit + titipan.
-  const reverse = () => {
-    const reason = window.prompt("Alasan membalik penerimaan ini (salah catat). Semua alokasi unit & titipan dibalik:", "");
-    if (!reason || reason.trim().length < 3) return;
-    act(() => apiClient.post(`/booking-groups/${g.id}/payments/${p.id}/reverse`, { reason: reason.trim() }), "Penerimaan dibalik");
-  };
+  // S-11: pencatat penerimaan tidak boleh mengembalikan titipannya sendiri (kecuali owner) — server 403.
+  const ownReceipt = !isOwner && Boolean(userId) && p.recorded_by === userId;
   return (
     <details className="px-3 py-2" data-testid={`group-payment-${p.id}`}>
       <summary className="flex cursor-pointer flex-wrap items-center justify-between gap-2 text-[12.5px]">
-        <span>{formatDateTime(p.paid_at)} · {KIND_LABEL[p.kind] || p.kind} · {p.method}{p.note ? ` · ${p.note}` : ""}
-          {p.state !== "applied" ? <span className="ml-1 status-pill tone-warning">{p.state === "needs_review" ? "perlu ditinjau" : p.state}</span> : null}
+        <span>{formatDateTime(p.paid_at)} · {KIND_LABEL[p.kind] || p.kind} · {paymentMethodLabel(p.method)}{p.note ? ` · ${p.note}` : ""}
+          {p.state !== "applied" ? <span className={`ml-1 status-pill tone-${groupOpStateTone(p.state)}`}>{groupOpStateLabel(p.state)}</span> : null}
+          {p.kind === "refund" && p.refund_status === "pending" ? <span className="ml-1 status-pill tone-warning">menunggu transfer</span> : null}
           {p.receipt_no ? <span className="ml-1 text-[#6B6B73]">· {p.receipt_no}</span> : null}
           {p.reversed_by_id ? <span className="ml-1 status-pill tone-danger" title={p.reversal_reason || ""}>dibalik</span> : null}
           {p.stamp_duty_required ? <span className="ml-1 status-pill tone-warning" title="Perlu dikonfirmasi ke konsultan">wajib meterai</span> : null}
@@ -426,7 +427,7 @@ function PaymentRow({ g, p, reload }) {
           {p.possible_duplicate ? (
             <span className="ml-1 status-pill tone-warning" title={p.possible_duplicate.reason} data-testid={`gp-dup-${p.id}`}>kemungkinan ganda</span>
           ) : null}
-          {p.withholding ? <span className="ml-1 status-pill tone-neutral">PPh 23 {formatCurrency(p.withholding.amount)} ({p.withholding.status})</span> : null}
+          {p.withholding ? <span className="ml-1 status-pill tone-neutral">PPh 23 {formatCurrency(p.withholding.amount)} ({withholdingStatusLabel(p.withholding.status)})</span> : null}
         </span>
         <b className="tabular-nums">{formatCurrency(p.amount)}</b>
       </summary>
@@ -448,7 +449,11 @@ function PaymentRow({ g, p, reload }) {
               <button className="secondary-button !h-7 !text-[12px]" data-testid={`gp-apply-${p.id}`}
                 onClick={() => act(() => apiClient.post(`/booking-groups/${g.id}/unapplied/apply`, { group_payment_id: p.id, idempotency_key: newKey() }), "Titipan dialokasikan")}>
                 Alokasikan titipan</button>
-              <button className="secondary-button !h-7 !text-[12px]" onClick={refund} data-testid={`gp-refund-${p.id}`}>Kembalikan titipan</button>
+              <button className="secondary-button !h-7 !text-[12px]" onClick={() => onRefund(p)} data-testid={`gp-refund-${p.id}`}
+                disabled={ownReceipt}
+                title={ownReceipt ? "Anda yang mencatat penerimaan ini — pengembalian titipan harus diputuskan pengguna lain atau owner (pemisahan tugas)" : "Catat keputusan pengembalian; transfer dicatat di Keuangan › Refund"}>
+                Kembalikan titipan</button>
+              {ownReceipt ? <span className="self-center text-[11px] text-[#8E8E93]" data-testid={`gp-refund-hint-${p.id}`}>Pengembalian diputuskan pengguna lain/owner</span> : null}
             </>
           ) : null}
           {p.withholding && p.withholding.status !== "received" ? (
@@ -459,8 +464,10 @@ function PaymentRow({ g, p, reload }) {
                 { amount: p.withholding.amount, bukti_potong_no: no, status: "received" }), "Bukti potong dicatat");
             }}>Bukti potong diterima</button>
           ) : null}
-          <button className="secondary-button !h-7 !text-[12px]" onClick={reverse} data-testid={`gp-reverse-${p.id}`}
-            title="Owner: balik penerimaan yang salah catat">Balik (salah catat)</button>
+          {isOwner ? (
+            <button className="secondary-button !h-7 !text-[12px]" onClick={() => onReverse(p)} data-testid={`gp-reverse-${p.id}`}
+              title="Owner: balik penerimaan yang salah catat">Balik (salah catat)</button>
+          ) : null}
         </div>
       ) : null}
     </details>
@@ -469,9 +476,13 @@ function PaymentRow({ g, p, reload }) {
 
 export default function BookingGroupDetail() {
   const { groupId } = useParams();
+  const { user } = useAuth();
+  const isOwner = user?.role === "owner";
   const { data: g, loading, error, reload } = useResource(`/booking-groups/${groupId}`);
   const [dlg, setDlg] = useState("");
+  const [target, setTarget] = useState(null);  // unit / penerimaan / bukti untuk dialog aksi
   const [invKind, setInvKind] = useState("full");
+  const [rotating, setRotating] = useState(false);
 
   if (loading && !g) return <LoadingState testId="group-loading" />;
   if (error) return <ErrorState message={error} onRetry={reload} />;
@@ -481,7 +492,8 @@ export default function BookingGroupDetail() {
   const anyMoney = (g.bookings || []).some((b) => Number(b.paid_amount) > 0) || s.unapplied_amount > 0;
   const live = ["hold", "confirmed", "ongoing"].includes(s.status);
   const canPay = !legacy && s.status !== "completed";
-  const close = (o) => { if (!o) setDlg(""); };
+  const close = (o) => { if (!o) { setDlg(""); setTarget(null); } };
+  const openDlg = (name, item) => { setTarget(item || null); setDlg(name); };
   const act = async (fn, ok, fb) => { try { await fn(); toast.success(ok); reload(); } catch (e) { err(e, fb); } };
   const copyLink = async (rotate) => {
     try {
@@ -492,10 +504,9 @@ export default function BookingGroupDetail() {
       toast.success(rotate ? "Tautan lama dicabut — tautan baru disalin" : "Tautan status grup disalin");
     } catch (e) { err(e, "Gagal mengambil tautan"); }
   };
-  const verify = (p) => {
-    const v = window.prompt(`Nominal sesuai bukti (Rp). Kelebihan dicatat sebagai titipan:`, String(p.amount_claimed || ""));
-    if (!v) return;
-    act(() => apiClient.post(`/booking-groups/${g.id}/proofs/${p.id}/verify`, { amount: Number(v) }), "Bukti diverifikasi", "Verifikasi gagal");
+  const rotateLink = async () => {
+    setRotating(true);
+    try { await copyLink(true); } finally { setRotating(false); setDlg(""); }
   };
   const reject = (p) => {
     const r = window.prompt("Alasan penolakan (dikirim ke pelanggan):");
@@ -559,10 +570,11 @@ export default function BookingGroupDetail() {
 
       <Section title={`Unit (${(g.bookings || []).length})`}>
         <div className="overflow-x-auto">
-          <table className="w-full min-w-[640px] text-[12.5px]" data-testid="group-units">
+          <table className="w-full min-w-[760px] text-[12.5px]" data-testid="group-units">
             <thead className="text-left text-[11px] uppercase text-[#8E8E93]">
               <tr><th className="px-3 py-2">#</th><th className="px-3 py-2">Kode</th><th className="px-3 py-2">Armada &amp; sopir</th>
-                <th className="px-3 py-2">Jadwal</th><th className="px-3 py-2 text-right">Total / terbayar</th><th className="px-3 py-2">Status</th></tr>
+                <th className="px-3 py-2">Jadwal</th><th className="px-3 py-2 text-right">Total / terbayar</th><th className="px-3 py-2">Status</th>
+                {!legacy ? <th className="px-3 py-2 text-right">Aksi</th> : null}</tr>
             </thead>
             <tbody className="divide-y divide-[#F0F0F3]">
               {(g.bookings || []).map((b) => (
@@ -578,6 +590,16 @@ export default function BookingGroupDetail() {
                     {b.package_share != null ? <span className="block text-[11px] text-[#0A5BD3]">porsi paket {formatCurrency(b.package_share)}</span> : null}
                     <span className="block text-[11px] text-[#1B7F3B]">terbayar {formatCurrency(b.paid_amount || 0)}</span></td>
                   <td className="px-3 py-2"><div className="flex flex-col items-start gap-1"><BookingStatusPill status={b.status} /><PaymentStatePill booking={b} /></div></td>
+                  {!legacy ? (
+                    <td className="px-3 py-2 text-right">
+                      {/* Hold: DP grup dihitung dari total unit (server 409) · batal/menunggu ACC: tidak bisa disesuaikan. */}
+                      {!["hold", "cancelled", "pending"].includes(b.status) ? (
+                        <button className="secondary-button !h-7 whitespace-nowrap !px-2 !text-[12px]" onClick={() => openDlg("adjust", b)}
+                          data-testid={`group-unit-adjust-${b.code}`} title="Biaya tambahan (jam tambahan, BBM, …) — potongan khusus owner">
+                          <PlusCircle size={12} /> Penyesuaian tagihan</button>
+                      ) : <span className="text-[11px] text-[#B0B1B8]" title={b.status === "hold" ? "Sesuaikan setelah DP grup terkonfirmasi" : ""}>—</span>}
+                    </td>
+                  ) : null}
                 </tr>
               ))}
             </tbody>
@@ -594,11 +616,11 @@ export default function BookingGroupDetail() {
             {g.proofs.map((p) => (
               <div key={p.id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-[12.5px]">
                 <span>{formatDateTime(p.created_at)} · {formatCurrency(p.amount_claimed)} · {p.sender_name || "-"} {p.bank ? `(${p.bank})` : ""}
-                  <span className={`ml-1 status-pill tone-${p.status === "verified" ? "success" : p.status === "rejected" ? "danger" : "warning"}`}>{p.status}</span>
+                  <span className={`ml-1 status-pill tone-${proofStatusTone(p.status)}`}>{proofStatusLabel(p.status)}</span>
                   {p.media_url ? <a href={p.media_url} target="_blank" rel="noreferrer" className="ml-2 text-[#007AFF] hover:underline">lihat foto</a> : null}</span>
                 {p.status === "pending" ? (
                   <span className="flex gap-2">
-                    <button className="primary-button !h-7 !text-[12px]" onClick={() => verify(p)} data-testid={`gproof-verify-${p.id}`}>Verifikasi</button>
+                    <button className="primary-button !h-7 !text-[12px]" onClick={() => openDlg("verify", p)} data-testid={`gproof-verify-${p.id}`}>Verifikasi</button>
                     <button className="secondary-button !h-7 !text-[12px]" onClick={() => reject(p)}>Tolak</button>
                   </span>
                 ) : null}
@@ -611,7 +633,10 @@ export default function BookingGroupDetail() {
       <Section title="Pembayaran grup" testId="group-payments-section">
         {(g.payments || []).length ? (
           <div className="divide-y divide-[#F0F0F3]" data-testid="group-payments">
-            {g.payments.map((p) => <PaymentRow key={p.id} g={g} p={p} reload={reload} />)}
+            {g.payments.map((p) => (
+              <PaymentRow key={p.id} g={g} p={p} reload={reload} isOwner={isOwner} userId={user?.id}
+                onRefund={(x) => openDlg("refund", x)} onReverse={(x) => openDlg("reverse", x)} />
+            ))}
           </div>
         ) : <p className="px-3 py-4 text-[12px] text-[#8E8E93]">Belum ada pembayaran.</p>}
       </Section>
@@ -632,7 +657,7 @@ export default function BookingGroupDetail() {
               {g.invoices.map((inv) => (
                 <div key={inv.id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-[12.5px]">
                   <span><b>{inv.number}</b> · {inv.kind_label} · {inv.booking_ids?.length} unit · jatuh tempo {formatDateTime(inv.due_at)}
-                    <span className={`ml-1 status-pill tone-${inv.status === "paid" ? "success" : inv.status === "void" ? "neutral" : "info"}`}>{inv.status}</span></span>
+                    <span className={`ml-1 status-pill tone-${invoiceStatusTone(inv.status)}`}>{invoiceStatusLabel(inv.status)}</span></span>
                   <span className="flex items-center gap-2">
                     <b className="tabular-nums">{formatCurrency(inv.amount)}</b>
                     <button className="secondary-button !h-7 !text-[12px]" onClick={() => openPdf(`/invoices/${inv.id}/pdf`)}><FileText size={12} /> PDF</button>
@@ -655,7 +680,7 @@ export default function BookingGroupDetail() {
               <div key={o.id} className="flex flex-wrap justify-between gap-2 px-3 py-2 text-[12px]">
                 <span>{formatDateTime(o.created_at)} · {o.kind === "cancel_units" ? "Batal unit" : "Jadwal ulang"} · {(o.plan?.units || []).map((u) => u.code).join(", ")}
                   {o.actor_name ? <span className="text-[#8E8E93]"> · {o.actor_name}</span> : null}</span>
-                <span className={`status-pill tone-${o.state === "applied" ? "success" : "warning"}`}>{o.state}</span>
+                <span className={`status-pill tone-${groupOpStateTone(o.state)}`}>{groupOpStateLabel(o.state)}</span>
               </div>
             ))}
           </div>
@@ -663,13 +688,20 @@ export default function BookingGroupDetail() {
       ) : null}
 
       <p className="flex items-center gap-1 text-[11px] text-[#8E8E93]"><Copy size={11} /> Tautan status pelanggan bisa dicabut kapan saja:
-        <button className="text-[#007AFF] hover:underline" onClick={() => copyLink(true)} data-testid="group-public-link-rotate">buat tautan baru</button></p>
+        <button className="text-[#007AFF] hover:underline" onClick={() => setDlg("rotate-link")} data-testid="group-public-link-rotate">buat tautan baru</button></p>
 
       <GroupPaymentDialog open={dlg === "pay"} onOpenChange={close} group={g} onSaved={reload} />
       <CancelUnitsDialog open={dlg === "cancel-units"} onOpenChange={close} group={g} onSaved={reload} />
       <RescheduleDialog open={dlg === "reschedule"} onOpenChange={close} group={g} onSaved={reload} />
       <CancelGroupDialog open={dlg === "cancel"} onOpenChange={close} group={g} onSaved={reload} />
       <ExtendHoldDialog open={dlg === "extend-hold"} onOpenChange={close} group={g} onSaved={reload} />
+      <UnitAdjustmentDialog open={dlg === "adjust" && Boolean(target)} onOpenChange={close} group={g} unit={target} isOwner={isOwner} onSaved={reload} />
+      <TitipanRefundDialog open={dlg === "refund" && Boolean(target)} onOpenChange={close} group={g} payment={target} onSaved={reload} />
+      <ReversePaymentDialog open={dlg === "reverse" && Boolean(target)} onOpenChange={close} group={g} payment={target} onSaved={reload} />
+      <VerifyProofDialog open={dlg === "verify" && Boolean(target)} onOpenChange={close} group={g} proof={target} onSaved={reload} />
+      <ConfirmDialog open={dlg === "rotate-link"} onOpenChange={close} testId="group-rotate-link-confirm"
+        title="Buat tautan status baru?" confirmLabel="Buat tautan baru" busy={rotating} onConfirm={rotateLink}
+        description="Tautan lama pelanggan tidak berlaku lagi. Tautan baru disalin — kirim ulang ke pelanggan agar mereka tetap bisa melihat status & mengunggah bukti transfer." />
     </div>
   );
 }

@@ -145,7 +145,10 @@ def runtime_checks(g: Guard, token: str) -> None:  # noqa: C901
               "`python scripts/seed_data.py`; penjaga TIDAK boleh lolos tanpa data.")
         return
     vid, cid, did = vlist[0]["id"], clist[0]["id"], dlist[0]["id"]
+    # Anak grup multi-unit (GRP-xxxx) sengaja menolak POST /payments per unit (409 → catat di halaman grup);
+    # probe validasi field pembayaran wajib memakai booking TUNGGAL agar alasan penolakannya sah.
     payable = next((b for b in blist if b.get("status") in ("confirmed", "ongoing", "hold")
+                    and not b.get("group_code")
                     and float(b.get("paid_amount") or 0) < float(b.get("total_amount") or 0)),
                    None)
     start = (datetime.now(timezone.utc) + timedelta(days=210)).replace(microsecond=0)

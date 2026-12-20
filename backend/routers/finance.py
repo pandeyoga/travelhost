@@ -277,6 +277,9 @@ async def reverse_payment(payment_id: str, body: PaymentReverse, user=Depends(OW
     await refresh_payment_status(db, pay["booking_id"])
     from services.documents import sync_invoice_status
     await sync_invoice_status(db, pay["booking_id"], keep_paid=False, payment_id=rev["id"])
+    from services.payments_core import alert_dp_short_after_reversal
+    await alert_dp_short_after_reversal(db, [await db.bookings.find_one({"id": pay["booking_id"]}, {"_id": 0})],
+                                        ref_type="booking", ref_id=pay["booking_id"], label=f"booking {g.get('code')}")
     await record(db, actor=user, action="reverse", entity_type="payment", entity_id=payment_id, after=rev,
                  summary=f"Balik pembayaran Rp {amount:,} booking {g.get('code')}: {body.reason.strip()[:80]}".replace(",", "."))
     return safe_doc(rev)

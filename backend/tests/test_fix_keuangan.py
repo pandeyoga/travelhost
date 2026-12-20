@@ -111,6 +111,17 @@ def test_fleet_roi_and_driver_performance_ignore_cancelled_trips():
     drv = db.drivers.find_one({}, {"_id": 0, "id": 1})
     if not veh or not drv:
         pytest.skip("seed tanpa armada/sopir")
+    from services import analytics
+    rng = analytics.parse_range(days=1)
+
+    async def go(d):
+        return await analytics.fleet_roi(d, rng), await analytics.driver_performance(d, rng)
+
+    def rev(fleet, perf):  # pendapatan armada & sopir uji (0 bila belum ada baris)
+        v = next((x for x in fleet["vehicles"] if x["vehicle_id"] == veh["id"]), {})
+        p = next((x for x in perf["drivers"] if x["driver_id"] == drv["id"]), {})
+        return round(v.get("revenue") or 0), round(p.get("revenue") or 0)
+    before = rev(*_run(go))  # trip lain hari ini (data uji/E2E) ikut terhitung → bandingkan selisih, bukan angka mutlak
     now = _now()
     db.trips.insert_many([
         {"id": f"trp_{tag}a", "booking_id": f"bk_{tag}", "vehicle_id": veh["id"], "driver_id": drv["id"],
@@ -118,15 +129,8 @@ def test_fleet_roi_and_driver_performance_ignore_cancelled_trips():
         {"id": f"trp_{tag}b", "booking_id": f"bk_{tag}", "vehicle_id": veh["id"], "driver_id": drv["id"],
          "status": "cancelled", "revenue": 7000000, "created_at": now}])
     try:
-        from services import analytics
-        rng = analytics.parse_range(days=1)
-
-        async def go(d):
-            return await analytics.fleet_roi(d, rng), await analytics.driver_performance(d, rng)
-        fleet, perf = _run(go)
-        v = next(x for x in fleet["vehicles"] if x["vehicle_id"] == veh["id"])
-        p = next(x for x in perf["drivers"] if x["driver_id"] == drv["id"])
-        assert v["revenue"] < 7000000 and p["revenue"] < 7000000
+        after = rev(*_run(go))
+        assert after[0] - before[0] == 1000000 and after[1] - before[1] == 1000000, (before, after)
     finally:
         _clean(db, f"bk_{tag}")
 

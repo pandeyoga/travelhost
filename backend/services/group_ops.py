@@ -169,7 +169,12 @@ async def _post_lines(db, g, op, gp_id, kind, amount, lines, method, cash_effect
                               cash_effect=cash_effect, key=f"gp:{gp_id}:{ln['line_no']}", user=user,
                               note=f"{ln['note']} ({g.get('code')})",
                               extra={"group_id": g["id"], "group_payment_id": gp_id, "line_no": ln["line_no"],
-                                     "group_op_id": op["id"], "paid_at": ts})
+                                     "group_op_id": op["id"], "paid_at": ts,
+                                     # L-19/S-11 (sama dgn batal booking tunggal): refund batal unit = KEPUTUSAN;
+                                     # kas keluar baru saat ditandai ditransfer + bukti di menu Refund
+                                     # (POST /finance/refunds/{id}/pay, pentransfer ≠ pemutus). Dulu langsung
+                                     # dianggap terkirim: tanpa bukti, tak tampil di antrean refund.
+                                     **({"refund_status": "pending"} if kind == "refund" else {})})
     await db.group_payments.update_one({"id": gp_id, "state": "planned"},
                                        {"$set": {"state": "applied", "applied_at": now_iso()}})
 

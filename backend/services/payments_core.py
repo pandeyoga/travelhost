@@ -398,3 +398,25 @@ async def post_group_line(db, *, booking_id: str, amount: int, ptype: str, metho
         await record(db, actor=user or {}, action="create", entity_type="payment", entity_id=doc["id"], after=doc,
                      summary=(f"Baris grup {ptype} Rp {amount:,} booking {booking.get('code')}").replace(",", "."))
     return safe_doc(doc)
+
+
+async def alert_dp_short_after_reversal(db, bookings: list, *, ref_type: str, ref_id: str, label: str) -> int:
+    """Pembalik pembayaran salah catat (L-18) TIDAK menurunkan status booking yang sudah dikonfirmasi (WA konfirmasi
+    sudah terkirim; armada tetap dipesan). Agar tidak terlewat, booking confirmed/ongoing yang terbayarnya kini
+    di bawah DP memunculkan SATU notifikasi ops/owner: tagih ulang DP atau batalkan. Return jumlah booking."""
+    short = []
+    for b in bookings or []:
+        dp = money(b.get("dp_amount"))
+        if b.get("status") in ("confirmed", "ongoing") and dp > 0 and money(b.get("paid_amount")) < dp:
+            short.append(b)
+    if not short:
+        return 0
+    from services.notifications import create_task
+    codes = ", ".join(b.get("code") or b.get("id") for b in short[:10])
+    await create_task(db, f"dp-short-after-reversal:{ref_id}:{len(short)}", {
+        "type": "dp_short_after_reversal",
+        "title": f"DP dibalik — {label}: {len(short)} booking terkonfirmasi tanpa DP cukup",
+        "body": (f"{codes}. Pembayaran yang mengonfirmasi booking ini dibalik (salah catat). Status tetap "
+                 "terkonfirmasi & armada tetap dipesan — tagih ulang DP ke pelanggan atau batalkan booking."),
+        "ref_type": ref_type, "ref_id": ref_id, "scheduled_at": now_iso(), "target_role": "manager"})
+    return len(short)

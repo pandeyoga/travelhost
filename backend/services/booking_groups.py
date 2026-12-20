@@ -850,6 +850,11 @@ async def refund_unapplied(db, gid: str, body, user) -> dict:
         gp = await _receipt_or_404(db, gid, body.group_payment_id)
         if gp.get("reversed_by_id") or await db.group_payments.find_one({"kind": "reversal", "reverses_id": gp["id"]}, {"_id": 1}):
             raise GroupError("Penerimaan ini sudah dibalik (salah catat)", status_code=409)
+        # S-11 (sama dgn refund booking & kredit pelanggan): yang mengembalikan titipan ≠ yang mencatat
+        # penerimaannya — dulu jalur grup tanpa pemisahan tugas (ops bisa mencatat lebih bayar lalu
+        # mengembalikannya sendiri).
+        from services.finance_controls import assert_segregation
+        await assert_segregation(db, user, gp.get("recorded_by"), "pengembalian titipan grup")
         avail = money(gp.get("unapplied_amount"))
         amount = money(body.amount) if getattr(body, "amount", None) else avail
         if amount <= 0 or amount > avail:
@@ -974,6 +979,9 @@ async def _finish_group_reversal(db, g: dict, rev: dict, user) -> None:
     await db.group_payments.update_one({"id": rev["id"], "state": "planned"},
                                        {"$set": {"state": "applied", "applied_at": now_iso()}})
     await sync_group_invoices(db, g["id"], keep_paid=False)  # uangnya memang tidak pernah ada
+    from services.payments_core import alert_dp_short_after_reversal
+    kids = [{**k, "dp_amount": _dp_of(k)} for k in await _children(db, g["id"])]
+    await alert_dp_short_after_reversal(db, kids, ref_type="booking_group", ref_id=g["id"], label=f"grup {g.get('code')}")
 
 
 async def update_withholding(db, gid: str, gpid: str, body, user) -> dict:

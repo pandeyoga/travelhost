@@ -59,7 +59,8 @@ export function UnitAdjustmentDialog({ open, onOpenChange, group, unit, isOwner,
         { label: f.label.trim(), amount: amt, reason: f.reason.trim() });
       const voided = Array.isArray(data?.group_invoices_voided) ? data.group_invoices_voided.filter(Boolean) : [];
       toast.success(`Tagihan ${unit.code} disesuaikan ${amt > 0 ? "+" : ""}${formatCurrency(amt)}`
-        + (voided.length ? ` · invoice grup ${voided.join(", ")} diterbitkan ulang` : ""));
+        + (voided.length ? ` · invoice grup ${voided.join(", ")} diterbitkan ulang` : "")
+        + (data?.group_invoice_issued ? ` · invoice ${data.group_invoice_issued} diterbitkan untuk biaya tambahan` : ""));
       onOpenChange(false); onSaved();
     } catch (e) { toast.error(errMsg(e, "Gagal menyesuaikan tagihan")); } finally { setSaving(false); }
   };

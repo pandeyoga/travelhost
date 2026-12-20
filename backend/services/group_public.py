@@ -156,6 +156,7 @@ async def public_payload(db, g: dict) -> dict:
                    "destination": k.get("destination") or "", "status": k.get("status")} for k in kids],
         "total_amount": s["total_amount"], "paid_amount": s["paid_amount"], "outstanding": s["outstanding"],
         "dp_required": s["dp_required"], "dp_outstanding": s["dp_outstanding"],
+        "retained_cancelled": s.get("retained_cancelled") or 0,  # denda unit batal yang ditahan (uang pelanggan)
         "hold_expires_at": g.get("hold_expires_at") if s["status"] == "hold" else None,
         "payment": flow.get("payment"),
         "can_upload_proof": s["status"] in ("hold", "confirmed", "ongoing") and s["outstanding"] > 0 and not waiting,

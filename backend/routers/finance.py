@@ -377,10 +377,26 @@ async def _adjust_group_child(db, b: dict, amount: int, body, user) -> dict:
                 f"Unit {cur.get('code')} grup {g.get('code')} masih menunggu DP grup — DP dihitung dari total unit; "
                 "sesuaikan tagihan setelah DP grup terkonfirmasi"))
         out = await _apply_adjustment(db, b["id"], amount, body, user, blocked=("cancelled", "pending", "hold"))
-        reissued = await void_group_invoices(db, g, f"Penyesuaian tagihan unit {out.get('code')}: {body.label.strip()}"[:200],
-                                             user=user)
+        reason = f"Penyesuaian tagihan unit {out.get('code')}: {body.label.strip()}"[:200]
+        reissued = await void_group_invoices(db, g, reason, user=user)
+        issued = None
+        if amount > 0:
+            # Biaya tambahan sesudah invoice grup LUNAS: tak ada invoice terbuka yang terbit ulang → terbitkan invoice
+            # grup (draft) utk sisa tagihan, agar setiap rupiah yang ditagih punya dokumen tagihan (dulu: dibayar tanpa
+            # invoice → Rekonsiliasi menampilkan invoice lama "lebih bayar"). Uji E2E 2026-12-20.
+            from services.documents import OPEN_STATUS
+            if not await db.invoices.find_one({"group_id": gid, "scope": "group", "status": {"$in": list(OPEN_STATUS)}}, {"_id": 1}):
+                from types import SimpleNamespace
+                from services.booking_groups import GroupError
+                from services.group_docs import issue_group_invoice
+                try:
+                    issued = (await issue_group_invoice(db, gid, SimpleNamespace(kind="full", due_at=None, notes=reason),
+                                                        user)).get("number")
+                except GroupError:
+                    issued = None  # mis. invoice per unit masih terbuka (INV-G8) — tagih dari sana
     res = safe_doc(out)
     res["group_invoices_voided"] = reissued
+    res["group_invoice_issued"] = issued
     return res
 
 

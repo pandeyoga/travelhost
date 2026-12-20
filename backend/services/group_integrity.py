@@ -102,7 +102,7 @@ SCHEMAS = {
         "properties": {
             "id": {"bsonType": "string", "minLength": 1},
             "group_id": {"bsonType": "string", "minLength": 1},
-            "kind": {"enum": ["receipt", "refund", "reallocation"]},
+            "kind": {"enum": ["receipt", "refund", "reallocation", "reversal"]},  # reversal = pembalik salah catat (L-18)
             "amount": {"bsonType": _INT},
             "state": {"enum": ["planned", "applied", "needs_review"]},
             "method": {"bsonType": "string"},
@@ -123,11 +123,18 @@ SCHEMAS = {
             "idempotency_key": {"bsonType": _STR_OR_NULL, "maxLength": 80},
             "event_at": {"bsonType": _STR_OR_NULL},
             "possible_duplicate": {"bsonType": ["object", "null"]},
+            "titipan_reversed": {"bsonType": _INT, "minimum": 0},
+            "reverses_id": {"bsonType": "string", "minLength": 1},
+            "refund_status": {"enum": ["pending", "paid"]},  # pengembalian titipan: keputusan → ditransfer (L-19)
         },
         # Tanda nominal per jenis: penerimaan > 0, pengembalian < 0, realokasi = 0 (INV-G3/G4).
         "anyOf": [{"properties": {"kind": {"enum": ["receipt"]}, "amount": {"minimum": 1}}},
                   {"properties": {"kind": {"enum": ["refund"]}, "amount": {"maximum": -1}}},
                   {"properties": {"kind": {"enum": ["reallocation"]}, "amount": {"enum": [0]},
+                                  "receipt_no": {"bsonType": "null"}}},
+                  # pembalik: nominal negatif, wajib menunjuk penerimaan asal, tanpa kwitansi sendiri
+                  {"required": ["reverses_id"],
+                   "properties": {"kind": {"enum": ["reversal"]}, "amount": {"maximum": -1},
                                   "receipt_no": {"bsonType": "null"}}}],
     },
     "group_ops": {

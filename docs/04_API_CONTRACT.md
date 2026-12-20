@@ -908,3 +908,21 @@ Berubah:
   `group_invoices_voided[]`). Unit `hold` → 409 (DP grup dihitung dari total unit). Rombongan lama = jalur per unit.
 - **L-29 (sisa):** `POST /api/integrity/run` / `GET /api/integrity/summary` → + `missing_indexes[]` (indeks unik wajib
   yang tidak terpasang; ikut menentukan `ok` & notifikasi `integrity_alert`). `duplicate_numbers` + `subcharters.code`.
+
+### 14.10 Uji end-to-end grup → keuangan (2026-12-20; rinci `docs/audit/perbaikan/e2e.md`)
+
+- `POST /api/booking-groups/{id}/unapplied/refund`: kini **keputusan** pengembalian (`refund_status=pending`; titipan
+  langsung berkurang). 403 bila pemanggil = pencatat penerimaannya (kecuali owner, S-11). Kas keluar saat
+  `POST /api/finance/refunds/{id}/pay` (bukti wajib, pentransfer ≠ pemutus).
+- `GET /api/finance/refunds`: + baris pengembalian titipan grup (`scope="group_titipan"`, `booking_code` = kode grup,
+  `booking_id` null); baris lama `scope="booking"`. `POST /api/finance/refunds/{id}/pay` menerima id keduanya.
+- Refund batal unit grup (`cancel-units` tanpa realokasi) kini `refund_status=pending` → antrean Refund (dulu langsung terkirim).
+- `GET /api/receipts`: baris per unit penerimaan grup TIDAK lagi tampil; + baris penerimaan grup
+  `{id: <group_payment_id>, scope: "group", group_id, group_code, booking_code, customer_name, amount, method, paid_at,
+  receipt_no, receipt_voided_at, reversed}`; baris tunggal + `scope="booking"`, `reversed`.
+- `GET /api/finance/ar`: baris + `group_id`, `group_code` (anak grup mode grup; null selain itu); `due_at` anak grup ikut
+  invoice grup terbuka.
+- Cakupan invoice (status & Rekonsiliasi): refund pembatalan tidak mengurangi cakupan (invoice lunas tetap lunas);
+  pembalik salah catat tetap mengurangi. Pembalik penerimaan grup: invoice grup terbuka yang basi di-void & terbit ulang.
+- Rencana alokasi penerimaan grup: baris `dp` hanya sebesar kekurangan DP; sisa pada unit yang sama baris `settlement`.
+- Notifikasi baru `dp_short_after_reversal` (target manager) saat pembalik meninggalkan booking confirmed/ongoing < DP.

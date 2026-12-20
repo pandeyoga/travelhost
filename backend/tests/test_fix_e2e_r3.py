@@ -215,3 +215,34 @@ def test_receivables_rows_of_group_units_carry_group_and_group_invoice_due(owner
         assert all(i["due_at"] == inv.json()["due_at"] for i in mine), [i["due_at"] for i in mine]
     finally:
         _group_cleanup(db, g["id"])
+
+
+def test_extra_charge_after_paid_group_invoice_gets_its_own_invoice_and_validator_knows_reversal(owner, fleet):  # noqa: F811
+    """Uji E2E: biaya tambahan sesudah invoice grup LUNAS dibayar tanpa invoice → Rekonsiliasi menandai invoice lama
+    'lebih bayar'. Kini penyesuaian menerbitkan invoice grup untuk sisa tagihan. Juga: validator $jsonSchema
+    group_payments (grup2) belum mengenal kind 'reversal' (keuangan2) — bila dinaikkan ke `error`, pembalik ditolak DB."""
+    db, ops = _db(), _login("ops@demo.local")
+    g = _group_create(owner, fleet, n=2, price=1_000_000)
+    try:
+        inv = requests.post(f"{API}/booking-groups/{g['id']}/invoices", headers=ops, json={"kind": "full"}, timeout=30)
+        gp = _group_pay(ops, g["id"], 2_000_000)
+        assert inv.status_code == 200 and gp.status_code == 200
+        kid = db.bookings.find_one({"group_id": g["id"], "group_index": 1})
+        r = requests.post(f"{API}/finance/bookings/{kid['id']}/adjustments", headers=ops, timeout=30,
+                          json={"label": "Jam tambahan", "amount": 150_000})
+        assert r.status_code == 200 and r.json()["group_invoice_issued"], r.text
+        new = db.invoices.find_one({"number": r.json()["group_invoice_issued"]})
+        assert new["amount"] == 150_000 and new["status"] == "draft"
+        assert _group_pay(ops, g["id"], 150_000).status_code == 200
+        rows = {i["invoice_id"]: i for i in requests.get(f"{API}/finance/reconciliation", headers=owner, timeout=60).json()["items"]}
+        assert rows[inv.json()["id"]]["recon_status"] == "lunas" and rows[new["id"]]["recon_status"] == "lunas", \
+            (rows[inv.json()["id"]], rows[new["id"]])
+        rv = requests.post(f"{API}/booking-groups/{g['id']}/payments/{gp.json()['id']}/reverse", headers=owner,
+                           json={"reason": "uji validator"}, timeout=60)
+        assert rv.status_code == 200, rv.text
+        from services.group_integrity import SCHEMAS
+        rev = db.group_payments.find_one({"group_id": g["id"], "kind": "reversal"})
+        assert db.group_payments.count_documents({"_id": rev["_id"], "$jsonSchema": SCHEMAS["group_payments"]}) == 1, \
+            "dokumen pembalik wajib lolos validator group_payments"
+    finally:
+        _group_cleanup(db, g["id"])

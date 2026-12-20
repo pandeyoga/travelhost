@@ -245,8 +245,13 @@ def test_allocation_dp_first_then_earliest_departure():
          "start_datetime": "2030-01-01T00:00:00+00:00", "group_index": 3},
     ]
     lines, left = plan_allocation(1000, kids)
-    got = {ln["booking_id"]: ln["amount"] for ln in lines}
+    got = {}
+    for ln in lines:
+        got[ln["booking_id"]] = got.get(ln["booking_id"], 0) + ln["amount"]
     assert got == {"b": 700, "a": 300} and left == 0
+    # Kwitansi jujur: hanya nominal DP yang berlabel "dp"; sisanya pada unit yang sama = pelunasan.
+    assert [(ln["booking_id"], ln["amount"], ln["type"]) for ln in lines] == [
+        ("b", 300, "dp"), ("b", 400, "settlement"), ("a", 300, "dp")]
     lines, left = plan_allocation(2500, kids)
     assert sum(ln["amount"] for ln in lines) + left == 2500 and left == 500
 

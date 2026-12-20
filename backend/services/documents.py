@@ -344,19 +344,43 @@ def invoice_paid_portion(inv: dict, booking_paid) -> int:
     return max(0, min(money(booking_paid) - before, amount))
 
 
+# Basis CAKUPAN invoice = uang yang PERNAH diterima untuk tagihan itu: Σ baris payments yang berlaku KECUALI
+# refund pembatalan. Refund batal bukan "membatalkan pembayaran" — kewajiban turun karena pembatalan lalu
+# kelebihannya dikembalikan; tagihan yang sudah lunas tetap lunas (dulu: Rekonsiliasi menampilkan invoice lunas
+# booking/unit batal "kurang bayar" sebesar refund — uji E2E 2026-12-20). Pembalik salah catat (`reversal`)
+# TETAP mengurangi basis: uangnya memang tidak pernah ada.
+BASIS_MATCH = {"apply_state": {"$ne": "pending"}, "type": {"$ne": "refund"}}
+
+
+async def _basis_for(db, booking_ids: list) -> int:
+    """Σ `paid_amount` booking (sumber terbayar SSOT, sama dgn sebelumnya) + refund pembatalan dikembalikan."""
+    if not booking_ids:
+        return 0
+    rows = await db.bookings.find({"id": {"$in": list(booking_ids)}}, {"_id": 0, "paid_amount": 1}).to_list(60)
+    refunds = await db.payments.aggregate([
+        {"$match": {"booking_id": {"$in": list(booking_ids)}, "type": "refund", "apply_state": {"$ne": "pending"}}},
+        {"$group": {"_id": None, "t": {"$sum": {"$ifNull": ["$amount", 0]}}}}]).to_list(1)
+    return sum(money(r.get("paid_amount")) for r in rows) - (money(refunds[0]["t"]) if refunds else 0)
+
+
 async def paid_basis(db, inv: dict) -> int:
-    """Basis pembayaran sebuah invoice: terbayar booking-nya; invoice GRUP (scope=group, H-07) = Σ terbayar
-    unit di `booking_ids` (komposisi beku saat terbit). Realokasi antar-unit tak mengubah basis grup."""
+    """Basis pembayaran sebuah invoice (lihat BASIS_MATCH): booking-nya; invoice GRUP (scope=group, H-07) = Σ unit
+    di `booking_ids` (komposisi beku saat terbit). Realokasi antar-unit tak mengubah basis grup."""
     if inv.get("scope") == "group":
-        rows = await db.bookings.find({"id": {"$in": inv.get("booking_ids") or []}},
-                                      {"_id": 0, "paid_amount": 1}).to_list(60)
-        return sum(money(r.get("paid_amount")) for r in rows)
-    bk = await db.bookings.find_one({"id": inv.get("booking_id")}, {"_id": 0, "paid_amount": 1}) or {}
-    return money(bk.get("paid_amount"))
+        return await _basis_for(db, inv.get("booking_ids") or [])
+    return await _basis_for(db, [inv.get("booking_id")] if inv.get("booking_id") else [])
+
+
+async def basis_map(db) -> dict:
+    """Peta booking → basis cakupan invoice (BASIS_MATCH) untuk pemindai massal (rekonsiliasi/sinkron status)."""
+    rows = await db.payments.aggregate([
+        {"$match": BASIS_MATCH},
+        {"$group": {"_id": "$booking_id", "t": {"$sum": {"$ifNull": ["$amount", 0]}}}}]).to_list(None)
+    return {r["_id"]: float(r["t"]) for r in rows}
 
 
 def basis_from_map(inv: dict, paid_by_booking: dict) -> float:
-    """Versi tanpa DB dari paid_basis untuk pemindai massal (rekonsiliasi/sinkron status)."""
+    """Versi tanpa DB dari paid_basis untuk pemindai massal; `paid_by_booking` dari `basis_map`."""
     if inv.get("scope") == "group":
         return sum(float(paid_by_booking.get(b, 0.0) or 0) for b in inv.get("booking_ids") or [])
     return float(paid_by_booking.get(inv.get("booking_id"), 0.0) or 0)

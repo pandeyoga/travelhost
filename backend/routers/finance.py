@@ -179,7 +179,24 @@ async def list_refunds(status: str = Query(default=None), limit: int = Query(def
     for r in rows:
         b = bks.get(r.get("booking_id")) or {}
         r.update({"booking_code": b.get("code"), "customer_name": b.get("customer_name"),
-                  "refund_status": r.get("refund_status") or "paid"})
+                  "refund_status": r.get("refund_status") or "paid", "scope": "booking"})
+    # Pengembalian TITIPAN grup (H-04) ikut antrean yang sama (L-19): keputusan di halaman grup, transfer + bukti di sini.
+    gq = {"kind": "refund", "source": "titipan", "state": "applied"}
+    if status == "pending":
+        gq["refund_status"] = "pending"
+    elif status == "paid":
+        gq["refund_status"] = {"$ne": "pending"}
+    gps = await db.group_payments.find(gq, {"_id": 0, "plan": 0}).sort("paid_at", -1).to_list(limit)
+    gnames = {g["id"]: g for g in await db.booking_groups.find({"id": {"$in": list({p.get("group_id") for p in gps})}},
+                                                               {"_id": 0, "id": 1, "code": 1, "customer_name": 1}).to_list(None)}
+    for p in gps:
+        g = gnames.get(p.get("group_id")) or {}
+        rows.append({**p, "type": "refund", "scope": "group_titipan", "booking_id": None,
+                     "booking_code": g.get("code") or p.get("group_code"), "customer_name": g.get("customer_name"),
+                     "refund_status": p.get("refund_status") or "paid", "note": p.get("note") or "Pengembalian titipan grup"})
+    rows.sort(key=lambda r: str(r.get("paid_at") or ""), reverse=True)
+    rows = rows[:limit]
+    for r in rows:
         if r.get("refund_proof_url"):
             r["refund_proof_url"] = await signed_url(db, r["refund_proof_url"])
     return safe_doc(rows)
@@ -194,7 +211,12 @@ async def pay_refund(payment_id: str, proof: UploadFile = File(...), bank_name: 
     from services import media_lib as ml
     from services import media_store as ms
     db = get_db()
+    is_group = False
     pay = await db.payments.find_one({"id": payment_id, "type": "refund"}, {"_id": 0})
+    if not pay:  # pengembalian titipan grup (group_payments kind=refund source=titipan) — antrean yang sama
+        pay = await db.group_payments.find_one({"id": payment_id, "kind": "refund", "source": "titipan",
+                                                "state": "applied"}, {"_id": 0, "plan": 0})
+        is_group = bool(pay)
     if not pay:
         raise HTTPException(status_code=404, detail="Refund tidak ditemukan")
     if pay.get("refund_status") != "pending":
@@ -216,12 +238,17 @@ async def pay_refund(payment_id: str, proof: UploadFile = File(...), bank_name: 
              "refund_account": {"bank_name": bank_name.strip()[:60], "account_number": account_number.strip()[:40],
                                 "account_name": account_name.strip()[:80]},
              "refund_note": (note or "").strip()[:300]}
-    res = await db.payments.update_one({"id": payment_id, "refund_status": "pending"}, {"$set": patch})
+    if is_group:  # INV-GROUP-01: koleksi grup hanya ditulis modul grup
+        from services.booking_groups import mark_titipan_refund_paid
+        res = await mark_titipan_refund_paid(db, payment_id, patch)
+    else:
+        res = await db.payments.update_one({"id": payment_id, "refund_status": "pending"}, {"$set": patch})
     if not res.modified_count:
         raise HTTPException(status_code=409, detail="Refund sudah diproses pengguna lain — muat ulang")
     await record(db, actor=user, action="pay", entity_type="refund", entity_id=payment_id, after=patch,
-                 summary=f"Transfer refund Rp {abs(money(pay.get('amount'))):,}".replace(",", "."))
-    out = await db.payments.find_one({"id": payment_id}, {"_id": 0})
+                 summary=f"Transfer refund Rp {abs(money(pay.get('amount'))):,}".replace(",", ".")
+                 + (f" (titipan grup {pay.get('group_code')})" if is_group else ""))
+    out = await (db.group_payments if is_group else db.payments).find_one({"id": payment_id}, {"_id": 0, "plan": 0})
     from services.media_lib import signed_url
     out["refund_proof_url"] = await signed_url(db, out["refund_proof_url"])
     return safe_doc(out)

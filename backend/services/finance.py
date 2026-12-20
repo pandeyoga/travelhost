@@ -213,8 +213,17 @@ async def accounts_receivable(db, limit: int = 1000) -> dict:
         d = inv.get("due_at")
         if d and (inv["booking_id"] not in due or str(d) < str(due[inv["booking_id"]])):
             due[inv["booking_id"]] = d
+    # Anak grup multi-unit ditagih lewat invoice GRUP (booking_ids) — jatuh temponya ikut invoice itu (dulu tanggal
+    # berangkat) dan barisnya membawa kode grup agar layar Piutang mengarah ke halaman grup (bukan bayar per unit).
+    async for inv in db.invoices.find({"scope": "group", "booking_ids": {"$in": ids}, "status": {"$in": list(OPEN_STATUS)}},
+                                      {"_id": 0, "booking_ids": 1, "due_at": 1}):
+        d = inv.get("due_at")
+        for bid in inv.get("booking_ids") or []:
+            if d and bid in ids and (bid not in due or str(d) < str(due[bid])):
+                due[bid] = d
     rows = []
     for b in raw:
+        grp_fin = bool(b.get("group_code")) and (b.get("group_finance_mode") or "group") == "group"
         rows.append({
             "kind": "booking", "booking_id": b.get("id"), "code": b.get("code"),
             "customer_name": b.get("customer_name"), "status": b.get("status"),
@@ -222,6 +231,7 @@ async def accounts_receivable(db, limit: int = 1000) -> dict:
             "outstanding": money(b.get("outstanding")), "payment_status": b.get("payment_status"),
             "start_datetime": b.get("start_datetime"),
             "due_at": due.get(b.get("id")) or b.get("start_datetime"),
+            "group_id": b.get("group_id") if grp_fin else None, "group_code": b.get("group_code") if grp_fin else None,
         })
     # Sisa denda pembatalan (booking batal): ditagih lewat invoice denda — dulu tak pernah tampil di piutang.
     fee_invs = await db.invoices.find({"type": "cancellation_fee", "status": {"$in": list(OPEN_STATUS)},

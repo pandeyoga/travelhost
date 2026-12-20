@@ -251,12 +251,34 @@ async def sync_group_invoices(db, gid: str, *, keep_paid: bool = True) -> int:
     return n
 
 
-async def void_group_invoices(db, g: dict, reason: str, *, reissue: bool = True, user=None) -> list:
+def _stale(inv: dict, active: list) -> bool:
+    """Invoice grup BASI: komposisi unit aktif, total unit, atau jadwalnya tidak sama lagi dgn baris invoice
+    (unit dibatalkan, harga/penyesuaian, jadwal ulang) — PDF-nya akan menagih tagihan yang keliru."""
+    if sorted(inv.get("booking_ids") or []) != sorted(k["id"] for k in active):
+        return True
+    lines = {ln.get("booking_id"): ln for ln in inv.get("lines") or []}
+    for k in active:
+        ln = lines.get(k["id"]) or {}
+        if (money(ln.get("subtotal")) != money(k.get("total_amount"))
+                or ln.get("start_datetime") != k.get("start_datetime") or ln.get("end_datetime") != k.get("end_datetime")):
+            return True
+    return False
+
+
+async def void_group_invoices(db, g: dict, reason: str, *, reissue: bool = True, user=None,
+                              only_stale: bool = False) -> list:
     """Komposisi/total grup berubah → invoice grup TERBUKA di-void (nomor lama tetap tersimpan) lalu
-    diterbitkan ulang dengan nomor baru (R5 §3.4). Invoice grup lunas tidak disentuh."""
+    diterbitkan ulang dengan nomor baru (R5 §3.4). Invoice grup lunas tidak disentuh.
+    `only_stale=True` (pembalik penerimaan): hanya invoice yang BASI (`_stale`) — invoice yang masih cocok
+    dibiarkan terbuka (cukup statusnya turun lewat sinkron)."""
     voided = []
+    active = None
+    if only_stale:
+        active = [k for k in await grp._children(db, g["id"]) if k.get("status") != "cancelled"]
     async for inv in db.invoices.find({"group_id": g["id"], "scope": "group",
                                        "status": {"$in": list(docs.OPEN_STATUS)}}, {"_id": 0}):
+        if only_stale and not _stale(inv, active):
+            continue
         res = await db.invoices.update_one({"id": inv["id"], "status": inv.get("status")}, {"$set": {
             "status": "void", "voided_at": now_iso(), "void_reason": reason[:240]}})
         if res.modified_count:

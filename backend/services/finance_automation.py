@@ -13,7 +13,7 @@ Reuse: services.finance (accounts_receivable, EXPENSE_CATEGORIES), services.anal
 from datetime import datetime, timezone
 
 from core_utils import money
-from services.finance import EXPENSE_CATEGORIES, accounts_receivable, cash_payments_match
+from services.finance import CASH_DATE_EXPR, EXPENSE_CATEGORIES, accounts_receivable, cash_payments_match
 from services.analytics import _month_keys, _next_months
 from services.events import emit
 from services.geo import business_month, month_range_wib, wib_month_expr
@@ -35,14 +35,6 @@ def _maint_date(m):
 # Biaya perawatan baru menjadi BIAYA (P&L/cashflow) saat pekerjaannya selesai. Dulu catatan
 # 'scheduled'/'in_progress' (estimasi) ikut dijumlah → laba turun oleh biaya yang belum terjadi.
 _MAINT_REALIZED = {"status": "done"}
-
-
-async def _payments_by_booking(db):
-    rows = await db.payments.aggregate([
-        {"$match": {"apply_state": {"$ne": "pending"}}},  # L-72: baris belum berlaku
-        {"$group": {"_id": "$booking_id", "paid": {"$sum": {"$ifNull": ["$amount", 0]}}}},
-    ]).to_list(None)  # L-21: dulu dipotong 5000 booking → booking ke-5001 dianggap belum bayar
-    return {r["_id"]: float(r["paid"]) for r in rows}
 
 
 # ----------------------------------------------------------------------------- P&L + maintenance
@@ -218,8 +210,8 @@ async def reconciliation(db):
     """Bandingkan tiap invoice vs BAGIAN pembayaran yang dialokasikan kepadanya
     (documents.invoice_paid_portion). Invoice batal (void) tidak direkonsiliasi.
     'lebih' = booking terbayar melebihi rentang invoice terakhirnya (kelebihan bayar nyata)."""
-    from services.documents import basis_from_map, invoice_paid_portion
-    pay = await _payments_by_booking(db)
+    from services.documents import basis_from_map, basis_map, invoice_paid_portion
+    pay = await basis_map(db)  # cakupan invoice: refund pembatalan tidak "membatalkan" invoice lunas
     invoices = await db.invoices.find({"status": {"$ne": "void"}}, {"_id": 0}).to_list(None)  # L-21: tanpa potong
     bookings = await db.bookings.find({"id": {"$in": list({i.get("booking_id") for i in invoices})}},
                                       {"_id": 0, "id": 1, "code": 1, "customer_name": 1}).to_list(None)
@@ -261,8 +253,8 @@ async def reconciliation(db):
 async def sync_invoice_statuses(db):
     """Update invoices.status mengikuti pembayaran (paid/partial/sent|draft) + buku alokasi (L-32)."""
     from core_utils import now_iso
-    from services.documents import basis_from_map, invoice_paid_portion, invoice_status_for, record_allocation
-    pay = await _payments_by_booking(db)
+    from services.documents import basis_from_map, basis_map, invoice_paid_portion, invoice_status_for, record_allocation
+    pay = await basis_map(db)
     # Invoice batal TIDAK disentuh (dulu sinkron menghidupkan 'void' jadi 'sent'/'paid').
     invoices = await db.invoices.find({"status": {"$ne": "void"}},
                                       {"_id": 0, "id": 1, "amount": 1, "booking_id": 1, "status": 1,
@@ -334,10 +326,12 @@ async def cashflow(db, months_back=6, horizon=3):
     # pengembalian titipan = kas KELUAR pada bulan refund. Σ kas grup = Σ group_payments.
     # L-18: pembalik penerimaan salah catat → titipan yang dibalik MENGURANGI kas masuk pada bulan pembalik
     # (penerimaan asal tetap menghitungnya di bulannya: `titipan_reversed`), sejajar baris unit pembaliknya.
+    # Pengembalian titipan = kas keluar saat DITRANSFER (`refund_paid_at`, L-19); yang masih `pending` belum kas.
     tit_rows = await db.group_payments.aggregate([
-        {"$match": {"$or": [{"kind": "receipt"}, {"kind": "refund", "source": "titipan", "state": "applied"},
+        {"$match": {"$or": [{"kind": "receipt"},
+                            {"kind": "refund", "source": "titipan", "state": "applied", "refund_status": {"$ne": "pending"}},
                             {"kind": "reversal", "state": "applied"}]}},
-        {"$group": {"_id": {"m": wib_month_expr({"$ifNull": ["$paid_at", ""]}), "kind": "$kind"},
+        {"$group": {"_id": {"m": wib_month_expr(CASH_DATE_EXPR), "kind": "$kind"},
                     "t": {"$sum": {"$switch": {"branches": [
                         {"case": {"$eq": ["$kind", "receipt"]},
                          "then": {"$add": [{"$ifNull": ["$unapplied_amount", 0]}, {"$ifNull": ["$titipan_refunded", 0]},
@@ -440,6 +434,12 @@ async def cashflow(db, months_back=6, horizon=3):
     pending_refunds = await db.payments.aggregate([
         {"$match": {"type": "refund", "refund_status": "pending"}},
         {"$group": {"_id": None, "t": {"$sum": "$amount"}, "n": {"$sum": 1}}}]).to_list(1)
+    tit_pending = await db.group_payments.aggregate([
+        {"$match": {"kind": "refund", "source": "titipan", "state": "applied", "refund_status": "pending"}},
+        {"$group": {"_id": None, "t": {"$sum": "$amount"}, "n": {"$sum": 1}}}]).to_list(1)
+    if tit_pending:
+        base = pending_refunds[0] if pending_refunds else {"t": 0, "n": 0}
+        pending_refunds = [{"t": base["t"] + tit_pending[0]["t"], "n": base["n"] + tit_pending[0]["n"]}]
     return {"months": rows, "projection": projection, "window": window,
             "ending_balance": balance, "opening_balance": opening,
             "balance_basis": "opening_balance" if opening else "cumulative_net",

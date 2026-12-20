@@ -402,8 +402,11 @@ async def list_receipts(booking_id: str = Query(default=None), only_issued: bool
                         limit: int = Query(default=300, le=1000), user=Depends(FIN)):
     """Daftar pembayaran + status kwitansinya (receipt_no terisi = sudah terbit)."""
     db = get_db()
-    # refund/pembalik/realokasi grup & potongan PPh 23 (non-kas) bukan penerimaan → tak berkwitansi
-    q = {"amount": {"$gt": 0}, "cash_effect": {"$nin": [False, "none", "out"]}, "apply_state": {"$ne": "pending"}}
+    # refund/pembalik/realokasi grup & potongan PPh 23 (non-kas) bukan penerimaan → tak berkwitansi.
+    # Baris per unit dari penerimaan GRUP tidak berkwitansi sendiri (H-06: satu transfer = satu kwitansi grup)
+    # → diganti baris penerimaan grup di bawah (dulu tampil per unit dgn tombol Terbitkan yang selalu 409).
+    q = {"amount": {"$gt": 0}, "cash_effect": {"$nin": [False, "none", "out"]}, "apply_state": {"$ne": "pending"},
+         "group_payment_id": {"$in": [None, ""]}}
     if booking_id:
         q["booking_id"] = booking_id
     if only_issued:
@@ -413,8 +416,28 @@ async def list_receipts(booking_id: str = Query(default=None), only_issued: bool
                                                          {"_id": 0, "id": 1, "code": 1, "customer_name": 1, "vehicle_name": 1}).to_list(limit)}
     for r in rows:
         b = codes.get(r.get("booking_id")) or {}
-        r.update({"booking_code": b.get("code"), "customer_name": b.get("customer_name"), "vehicle_name": b.get("vehicle_name")})
-    return safe_doc(rows)
+        r.update({"booking_code": b.get("code"), "customer_name": b.get("customer_name"), "vehicle_name": b.get("vehicle_name"),
+                  "scope": "booking", "reversed": bool(r.get("reversed_by"))})
+    gq = {"kind": "receipt", "state": "applied", "amount": {"$gt": 0}}
+    if booking_id:
+        bk = await db.bookings.find_one({"id": booking_id}, {"_id": 0, "group_id": 1}) or {}
+        gq["group_id"] = bk.get("group_id") or "__none__"
+    if only_issued:
+        gq["receipt_no"] = {"$exists": True, "$ne": None}
+    gps = await db.group_payments.find(gq, {"_id": 0, "plan": 0}).sort("paid_at", -1).to_list(limit)
+    groups = {g["id"]: g for g in await db.booking_groups.find(
+        {"id": {"$in": list({p.get("group_id") for p in gps})}},
+        {"_id": 0, "id": 1, "code": 1, "customer_name": 1, "unit_count": 1}).to_list(limit)}
+    for p in gps:
+        g = groups.get(p.get("group_id")) or {}
+        rows.append({"id": p["id"], "scope": "group", "group_id": p.get("group_id"), "group_code": g.get("code") or p.get("group_code"),
+                     "booking_id": None, "booking_code": g.get("code") or p.get("group_code"),
+                     "customer_name": g.get("customer_name"), "vehicle_name": f"{g.get('unit_count') or '?'} unit (grup)",
+                     "amount": p.get("amount"), "type": "group_receipt", "method": p.get("method"), "paid_at": p.get("paid_at"),
+                     "recorded_by": p.get("recorded_by"), "receipt_no": p.get("receipt_no"),
+                     "receipt_voided_at": p.get("receipt_voided_at"), "reversed": bool(p.get("reversed_by_id"))})
+    rows.sort(key=lambda r: str(r.get("paid_at") or ""), reverse=True)
+    return safe_doc(rows[:limit])
 
 
 async def _issue_receipt(db, pay: dict, user) -> dict:

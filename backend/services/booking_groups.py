@@ -548,29 +548,30 @@ def plan_allocation(amount: int, children: list, start_line: int = 1) -> tuple:
     Tanpa pembulatan: Σ baris + sisa == amount. Return (lines, unplaced) — sisa = calon titipan (H-04)."""
     order = [c for c in _order(children) if c.get("status") in RECEIVING]
     left = money(amount)
-    alloc = {c["id"]: 0 for c in order}
+    dp_part = {c["id"]: 0 for c in order}  # bagian yang benar-benar menutup DP
+    rest = {c["id"]: 0 for c in order}     # sisa → pelunasan (dulu ikut berlabel "DP" bila unit masih hold)
     for c in order:  # 1) DP dulu
         if c.get("status") != "hold" or left <= 0:
             continue
         cap = max(money(c.get("total_amount")) - money(c.get("paid_amount")), 0)
         need = max(_dp_of(c) - money(c.get("paid_amount")), 0)
         a = min(need, left, cap)
-        alloc[c["id"]] += a
+        dp_part[c["id"]] += a
         left -= a
     for c in order:  # 2) sisa: jatuh tempo terdekat dulu
         if left <= 0:
             break
-        cap = max(money(c.get("total_amount")) - money(c.get("paid_amount")) - alloc[c["id"]], 0)
+        cap = max(money(c.get("total_amount")) - money(c.get("paid_amount")) - dp_part[c["id"]] - rest[c["id"]], 0)
         a = min(cap, left)
-        alloc[c["id"]] += a
+        rest[c["id"]] += a
         left -= a
     lines, no = [], start_line - 1
-    for c in order:
-        if alloc[c["id"]] > 0:
-            no += 1
-            lines.append({"line_no": no, "booking_id": c["id"], "code": c.get("code"),
-                          "vehicle_name": c.get("vehicle_name"), "amount": alloc[c["id"]],
-                          "type": "dp" if c.get("status") == "hold" else "settlement"})
+    for c in order:  # satu baris per bagian: kwitansi menulis "DP" hanya utk nominal DP, sisanya "Pelunasan"
+        for amt, typ in ((dp_part[c["id"]], "dp"), (rest[c["id"]], "settlement")):
+            if amt > 0:
+                no += 1
+                lines.append({"line_no": no, "booking_id": c["id"], "code": c.get("code"),
+                              "vehicle_name": c.get("vehicle_name"), "amount": amt, "type": typ})
     return lines, left
 
 
@@ -863,6 +864,9 @@ async def refund_unapplied(db, gid: str, body, user) -> dict:
         ref = {"id": new_id("gpy"), "group_id": gid, "group_code": g.get("code"), "kind": "refund",
                "source": "titipan", "source_id": gp["id"], "amount": -amount, "method": method,
                "note": (getattr(body, "note", "") or "")[:400], "state": "planned", "plan": [],
+               # L-19 (sama dgn refund batal): ini KEPUTUSAN pengembalian — titipan langsung berkurang, tetapi kas
+               # keluar baru saat ditandai ditransfer + bukti di menu Refund (pentransfer ≠ pemutus, S-11).
+               "refund_status": "pending",
                "idempotency_key": key, "recorded_by": (user or {}).get("id"), "paid_at": ts,
                "business_date": wib_date(ts), "recorded_at": ts, "created_at": ts, "event_at": ts}
         try:
@@ -873,6 +877,13 @@ async def refund_unapplied(db, gid: str, body, user) -> dict:
         await record(db, actor=user, action="refund", entity_type="group_payment", entity_id=ref["id"],
                      summary=f"Kembalikan titipan grup {g.get('code')} {rp(amount)} ({method})")
     return await group_detail(db, gid)
+
+
+async def mark_titipan_refund_paid(db, refund_id: str, patch: dict):
+    """L-19: pengembalian titipan yang diputuskan (`refund_status=pending`) → DITRANSFER (+bukti). Dipanggil dari
+    POST /finance/refunds/{id}/pay (antrean refund bersama); CAS pada `pending` (dua klik = satu transfer)."""
+    return await db.group_payments.update_one(
+        {"id": refund_id, "kind": "refund", "source": "titipan", "refund_status": "pending"}, {"$set": patch})
 
 
 async def _finish_titipan_refund(db, ref: dict) -> None:
@@ -979,6 +990,12 @@ async def _finish_group_reversal(db, g: dict, rev: dict, user) -> None:
     await db.group_payments.update_one({"id": rev["id"], "state": "planned"},
                                        {"$set": {"state": "applied", "applied_at": now_iso()}})
     await sync_group_invoices(db, g["id"], keep_paid=False)  # uangnya memang tidak pernah ada
+    # Invoice yang terbuka lagi karena pembalik tetapi sudah BASI (unit batal/jadwal ulang/penyesuaian sesudah
+    # terbit) di-void & diterbitkan ulang utk sisa tagihan unit aktif — dulu invoice lama hidup lagi dgn unit
+    # batal & tanggal lama di PDF-nya (siap dikirim WA ke pelanggan). Uji E2E UI 2026-12-20.
+    from services.group_docs import void_group_invoices
+    await void_group_invoices(db, g, f"Pembalik penerimaan: {rev.get('reason') or ''}"[:200], user=user,
+                              only_stale=True)
     from services.payments_core import alert_dp_short_after_reversal
     kids = [{**k, "dp_amount": _dp_of(k)} for k in await _children(db, g["id"])]
     await alert_dp_short_after_reversal(db, kids, ref_type="booking_group", ref_id=g["id"], label=f"grup {g.get('code')}")

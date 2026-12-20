@@ -97,3 +97,121 @@ def test_reversing_dp_alerts_ops_when_confirmed_booking_is_left_without_dp(owner
         db.payments.delete_many({"booking_id": bid})
         db.invoices.delete_many({"booking_id": bid})
         db.bookings.delete_one({"id": bid})
+
+
+# ------------------------------------------------------------ uji E2E UI (putaran 2): keuangan grup & tunggal
+def _recon_row(owner, invoice_id):  # noqa: F811
+    r = requests.get(f"{API}/finance/reconciliation", headers=owner, timeout=60)
+    assert r.status_code == 200, r.text
+    return next((i for i in r.json()["items"] if i["invoice_id"] == invoice_id), None)
+
+
+def test_paid_invoice_stays_settled_in_reconciliation_after_cancellation_refund(owner, fleet):  # noqa: F811
+    """Dulu: invoice LUNAS, lalu booking/unit dibatalkan + refund → Rekonsiliasi menampilkan invoice itu 'kurang bayar'
+    sebesar refund (refund pembatalan dianggap membatalkan pembayaran)."""
+    db, ops = _db(), _login("ops@demo.local")
+    tag = uuid.uuid4().hex[:8]
+    bid = f"bk_e3r_{tag}"
+    db.bookings.insert_one({"id": bid, "code": f"E3R-{tag}", "status": "confirmed", "customer_name": "Uji E2E",
+                            "start_datetime": "2031-07-01T01:00:00+00:00", "end_datetime": "2031-07-02T01:00:00+00:00",
+                            "total_amount": 1_000_000, "paid_amount": 0, "payment_status": "belum_bayar"})
+    try:
+        inv = requests.post(f"{API}/invoices", headers=owner, json={"booking_id": bid, "kind": "full"}, timeout=30)
+        assert inv.status_code == 200, inv.text
+        assert requests.post(f"{API}/payments", headers=owner, timeout=30,
+                             json={"booking_id": bid, "amount": 1_000_000, "type": "settlement"}).status_code == 200
+        c = requests.post(f"{API}/bookings/{bid}/cancel", headers=owner, timeout=30,
+                          json={"reason": "uji", "cancellation_fee": 200_000, "refund_amount": 800_000})
+        assert c.status_code == 200, c.text
+        row = _recon_row(owner, inv.json()["id"])
+        assert row and row["recon_status"] == "lunas" and row["diff"] == 0, row
+    finally:
+        db.payments.delete_many({"booking_id": bid})
+        db.invoices.delete_many({"booking_id": bid})
+        db.bookings.delete_one({"id": bid})
+    g = _group_create(owner, fleet, n=3, price=1_000_000)
+    try:
+        inv = requests.post(f"{API}/booking-groups/{g['id']}/invoices", headers=ops, json={"kind": "full"}, timeout=30)
+        assert inv.status_code == 200, inv.text
+        r1 = _group_pay(ops, g["id"], 1_000_000)
+        assert r1.status_code == 200 and _group_pay(ops, g["id"], 2_000_000).status_code == 200
+        assert db.invoices.find_one({"id": inv.json()["id"]})["status"] == "paid"
+        kid = db.bookings.find_one({"group_id": g["id"], "group_index": 3})
+        c = requests.post(f"{API}/booking-groups/{g['id']}/cancel-units", headers=ops, timeout=60, json={
+            "booking_ids": [kid["id"]], "fees": [{"booking_id": kid["id"], "fee": 100_000}], "reallocate": False,
+            "reason": "kurangi unit", "idempotency_key": str(uuid.uuid4())})
+        assert c.status_code == 200, c.text
+        row = _recon_row(owner, inv.json()["id"])
+        assert row and row["recon_status"] == "lunas" and row["diff"] == 0, row
+        # Pembalik penerimaan sesudah komposisi berubah: invoice lama yang BASI tidak hidup lagi — di-void & terbit
+        # ulang untuk sisa tagihan unit AKTIF (dulu PDF lama dgn unit batal kembali 'Dibayar sebagian').
+        rv = requests.post(f"{API}/booking-groups/{g['id']}/payments/{r1.json()['id']}/reverse", headers=owner,
+                           json={"reason": "transfer salah grup"}, timeout=60)
+        assert rv.status_code == 200, rv.text
+        old = db.invoices.find_one({"id": inv.json()["id"]})
+        new = db.invoices.find_one({"group_id": g["id"], "scope": "group", "status": {"$in": ["draft", "sent", "partial"]}})
+        assert old["status"] == "void", old["status"]
+        assert new and kid["id"] not in new["booking_ids"] and new["amount"] == rv.json()["summary"]["outstanding"] > 0, new
+    finally:
+        _group_cleanup(db, g["id"])
+
+
+def test_receipts_register_lists_group_receipts_not_unit_lines(owner, fleet):  # noqa: F811
+    db, ops = _db(), _login("ops@demo.local")
+    g = _group_create(owner, fleet, n=2, price=1_000_000)
+    try:
+        gp = _group_pay(ops, g["id"], 2_000_000).json()
+        rc = requests.post(f"{API}/booking-groups/{g['id']}/payments/{gp['id']}/receipt", headers=ops, timeout=30)
+        assert rc.status_code == 200, rc.text
+        rows = requests.get(f"{API}/receipts", headers=owner, timeout=30).json()
+        unit_ids = {p["id"] for p in db.payments.find({"group_payment_id": gp["id"]}, {"id": 1})}
+        assert not unit_ids & {r["id"] for r in rows}, "baris per unit grup tidak boleh tampil sebagai kwitansi sendiri"
+        mine = [r for r in rows if r["id"] == gp["id"]]
+        assert len(mine) == 1 and mine[0]["scope"] == "group" and mine[0]["receipt_no"] == rc.json()["receipt_no"] \
+            and mine[0]["group_code"] == g["code"], mine
+    finally:
+        _group_cleanup(db, g["id"])
+
+
+def test_titipan_refund_goes_through_refund_queue_and_counts_as_cash_only_when_transferred(owner, fleet):  # noqa: F811
+    db, ops = _db(), _login("ops@demo.local")
+    g = _group_create(owner, fleet, n=2, price=1_000_000)
+    try:
+        gp = _group_pay(ops, g["id"], 2_250_000, accept_unapplied=True).json()
+
+        def cash_out():
+            cf = requests.get(f"{API}/finance/cashflow", headers=owner, timeout=60).json()
+            return sum(m["cash_out"] for m in cf["months"]), cf["pending_refunds"]
+        out0, pend0 = cash_out()
+        r = requests.post(f"{API}/booking-groups/{g['id']}/unapplied/refund", headers=owner, timeout=30, json={
+            "group_payment_id": gp["id"], "method": "transfer", "note": "kembalikan", "idempotency_key": str(uuid.uuid4())})
+        assert r.status_code == 200 and r.json()["summary"]["unapplied_amount"] == 0, r.text
+        ref = db.group_payments.find_one({"group_id": g["id"], "kind": "refund"}, {"_id": 0})
+        assert ref["refund_status"] == "pending"
+        out1, pend1 = cash_out()
+        assert out1 == out0 and pend1["amount"] - pend0["amount"] == 250_000, (out0, out1, pend0, pend1)
+        queue = requests.get(f"{API}/finance/refunds?status=pending", headers=owner, timeout=30).json()
+        row = next((x for x in queue if x["id"] == ref["id"]), None)
+        assert row and row["scope"] == "group_titipan" and row["booking_code"] == g["code"], queue[:3]
+        done = requests.post(f"{API}/finance/refunds/{ref['id']}/pay", headers=ops, timeout=30,
+                             files={"proof": ("b.png", PNG, "image/png")}, data={"bank_name": "BCA"})
+        assert done.status_code == 200 and done.json()["refund_status"] == "paid", done.text  # pemutus = owner
+        out2, _ = cash_out()
+        assert out2 - out1 == 250_000, (out1, out2)
+    finally:
+        _group_cleanup(db, g["id"])
+
+
+def test_receivables_rows_of_group_units_carry_group_and_group_invoice_due(owner, fleet):  # noqa: F811
+    db, ops = _db(), _login("ops@demo.local")
+    g = _group_create(owner, fleet, n=2, price=1_000_000)
+    try:
+        inv = requests.post(f"{API}/booking-groups/{g['id']}/invoices", headers=ops, timeout=30,
+                            json={"kind": "full", "due_at": "2031-02-01T10:00:00+07:00"})
+        assert inv.status_code == 200, inv.text
+        ar = requests.get(f"{API}/finance/ar", headers=owner, timeout=60).json()
+        mine = [i for i in ar["items"] if i["booking_id"] in {b["id"] for b in db.bookings.find({"group_id": g["id"]})}]
+        assert len(mine) == 2 and all(i["group_code"] == g["code"] and i["group_id"] == g["id"] for i in mine), mine
+        assert all(i["due_at"] == inv.json()["due_at"] for i in mine), [i["due_at"] for i in mine]
+    finally:
+        _group_cleanup(db, g["id"])

@@ -56,3 +56,20 @@ akan MERAH palsu di produksi begitu ada grup).
 - **Nominal booking untuk sopir**: sopir melihat total & terbayar booking MILIKNYA di daftar Booking (sebelum fitur grup).
   Tetap (mis. sopir menagih sisa di lokasi) atau disembunyikan?
 - Kredit pelanggan dari lebih bayar (booking tunggal) masih API-saja dan pengembaliannya kas keluar seketika (dengan SoD).
+
+## Pra-deploy: hasil kueri produksi (baca-saja, 2026-12-21)
+
+`docs/audit/produksi/kueri-dampak.py` versi `2026-12-16b` dijalankan pemilik di VPS (66 booking):
+- **IDX-RINGKAS = 0** — ke-73 indeks unik baru siap dibuat tanpa perapian manual. Tidak ada selisih terbayar vs Σ
+  pembayaran, lebih bayar, nomor kembar, uang pecahan, telepon kembar, atau tanggal tanpa zona.
+- **6 invoice non-denda masih terbuka pada booking batal (Rp 16.750.000)** — sesudah update pemindai lewat tempo tidak
+  lagi menagihnya, tetapi pemantau integritas akan menandainya (`open_invoice_cancelled`). Perapian: batalkan (void)
+  keenam invoice dari Keuangan › Invoice (beraudit). Tidak ada booking batal yang menahan uang.
+- **1 sub-charter aktif pada booking batal (Rp 2.500.000)** — tinjau manual di menu Mitra: batalkan bila unit mitra
+  tidak jadi dipakai, atau pertahankan bila ada biaya pembatalan mitra.
+- **418 notifikasi bertarget** yang dulu terlihat semua peran — sudah tertutup di kode (tidak perlu perapian data).
+- **Otomasi: hanya 4 rule terpasang (E-20)** — update memasang sisanya AKTIF saat start. Ditemukan: rule promo
+  "Winback pelanggan berisiko" (dipicu pemindai RFM ±8 detik sesudah boot) mengirim ke SEMUA pelanggan at-risk
+  tanpa cek persetujuan pemasaran. **DIPERBAIKI**: event pemasaran (`customer.at_risk`) hanya mengirim WA ke pelanggan
+  ber-`marketing_consent` (`services/automation.MARKETING_EVENTS`; tes `test_fix_consent_r4.py`). WA layanan
+  (konfirmasi, DP, tagihan, pengingat H-1) tetap jalan — pelanggan akan mulai menerimanya sesudah update.

@@ -187,10 +187,29 @@ async def _do_enroll_sequence(db, params, payload, rule):
             "detail": seq.get("name") if enr else "sudah aktif"}
 
 
+# Event PEMASARAN (bukan layanan/transaksi): WA ke pelanggan hanya bila ada persetujuan pemasaran tercatat
+# (`customers.marketing_consent`) — SAMA dgn broadcast/kampanye (services/audiences.py, S-14). Dulu rule
+# "Winback pelanggan berisiko" mengirim promo ke SEMUA pelanggan at-risk tanpa cek izin (UU PDP); rule itu
+# ikut terpasang otomatis saat instalasi lama diperbarui (E-20). WA layanan (konfirmasi, DP, tagihan) tak terpengaruh.
+MARKETING_EVENTS = {"customer.at_risk"}
+
+
+async def _marketing_consent(db, payload) -> bool:
+    cid = (payload or {}).get("customer_id")
+    if not cid:
+        return False
+    c = await db.customers.find_one({"id": cid}, {"_id": 0, "marketing_consent": 1})
+    return bool((c or {}).get("marketing_consent"))
+
+
 async def _execute_action(db, action, payload, rule, event, damp=None):
     t = (action.get("type") or "").lower()
     params = action.get("params") or {}
     if t == "send_wa":
+        if ((event or {}).get("type") in MARKETING_EVENTS and not params.get("to")
+                and not await _marketing_consent(db, payload)):
+            return {"type": "send_wa", "status": "skipped",
+                    "detail": "dilewati: pelanggan belum memberi persetujuan pemasaran (WA promo)"}
         if damp and not params.get("to"):
             # H-12/K-21: WA PELANGGAN per unit milik anak grup diredam — pelanggan menerima SATU WA per grup
             # (event tingkat grup membawa `group_id`). WA ke nomor tetap (`to`, mis. sopir/internal) tetap jalan.

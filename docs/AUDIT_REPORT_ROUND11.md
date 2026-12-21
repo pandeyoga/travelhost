@@ -167,7 +167,7 @@ Kolom: `fconf`=panggil `find_conflicts` · `fdrv`=`find_driver_conflicts` · `fm
 | BUG-D | armada tak dibebaskan saat completed | **TIDAK TERBUKTI** (vehicle available) |
 | BUG-E | payout periode tumpang-tindih | **TIDAK TERBUKTI** (ditolak 400) |
 | BUG-F | double-assign driver | **TIDAK TERBUKTI** (ditolak 400) |
-| BUG-G | race overpayment | **TIDAK TERBUKTI** (serialize; Σ=800k ≤ limit) |
+| BUG-G | race overpayment | **TIDAK TERBUKTI** (guard atomik RC-01; Σ=800k ≤ limit — *koreksi 2026-12-16: bukan karena serialisasi*) |
 
 > Konsisten dengan gate `verify_state_machine` (RC-02/03/04/05), `verify_concurrency` (RC-01), `verify_cross_entity` (RC-06/07) yang HIJAU. Guard inti kokoh; risiko race yang tersisa ada di **path non-inti** yang dipetakan §4A.
 
@@ -327,7 +327,7 @@ Environment ini **memiliki jaringan keluar** (berbeda dgn asumsi sandbox saat Pu
 
 ### F. Confidence — diperbarui (jujur): **~88% → ~93%**
 - **Naik** karena: 2 kelas akar-masalah kini **DITUTUP & diverifikasi** (bukan sekadar dipetakan); O-1 RBAC ditutup lintas 3 peran; integrasi geocode/OSRM terbukti **LIVE**; gate tetap hijau.
-- **Belum 100%** (jujur): (a) **real WhatsApp send** belum diuji (butuh kredensial Meta dari Owner); (b) verifikasi race memakai uji sekuensial + gate + paritas-pola dgn `create_booking` (uvicorn single-worker), belum uji beban konkuren tinggi; (c) sebagian cabang defensif ROI-rendah masih belum tercakup. Untuk mencapai ~95%+: sediakan kredensial WhatsApp untuk uji kirim nyata + uji beban konkuren pada write-path.
+- **Belum 100%** (jujur): (a) **real WhatsApp send** belum diuji (butuh kredensial Meta dari Owner); (b) verifikasi race memakai uji sekuensial + gate + paritas-pola dgn `create_booking` (uvicorn single-worker), belum uji beban konkuren tinggi *(koreksi 2026-12-16, audit L-78: "single-worker" TIDAK berarti request ter-serialize — asyncio menyelang request di tiap `await`; uji paralel nyata kini ada di `scripts/verify_concurrency.py`)*; (c) sebagian cabang defensif ROI-rendah masih belum tercakup. Untuk mencapai ~95%+: sediakan kredensial WhatsApp untuk uji kirim nyata + uji beban konkuren pada write-path.
 
 ---
 

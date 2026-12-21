@@ -181,7 +181,7 @@ async def list_audiences(user=Depends(READ)):
 async def preview_audience(body: dict = Body(default={}), user=Depends(READ)):
     """Hitung berapa kontak yang layak dikirim & berapa tersaring karena tanpa izin."""
     db = get_db()
-    segment = await db.segments.find_one({"id": (body or {}).get("segment_id")}, {"_id": 0})
+    segment = await db.segments.find_one({"id": str((body or {}).get("segment_id") or "")}, {"_id": 0})  # R3-07
     if not segment:
         raise HTTPException(status_code=404, detail="Segmen tidak ditemukan")
     try:
@@ -203,7 +203,7 @@ async def sync_audience(body: dict = Body(default={}), user=Depends(WRITE)):
     provider = payload.get("provider")
     if provider not in ("meta", "google"):
         raise HTTPException(status_code=400, detail="Provider harus 'meta' atau 'google'.")
-    segment = await db.segments.find_one({"id": payload.get("segment_id")}, {"_id": 0})
+    segment = await db.segments.find_one({"id": str(payload.get("segment_id") or "")}, {"_id": 0})  # R3-07
     if not segment:
         raise HTTPException(status_code=404, detail="Segmen tidak ditemukan")
     meta_client, google_client, _ = await integ.clients(db)

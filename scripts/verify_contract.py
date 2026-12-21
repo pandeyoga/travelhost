@@ -46,6 +46,8 @@ CANONICAL_COLLECTIONS = {
     # CMS-CW3 (CMS-10/11/12) — riwayat versi, tempat sampah, pengalihan URL. Lihat §8.
     "content_versions", "content_trash", "content_redirects",
     "login_failures",  # anti brute-force login (TTL), bukan data domain
+    # Audit 2026-12-16 (infra): migrasi berversi (L-79) & hasil pemantauan integritas uang (L-80)
+    "schema_migrations", "integrity_runs",
 }
 
 DANGEROUS_ALIASES = {

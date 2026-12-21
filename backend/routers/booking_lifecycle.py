@@ -12,6 +12,7 @@ Dipisah dari routers/bookings.py (batas ukuran berkas). Aturan 2026-10-28 (audit
   SSOT booking_search.repriced_fields). Dulu harga & rincian tetap milik unit lama.
 - Tolak: alasan tersimpan, kuota promo kembali; ditolak bila ada pembayaran / bukti DP pending.
 """
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -25,11 +26,12 @@ from schemas_booking import RejectBooking
 from services import booking_flow as bf
 from services import booking_search as bs
 from services.audit import record
-from services.availability import (find_conflicts, find_driver_conflicts,
+from services.availability import (assert_vehicle_bookable, driver_lock, find_conflicts, find_driver_conflicts,
                                    find_maintenance_conflicts, vehicle_lock)
 from services.events import emit
-from services.finance import derive_payment_status, recompute_booking_payment
-from services.geo import parse_iso
+from services.finance import derive_payment_status, refresh_payment_status
+from services.geo import parse_input_dt, parse_iso
+from services.ops_integrity import actor_fields, cancel_fields
 
 router = APIRouter(prefix="/api", tags=["booking-lifecycle"])
 MANAGER = require_role("owner", "ops_admin")
@@ -58,6 +60,7 @@ async def approve_booking(booking_id: str, body: BookingApprove, user=Depends(MA
     vehicle = await db.vehicles.find_one({"id": body.vehicle_id}, {"_id": 0})
     if not vehicle:
         raise HTTPException(status_code=400, detail="Armada tidak ditemukan")
+    assert_vehicle_bookable(vehicle)  # R2-06
     driver = None
     if body.driver_id:
         driver = await db.drivers.find_one({"id": body.driver_id}, {"_id": 0})
@@ -79,9 +82,15 @@ async def approve_booking(booking_id: str, body: BookingApprove, user=Depends(MA
         price, drop_promo = await bs.repriced_fields(db, booking, vehicle)
         if not price:
             raise HTTPException(status_code=400, detail="Harga otomatis tidak tersedia untuk unit/rute ini — isi harga manual")
-    price["payment_status"] = derive_payment_status(money(booking.get("paid_amount")), price["total_amount"])
-    # RC-16 (anti-TOCTOU): re-cek + set confirmed harus serial per armada.
-    async with vehicle_lock(db, body.vehicle_id):
+    paid = money(booking.get("paid_amount"))
+    if price["total_amount"] < paid:  # R2-03: jaga paid ≤ total (sama dgn reschedule)
+        raise HTTPException(status_code=400, detail=(
+            f"Total baru Rp {price['total_amount']:,} di bawah yang sudah dibayar Rp {paid:,} — "
+            "naikkan harga atau batalkan dengan refund").replace(",", "."))
+    price["payment_status"] = derive_payment_status(paid, price["total_amount"])
+    # RC-16 (anti-TOCTOU): re-cek + set confirmed harus serial per armada; L-39: + per sopir (armada → sopir).
+    async with vehicle_lock(db, body.vehicle_id), \
+            (driver_lock(db, body.driver_id) if body.driver_id else nullcontext()):
         conflicts = await find_conflicts(db, body.vehicle_id, start_iso, end_iso, exclude_id=booking_id)
         if conflicts:
             codes = ", ".join(c.get("code", c.get("id")) for c in conflicts)
@@ -97,10 +106,12 @@ async def approve_booking(booking_id: str, body: BookingApprove, user=Depends(MA
                                     detail=f"Driver bentrok dengan booking aktif: {dconf[0].get('code')}")
         updates = {"vehicle_id": vehicle["id"], "vehicle_name": vehicle.get("name"),
                    "requested_vehicle_type": vehicle.get("type"), "status": "confirmed",
-                   "approved_at": now_iso(), "approved_by": user.get("email") or user.get("id"), **price}
+                   "approved_at": now_iso(), **actor_fields(user, "approved"), **price}  # L-68: aktor = user id
         if driver:
             updates.update({"driver_id": driver["id"], "driver_name": driver.get("name")})
-        won = await db.bookings.update_one({"id": booking_id, "status": "pending"}, {"$set": updates})
+        # R2-03: CAS juga pada paid_amount — bayar ∥ approve dulu membuat terbayar > total baru.
+        won = await db.bookings.update_one({"id": booking_id, "status": "pending",
+                                            "paid_amount": booking.get("paid_amount")}, {"$set": updates})
         if not won.matched_count:
             raise HTTPException(status_code=409, detail="Status permintaan sudah berubah — muat ulang")
     if drop_promo:
@@ -130,15 +141,17 @@ async def reject_booking(booking_id: str, body: Optional[RejectBooking] = None, 
                             "verifikasi atau tolak buktinya dulu")
     reason = ((body.reason if body else "") or "").strip()
     won = await db.bookings.find_one_and_update(
-        {"id": booking_id, "status": {"$in": ["pending", "hold"]}},
-        {"$set": {"status": "cancelled", "cancelled_at": now_iso(), "rejected_at": now_iso(),
-                  "cancelled_by": user.get("id"), "cancellation_reason": reason or "Permintaan ditolak"}})
+        {"id": booking_id, "status": {"$in": ["pending", "hold"]},
+         "paid_amount": {"$in": [0, 0.0, None]}},  # R4-01: bayar ∥ tolak → jangan batal dgn uang
+        {"$set": {**cancel_fields("rejected", reason or "Permintaan ditolak", user=user), "rejected_at": now_iso()}})
     if not won:
         raise HTTPException(status_code=409, detail="Status permintaan sudah berubah — muat ulang")
     if booking.get("promo_id"):  # kuota promo kembali (dulu bocor di jalur tolak admin)
         from services import promos as promo_svc
         await promo_svc.release(db, booking["promo_id"])
     await release_booking_resources(db, booking)
+    from services.booking_cancel import apply_cancel_effects  # R2-01: void invoice dll.
+    await apply_cancel_effects(db, booking, reason="Permintaan ditolak")
     res = await db.bookings.find_one({"id": booking_id}, {"_id": 0})
     await record(db, actor=user, action="reject", entity_type="booking", entity_id=booking_id,
                  summary=f"Tolak permintaan booking {res.get('code')}" + (f": {reason[:120]}" if reason else ""))
@@ -170,7 +183,7 @@ async def complete_booking(booking_id: str, user=Depends(MANAGER)):
     else:
         await db.bookings.update_one({"id": booking_id, "status": {"$in": list(COMPLETABLE)}},
                                      {"$set": {"status": "completed"}})
-        await recompute_booking_payment(db, booking_id)  # RC-02: derivasi jujur, bukan 'selesai'
+        await refresh_payment_status(db, booking_id)  # RC-02/R4-03: status jujur, paid tak ditimpa
         await release_vehicle(db, booking.get("vehicle_id"), exclude_booking_id=booking_id)
     res = await db.bookings.find_one({"id": booking_id}, {"_id": 0})
     await record(db, actor=user, action="complete", entity_type="booking", entity_id=booking_id,
@@ -189,7 +202,7 @@ async def reprice_preview(booking_id: str, start: str = Query(...), end: str = Q
     """Pratinjau harga jadwal ulang (sama persis dgn yg akan disimpan reschedule reprice=true)."""
     db = get_db()
     booking = await _booking_or_404(db, booking_id)
-    s, e = parse_iso(start), parse_iso(end)
+    s, e = parse_input_dt(start), parse_input_dt(end)  # L-50
     if not s or not e or e <= s:
         raise HTTPException(status_code=400, detail="Rentang tanggal tidak valid")
     vehicle = await db.vehicles.find_one({"id": vehicle_id or booking.get("vehicle_id")}, {"_id": 0})

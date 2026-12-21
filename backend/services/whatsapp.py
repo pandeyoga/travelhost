@@ -18,6 +18,8 @@ import secrets
 from datetime import datetime, timedelta, timezone
 
 import httpx
+from pymongo import ReturnDocument
+from pymongo.errors import DuplicateKeyError
 
 from core_utils import new_id, now_iso
 from services.events import render_template
@@ -36,8 +38,15 @@ DEFAULT_CONFIG = {
     "auto_reply_cooldown_hours": 12,
     "auto_reply_text": "Halo! Terima kasih telah menghubungi {company}. Pesan Anda kami terima dan akan segera dibalas tim kami. 🙏",
     "away_reply_text": "Terima kasih telah menghubungi {company}. Saat ini di luar jam operasional ({open}–{close}). Tim kami akan membalas pada jam kerja.",
-    "meta": {"phone_number_id": "", "access_token": "", "verify_token": "rahaza-wa-verify", "app_secret": "", "api_version": "v21.0"},
+    # S-17: tanpa verify_token bawaan di kode (dulu konstanta publik "rahaza-wa-verify" diterima selama
+    # pemilik belum menggantinya). Kosong = verifikasi webhook DITOLAK; dibuat acak saat Meta dipilih.
+    "meta": {"phone_number_id": "", "access_token": "", "verify_token": "", "app_secret": "", "api_version": "v21.0"},
 }
+
+# S-09: rahasia Meta Cloud disimpan TERENKRIPSI lewat services/secrets_vault (field `<nama>_enc`),
+# bukan plaintext di `settings.wa_config` (INV-SEC-01). Nilai plaintext hanya ada di memori.
+META_SECRET_FIELDS = ("access_token", "app_secret")
+LEGACY_VERIFY_TOKEN = "rahaza-wa-verify"  # nilai bawaan lama (publik di repo) — diganti saat startup
 
 DEFAULT_TEMPLATES = {
     "lead_ack": {"name": "Sambutan Lead", "language": "id", "category": "marketing",
@@ -305,15 +314,53 @@ def _parse_meta_envelope(payload):
 # ---------------------------------------------------------------------------
 # Config / templates
 # ---------------------------------------------------------------------------
-async def get_config(db):
+async def get_stored_config(db) -> dict:
+    """Nilai `settings.wa_config` APA ADANYA (rahasia tetap terenkripsi) — dipakai saat MENULIS."""
     s = await db.settings.find_one({"key": "wa_config"}, {"_id": 0})
+    return dict(s["value"]) if s and isinstance(s.get("value"), dict) else {}
+
+
+async def get_config(db):
+    """Konfigurasi siap pakai (rahasia didekripsi di memori). JANGAN ditulis balik ke DB."""
+    from services import secrets_vault as vault
+    stored = await get_stored_config(db)
     cfg = dict(DEFAULT_CONFIG)
-    if s and isinstance(s.get("value"), dict):
-        cfg.update(s["value"])
-        merged_meta = dict(DEFAULT_CONFIG["meta"])
-        merged_meta.update(s["value"].get("meta") or {})
-        cfg["meta"] = merged_meta
+    cfg.update(stored)
+    merged_meta = dict(DEFAULT_CONFIG["meta"])
+    raw_meta = dict(stored.get("meta") or {})
+    merged_meta.update({k: v for k, v in raw_meta.items() if not k.endswith(vault.ENC_SUFFIX)})
+    for f in META_SECRET_FIELDS:
+        if raw_meta.get(f + vault.ENC_SUFFIX):
+            merged_meta[f] = vault.read_secret(raw_meta, f)
+    cfg["meta"] = merged_meta
     return cfg
+
+
+async def migrate_meta_secrets(db) -> bool:
+    """S-09: pindahkan token/app_secret Meta plaintext lama ke vault (sekali, idempoten).
+    Tanpa kunci vault (`SETTINGS_ENCRYPTION_KEY_B64`) dibiarkan apa adanya (tetap berfungsi) +
+    peringatan di log — tidak pernah menghapus rahasia yang belum berhasil dienkripsi."""
+    from services import secrets_vault as vault
+    stored = await get_stored_config(db)
+    meta = dict(stored.get("meta") or {})
+    if meta.get("verify_token") == LEGACY_VERIFY_TOKEN:
+        # S-17: PATCH lama menyalin token bawaan publik ke DB — ganti dgn token acak (tampil di UI).
+        import secrets as _secrets
+        meta["verify_token"] = _secrets.token_urlsafe(18)
+        stored["meta"] = meta
+        await db.settings.update_one({"key": "wa_config"}, {"$set": {"value": stored}})
+        logger.info("wa_config: verify_token bawaan diganti token acak")
+    plain = {f: str(meta.get(f) or "").strip() for f in META_SECRET_FIELDS if str(meta.get(f) or "").strip()}
+    if not plain:
+        return False
+    if not vault.vault_ready():
+        logger.warning("wa_config: token Meta masih plaintext — set SETTINGS_ENCRYPTION_KEY_B64 agar "
+                       "dienkripsi otomatis (deploy/update.sh membuatnya bila belum ada)")
+        return False
+    stored["meta"] = vault.store_secrets(meta, plain, META_SECRET_FIELDS)
+    await db.settings.update_one({"key": "wa_config"}, {"$set": {"value": stored}})
+    logger.info("wa_config: %s rahasia Meta dipindah ke vault", len(plain))
+    return True
 
 
 async def get_templates(db):
@@ -341,7 +388,9 @@ async def _company_name(db):
 
 def phone_variants(phone) -> list:
     """Semua bentuk nomor yang sama (0812…, 62812…, +62812…) — dulu pesan keluar ke 0812… dan
-    balasan masuk dari 62812… (format OpenWA/Meta) menjadi DUA percakapan berbeda di Inbox."""
+    balasan masuk dari 62812… (format OpenWA/Meta) menjadi DUA percakapan berbeda di Inbox.
+    Dipakai untuk mencocokkan data LAMA yang menyimpan nomor mentah; kunci baru = ter-normalisasi
+    (format lain seperti "+62 812-…" diisi kuncinya oleh scripts/migrate_master_identity.py)."""
     raw = (phone or "").strip()
     try:
         from services.identity import normalize_phone
@@ -360,10 +409,31 @@ def _within_session(conv):
 
 
 async def ensure_conversation(db, phone, *, name=None, lead_id=None, customer_id=None):
+    """Cari-atau-buat percakapan WA SECARA ATOMIK per nomor ter-normalisasi (L-54/L-59).
+
+    Dulu cari-lalu-buat dengan nomor MENTAH: webhook paralel membuat 1–4 percakapan untuk orang yang
+    sama, dan format berbeda (0812…/+62 812-…) membelah riwayat. Kini kunci = `contact_phone_normalized`
+    + indeks unik parsial `(channel, contact_phone_normalized)` (services.master_data) + upsert.
+    """
+    from services.identity import normalize_phone
     phone = (phone or "").strip()
-    conv = await db.conversations.find_one(
-        {"channel": "whatsapp", "contact_phone": {"$in": phone_variants(phone)}}, {"_id": 0},
-        sort=[("last_message_at", -1)])
+    norm = normalize_phone(phone)
+    conv = None
+    if norm:
+        conv = await db.conversations.find_one(
+            {"channel": "whatsapp", "contact_phone_normalized": norm}, {"_id": 0})
+    if not conv:  # data lama: nomor mentah tanpa kunci ter-normalisasi
+        conv = await db.conversations.find_one(
+            {"channel": "whatsapp", "contact_phone": {"$in": phone_variants(phone)}}, {"_id": 0},
+            sort=[("last_message_at", -1)])
+        if conv and norm and not conv.get("contact_phone_normalized"):
+            try:  # tautkan kunci ke percakapan lama (gagal = ada percakapan lain ber-kunci → biarkan)
+                await db.conversations.update_one({"id": conv["id"]},
+                                                  {"$set": {"contact_phone_normalized": norm}})
+                conv["contact_phone_normalized"] = norm
+            except DuplicateKeyError:
+                conv = await db.conversations.find_one(
+                    {"channel": "whatsapp", "contact_phone_normalized": norm}, {"_id": 0}) or conv
     if conv:
         patch = {}
         if lead_id and not conv.get("lead_id"):
@@ -382,8 +452,19 @@ async def ensure_conversation(db, phone, *, name=None, lead_id=None, customer_id
         "wa_opt_in": True, "session_expires_at": None, "total_cost": 0.0,
         "last_message_at": now, "last_message_preview": "", "snooze_until": None, "created_at": now,
     }
-    await db.conversations.insert_one(doc)
-    return doc
+    if not norm:  # nomor tak bisa dinormalisasi → perilaku lama (tanpa kunci unik)
+        await db.conversations.insert_one(doc)
+        return doc
+    doc["contact_phone_normalized"] = norm
+    try:
+        got = await db.conversations.find_one_and_update(
+            {"channel": "whatsapp", "contact_phone_normalized": norm},
+            {"$setOnInsert": doc}, upsert=True, return_document=ReturnDocument.AFTER,
+            projection={"_id": 0})
+    except DuplicateKeyError:  # dua upsert bersamaan: yang kalah membaca pemenangnya
+        got = await db.conversations.find_one(
+            {"channel": "whatsapp", "contact_phone_normalized": norm}, {"_id": 0})
+    return got or doc
 
 
 async def send_wa(db, to_phone, *, text=None, template_key=None, variables=None,
@@ -548,8 +629,11 @@ async def handle_inbound(db, from_phone, text, *, name=None, provider_msg_id=Non
     from_phone = (from_phone or "").strip()
     if not from_phone or not (text or "").strip():
         return {"status": "ignored", "reason": "from/text kosong"}
-    # Webhook bisa mengirim ulang pesan yang sama (retry sidecar/Meta) → jangan dobel pesan,
-    # lead, notifikasi, maupun balasan otomatis.
+    # Webhook bisa mengirim ulang pesan yang sama (retry sidecar/Meta hingga 7 hari) → jangan dobel
+    # pesan, lead, notifikasi, maupun balasan otomatis. Cek cepat di sini; penjaga OTORITATIF adalah
+    # indeks unik `messages.wa_message_id` (masuk) saat insert di bawah (L-54: dulu webhook PARALEL
+    # dengan id sama lolos cek ini bersamaan → 5 pesan, 5 lead, 1–4 balasan otomatis).
+    provider_msg_id = str(provider_msg_id).strip() if provider_msg_id else None
     if provider_msg_id and await db.messages.find_one(
             {"wa_message_id": provider_msg_id, "direction": "in"}, {"_id": 1}):
         return {"status": "duplicate", "wa_message_id": provider_msg_id}
@@ -572,6 +656,17 @@ async def handle_inbound(db, from_phone, text, *, name=None, provider_msg_id=Non
     conv = await ensure_conversation(db, from_phone, name=name,
                                      lead_id=lead["id"] if lead else None,
                                      customer_id=customer["id"] if customer else None)
+    now = now_iso()
+    msg = {
+        "id": new_id("msg"), "conversation_id": conv["id"], "sender": "customer", "author_id": None,
+        "body": text, "internal": False, "status": "delivered", "direction": "in",
+        "channel": "whatsapp", "wa_message_id": provider_msg_id, "cost": 0.0,
+        "provider": cfg.get("provider"), "created_at": now,
+    }
+    try:  # INSERT-DULU: hanya pemenang insert yang menjalankan efek (lead, balasan, event)
+        await db.messages.insert_one(msg)
+    except DuplicateKeyError:
+        return {"status": "duplicate", "wa_message_id": provider_msg_id, "conversation_id": conv["id"]}
     lead_created = False
     if not conv.get("lead_id") and not conv.get("customer_id"):
         from services.crm import auto_assign_agent, log_activity
@@ -589,7 +684,8 @@ async def handle_inbound(db, from_phone, text, *, name=None, provider_msg_id=Non
             lead_doc.update({
                 "source": "ads", "channel": "meta_ads", "ad_platform": "meta",
                 "ad_id": ad_ref.get("ad_id", ""), "ctwa_clid": ad_ref.get("ctwa_clid", ""),
-                "marketing_consent": True, "consent_at": now_iso(),
+                # S-14: mengirim pesan ke bisnis ≠ setuju dikirimi promosi (dulu diasumsikan True).
+                "marketing_consent": False, "consent_at": None,
                 "attribution": {"channel": "meta_ads",
                                 "first_touch": {"utm_source": "meta", "utm_medium": "paid",
                                                 "utm_content": ad_ref.get("ad_id", ""),
@@ -601,15 +697,25 @@ async def handle_inbound(db, from_phone, text, *, name=None, provider_msg_id=Non
                                                "channel": "meta_ads"}},
             })
         await db.leads.insert_one(lead_doc)
-        note = "Lead masuk dari WhatsApp"
-        if ad_ref:
-            note = ("Lead masuk dari iklan Klik-ke-WhatsApp"
-                    + (f" · {ad_ref.get('headline')}" if ad_ref.get("headline") else "")
-                    + (f" · iklan {ad_ref.get('ad_id')}" if ad_ref.get("ad_id") else ""))
-        await log_activity(db, lead_doc["id"], None, "created", text=note)
-        await db.conversations.update_one({"id": conv["id"]}, {"$set": {"lead_id": lead_doc["id"]}})
-        conv["lead_id"] = lead_doc["id"]
-        lead_created = True
+        # Klaim atomik: hanya SATU pesan masuk (paralel, id berbeda, nomor baru) yang menautkan
+        # lead ke percakapan; yang kalah membuang lead-nya (dulu: lead ganda per nomor).
+        claim = await db.conversations.update_one(
+            {"id": conv["id"], "lead_id": {"$in": [None, ""]}, "customer_id": {"$in": [None, ""]}},
+            {"$set": {"lead_id": lead_doc["id"]}})
+        if claim.modified_count:
+            note = "Lead masuk dari WhatsApp"
+            if ad_ref:
+                note = ("Lead masuk dari iklan Klik-ke-WhatsApp"
+                        + (f" · {ad_ref.get('headline')}" if ad_ref.get("headline") else "")
+                        + (f" · iklan {ad_ref.get('ad_id')}" if ad_ref.get("ad_id") else ""))
+            await log_activity(db, lead_doc["id"], None, "created", text=note)
+            conv["lead_id"] = lead_doc["id"]
+            lead_created = True
+        else:
+            await db.leads.delete_one({"id": lead_doc["id"]})
+            fresh = await db.conversations.find_one({"id": conv["id"]},
+                                                    {"_id": 0, "lead_id": 1, "customer_id": 1}) or {}
+            conv["lead_id"], conv["customer_id"] = fresh.get("lead_id"), fresh.get("customer_id")
     elif ad_ref and conv.get("lead_id"):
         # lead sudah ada: lengkapi atribusi iklan bila belum pernah terisi (jangan menimpa)
         await db.leads.update_one(
@@ -628,14 +734,6 @@ async def handle_inbound(db, from_phone, text, *, name=None, provider_msg_id=Non
                                     "headline": ad_ref.get("headline", "")})
         except Exception as exc:  # noqa: BLE001
             logger.warning("catat ad_touch CTWA gagal: %s", exc)
-    now = now_iso()
-    msg = {
-        "id": new_id("msg"), "conversation_id": conv["id"], "sender": "customer", "author_id": None,
-        "body": text, "internal": False, "status": "delivered", "direction": "in",
-        "channel": "whatsapp", "wa_message_id": provider_msg_id, "cost": 0.0,
-        "provider": cfg.get("provider"), "created_at": now,
-    }
-    await db.messages.insert_one(msg)
     sess_exp = (datetime.now(timezone.utc) + timedelta(hours=int(cfg.get("session_hours", 24)))).isoformat()
     await db.conversations.update_one({"id": conv["id"]}, {
         "$set": {"last_message_at": now, "last_message_preview": text[:120],
@@ -648,7 +746,8 @@ async def handle_inbound(db, from_phone, text, *, name=None, provider_msg_id=Non
             "conversation_id": conv["id"], "contact_name": conv.get("contact_name"),
             "phone": from_phone, "text": text, "lead_id": conv.get("lead_id"),
             "customer_id": conv.get("customer_id"),
-        }, source="whatsapp", ref_type="conversation", ref_id=conv["id"])
+        }, source="whatsapp", ref_type="conversation", ref_id=conv["id"],
+            dedupe_key=f"wa.inbound:{provider_msg_id}" if provider_msg_id else None)
     except Exception as exc:  # noqa: BLE001
         logger.warning("emit wa.inbound gagal: %s", exc)
     if ad_ref and lead_created and conv.get("lead_id"):
@@ -669,9 +768,9 @@ async def handle_inbound(db, from_phone, text, *, name=None, provider_msg_id=Non
 
 
 def verify_signature(app_secret, body_bytes, signature_header):
-    """Verifikasi X-Hub-Signature-256 (Meta). True bila cocok / tak ada secret (mock)."""
+    """Verifikasi X-Hub-Signature-256 (Meta). S-17: tanpa app_secret = DITOLAK (dulu diterima)."""
     if not app_secret:
-        return True
+        return False
     if not signature_header:
         return False
     expected = "sha256=" + hmac.new(app_secret.encode(), body_bytes, hashlib.sha256).hexdigest()

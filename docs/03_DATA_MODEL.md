@@ -12,8 +12,8 @@
 users, sessions,
 vehicles, drivers, customers,
 leads, lead_activities, conversations, messages,
-bookings, trips, locations, trip_shares, schedule_shares,
-payments, expenses, invoices,
+bookings, booking_groups, trips, locations, trip_shares, schedule_shares,
+payments, group_payments, expenses, invoices,
 notification_tasks, broadcasts, maintenance_records,
 destinations, articles, testimonials,
 audit_logs, settings, user_onboarding
@@ -50,7 +50,11 @@ audit_logs, settings, user_onboarding
 `id(msg_)`, `conversation_id`(cnv_), `sender`(agent|customer|system), `author_id`(usr_, nullable), `body`, `internal`(bool, catatan internal), `status`(sent|delivered|read|failed), `created_at`
   · **2026-10-28 ronde 3 (WA)**: `direction`(in|out), `wa_message_id` (pesan masuk didedupe per id ini), `source`(automation|agent|invoice|receipt|auto_reply|…), `error`, `retry_count`, `retry_at` (ISO; pesan TEKS otomasi/sistem yang gagal dicoba ulang 5→30→120 mnt oleh scheduler; `null` = tidak dicoba ulang — pesan agen, lampiran, nomor tidak valid), `resent_at`.
 ### bookings
-`id(bk_)`, `code`(BK-0001), `customer_id`, `vehicle_id`(nullable saat status=pending), `driver_id`, `origin`, `destination`, `start_datetime`(ISO), `end_datetime`(ISO), `base_price`(int-rupiah), `add_ons[]`({label,amount}), `total_amount`(int-rupiah), `paid_amount`(int-rupiah), `payment_status`(belum_bayar|dp|lunas|selesai), `status`(draft|pending|hold|confirmed|ongoing|completed|cancelled), `customer_name`(snapshot), `vehicle_name`(snapshot), `driver_name`(snapshot), `notes`, `created_at`, `departure_confirmed_at`(ISO, E3 — konfirmasi keberangkatan/WA); **E17:** `rescheduled_at`(ISO); **E18 DP-gate:** `require_dp`(bool, input), `hold_expires_at`(ISO), `hold_hours`(int), `dp_percent`(num), `dp_amount`(int-rupiah), `dp_met_at`(ISO), `hold_expired_at`(ISO); **E19 self-service:** `source`(website|null), `requested_vehicle_type`(str), `pax`(int), `approved_at`(ISO); **E20 rombongan:** `group_id`(prefix `grp_`), `group_size`(int), `group_index`(int, 1-based); **E21 pembatalan:** `cancellation_reason`(str), `cancellation_fee`(int-rupiah, denda ditahan sbg pendapatan), `refund_amount`(int-rupiah, dana dikembalikan), `cancelled_at`(ISO), `cancelled_by`(user_id). **E21 Ledger** (UPDATE 2026-07-03): refund otomatis diposting sbg `payments` negatif (`type="refund"`, `method="refund"`, `amount<0`) — IDEMPOTENT per booking; paid_amount berkurang via recompute. Denda (`cancellation_fee`) tetap MEMO (tidak diposting jurnal terpisah). Detail: `memory/HANDOFF_E21_REFUND.md`.
+`id(bk_)`, `code`(BK-0001), `customer_id`, `vehicle_id`(nullable saat status=pending), `driver_id`, `origin`, `destination`, `start_datetime`(ISO), `end_datetime`(ISO), `base_price`(int-rupiah), `add_ons[]`({label,amount}), `total_amount`(int-rupiah), `paid_amount`(int-rupiah), `payment_status`(belum_bayar|dp|lunas|selesai), `status`(draft|pending|hold|confirmed|ongoing|completed|cancelled), `customer_name`(snapshot), `vehicle_name`(snapshot), `driver_name`(snapshot), `notes`, `created_at`, `departure_confirmed_at`(ISO, E3 — konfirmasi keberangkatan/WA); **E17:** `rescheduled_at`(ISO); **E18 DP-gate:** `require_dp`(bool, input), `hold_expires_at`(ISO), `hold_hours`(int), `dp_percent`(num), `dp_amount`(int-rupiah), `dp_met_at`(ISO), `hold_expired_at`(ISO); **E19 self-service:** `source`(website|null), `requested_vehicle_type`(str), `pax`(int), `approved_at`(ISO); **E20 rombongan:** `group_id`(prefix `grp_`), `group_size`(int, beku saat dibuat), `group_index`(int, 1-based; unik per `group_id`); **multi-unit (2026-12-16):** `group_code`(GRP-xxxx — hanya grup baru; anak ber-`group_code` dibayar di level grup, `POST /payments` → 409), `source`="erp_group"; **E21 pembatalan:** `cancellation_reason`(str), `cancellation_fee`(int-rupiah, denda ditahan sbg pendapatan), `refund_amount`(int-rupiah, dana dikembalikan), `cancelled_at`(ISO), `cancelled_by`(user_id). **E21 Ledger** (UPDATE 2026-07-03): refund otomatis diposting sbg `payments` negatif (`type="refund"`, `method="refund"`, `amount<0`) — IDEMPOTENT per booking; paid_amount berkurang via recompute. Denda (`cancellation_fee`) tetap MEMO (tidak diposting jurnal terpisah). Detail: `memory/HANDOFF_E21_REFUND.md`.
+### booking_groups (multi-unit satu transaksi — 2026-12-16, audit R5)
+`id(grp_)`, `code`(GRP-0001, unik), `customer_id`, `customer_name`(snapshot), `state`(creating|active|failed — saga tanpa transaksi), `finance_mode`("group"), `unit_count`(2–30, beku), `require_dp`(bool), `dp_percent`(beku), `hold_expires_at`(ISO, SATU untuk semua unit hold), `note`, `idempotency_key`(unik parsial), `request_hash`(sha256 isi permintaan), `confirmed_at`(ISO, gerbang DP grup), `created_by`, `created_at`, `updated_at`. **TIDAK** menyimpan total/terbayar/status tampilan — diturunkan dari anak (`services.booking_groups.derive_group`, INV-G5). Anak = `bookings` dgn `group_id`.
+### group_payments (pembayaran grup)
+`id(gpy_)`, `group_id`, `group_code`, `kind`("receipt"), `amount`(int-rupiah > 0), `method`, `note`, `state`(planned|applied|needs_review), `plan[]`({line_no, booking_id, code, vehicle_name, amount, type dp|settlement}) — DISIMPAN sebelum diterapkan (resume aman), `idempotency_key`(unik parsial), `recorded_by`, `paid_at`, `created_at`, `applied_at`, `error`. Tiap baris = 1 `payments` ber-`group_id`, `group_payment_id`, `line_no`, `idempotency_key`=`gp:{gpy}:{line}`. Alokasi: DP unit hold dulu, lalu unit yang berangkat paling awal; kelebihan → 400 (titipan = P1).
 ### trips
 `id(trp_)`, `booking_id`, `vehicle_id`, `driver_id`, `status`(standby|to_pickup|on_trip|completed), `start_at`, `end_at`, `revenue`(num), `profit`(num), `distance_km`(num), `created_at`; **E3 dispatch:** `dest_name`, `dest_lat`(num,geocode), `dest_lng`(num,geocode), `dest_display`(str), `assigned_at`, `enroute_at`, `arrived_at`, `pod`{photo_url(/api/uploads/pod/..),recipient_name,note,at,by}; **E8 driver workspace:** `driver_ack_at`(ISO — driver konfirmasi tugas); **E9 trip/km:** `odometer_start`(num), `odometer_end`(num), `distance_basis`(odometer|osrm), `est_distance_km`(num, estimasi OSRM saat assign). distance_km diisi saat checkout (odometer end-start, fallback est_distance_km). vehicles.odometer auto-update dari odometer_end.
 ### locations (time-series)
@@ -456,3 +460,84 @@ content_redirects.from_path → to_path (dipakai GET /api/public/redirect)
 > Tambah koleksi/field ⇒ update (1) daftar kanonik di dokumen ini, (2) `CANONICAL_COLLECTIONS`
 > di `verify_contract.py`, (3) `PREFIX`/`NO_PREFIX` di `verify_schema.py`, (4) `CANONICAL` di
 > `validate_compliance.py`, (5) `PURGE_COLLECTIONS` **dan cascade** di `scripts/guardrails/_common.py`, (6) daftar reset di `scripts/seed_data.py` — ditegakkan `INV-CMS-01`.
+
+## Perubahan data — perbaikan audit menyeluruh (2026-12-16)
+
+Koleksi/field baru dari perbaikan audit. Rinci: `docs/audit/perbaikan/*.md`; model grup lengkap (booking_groups, group_payments, group_ops, perluasan bookings/payments/invoices): `docs/audit/perbaikan/grup-spek.md` §2. Enum `payments.cash_effect` = `in`|`out`|`none` (non-kas: potongan PPh 23, realokasi grup; `False` = data lama). `sessions.token` disimpan sebagai hash sha256 (S-07). Koleksi baru: `schema_migrations` (L-79), `integrity_runs` (L-80).
+
+
+### Keuangan
+
+- `payments`: `type` + `pph23`, `reversal`; field `cash_effect` (false = non-kas), `withholding_ref`, `reverses`,
+  `reversed_by/reversed_at/reversal_reason`, refund: `refund_status (pending|paid)`, `refund_paid_at/by`, `refund_proof_url`,
+  `refund_account`; kwitansi `receipt_stamp_duty_required`.
+- `invoices`: `stamp_duty_required`, `allocated_amount`.
+- `bookings`: `adjustments[]`, `ar_written_off_at/by/amount`, `ar_write_off_reason`.
+- `drivers.bank_account {bank_name, account_number, account_name, updated_at, updated_by}`.
+- `driver_withdrawals`: `account_source (master|override|request)`, `requested_by_name`, `settled_entries[]`.
+- `driver_fee_entries`: `settled_by[]`, `settled_amount`. `expenses` (fee sopir): `paid_amount`.
+- `driver_payouts`: `created_by/created_by_name`, `trip_ids[]`; `trips.payout_id`.
+- `platform_leads`: `status (received|processed)`, `claimed_at`, `processed_at`.
+- Koleksi baru: `expense_archive`, `maintenance_archive`. Settings: `finance_controls`, `cash_opening_balance`.
+- Indeks baru (`services/finance_controls.ensure_indexes`): `driver_payouts.uniq_payout_period`, `expenses.uniq_expense_payout`
+  (parsial), `expense_archive.id`, `maintenance_archive.id` (unik), `payments.reverses` (unik parsial),
+  `payments(type, refund_status)`.
+
+
+### Data master & pesan
+
+`customers|drivers|workshops.archived/archived_at/archived_by/restored_at`; `drivers.user_linked_at/user_linked_via`;
+`users.deactivated_at/deactivated_reason`; `conversations.contact_phone_normalized`; `events.claimed_at/attempts/
+processed_at/last_error/dead`; `automation_runs.status ∈ {running, interrupted}` + `finished_at`;
+`review_requests.status = skipped` + `send_error`; `settings.driver_account_mapping`.
+
+
+### Data master — indeks
+
+`messages.wa_message_id_in_unique` (parsial `direction=in`), `conversations.channel_phone_norm_unique`,
+`drivers.user_id_unique` (parsial non-kosong), `customers.email`, `events(processed, created_at)`,
+`automation_runs(status, created_at)`. Tiap indeks dibuat terpisah; kegagalan karena data ganda tercatat ERROR
+"INDEKS GAGAL … jalankan scripts/migrate_master_identity.py".
+
+
+### Multi-unit — indeks
+
+`booking_groups {state, created_event_at}`, `group_payments.receipt_no` unik-parsial, `group_ops` (`id` unik, `idempotency_key`
+unik-parsial, `{group_id, created_at}`, `{state, created_at}`), `invoices {group_id, status}` parsial, `payment_proofs {group_id, status}` parsial.
+
+### Putaran 2 — keuangan (L-72, L-18, L-27, L-32, L-70, L-12)
+
+- `payments`: `apply_state (pending|applied)` (tak ada = data lama, sudah berlaku), `created_at`, `received_amount`,
+  `credit_amount`, `credit_id`, `credit_entry_id`, `reverses_group_payment`; `type` + `reversal` untuk baris grup.
+  Baris `pending` BELUM uang: tidak dihitung Σ terbayar (INV-2), laporan, kwitansi, pemantau integritas.
+- `bookings`: `applied_payments[]` (penanda `$inc` sekali per baris payment/pembalik), `driver_corrections[]`,
+  `adjustments[]` (juga anak grup — L-18 sisa).
+- `group_payments`: `kind` + `reversal` (`reverses_id` unik-parsial, `reason`, `titipan_reversed`); penerimaan yang
+  dibalik: `reversed_by_id/reversed_at/reversal_reason`, `titipan_reversed`, `titipan_reversals[]`,
+  `receipt_voided_at/receipt_void_reason`. INV-G3: Σ baris + titipan + dikembalikan + **dibalik** = nominal; pembalik:
+  Σ baris − titipan dibalik = nominal (negatif). INV-G12: kas grup = Σ penerimaan + refund + **pembalik**.
+- Koleksi baru `customer_credits` (`overpay` {customer_id, amount, remaining, refunded, applications[], refunds[],
+  source_payment_id, …}, `apply`, `refund`) dan `invoice_allocations` (APPEND-ONLY {invoice_id, payment_id, amount ±,
+  kind, seq, balance_after, source}; `(invoice_id, seq)` unik) — sumber `invoices.allocated_amount`.
+- `invoices`: `sent_via`, `sent_by`, `last_sent_at` (`sent_at` = benar-benar terkirim; `issued_at` = terbit).
+- `driver_fee_entries`: `kind (reversal|adjustment|transfer)`, `reverses` / `transfer_of` (unik-parsial), `transfer_to`,
+  `trip_ref`, `reason`; `expenses.closed_by_reversal`; `trips.driver_corrected_at`.
+- Uang laporan = rupiah integer; data lama float → `scripts/migrate_money_ints.py` (dry-run bawaan, `--apply`).
+
+### Putaran 2 — multi-unit & keamanan
+
+- `booking_groups.hold_extensions[]`, `bookings.hold_extended_at`; `group_payments.possible_duplicate`.
+- Validator `$jsonSchema` pada `booking_groups`, `group_payments`, `group_ops` (bawaan `moderate`/`warn`; env
+  `GROUP_VALIDATION_ACTION`, `GROUP_VALIDATION_LEVEL`).
+- `integrity_runs`: + `group_counts{G1..G16, schema}`, `group_samples`, `groups_checked`, `missing_indexes[]` (L-29).
+- `audit_logs.{seq, prev_hash, hash, chain_error?}` (indeks `seq_unique`); `settings.audit_health`.
+- Koleksi baru `rate_limits` (`_id`, `key`, `n`, `expire_at` + TTL).
+- `users.{mfa_enabled, mfa_enabled_at, mfa_secret_enc, mfa_pending_enc, mfa_pending_at, mfa_backup_hashes,
+  mfa_last_step}` (hanya bila owner mengaktifkan MFA); `login_failures` kunci `mfa:{user_id}`.
+
+### Putaran 2 — indeks unik kunci kecil (L-29 sisa; migrasi `2026-12-16-unique-small-keys`)
+
+`geocode_cache.q` (`q_unique`), `numbering_rules.key` (`key_unique`), `user_onboarding.user_id` (`user_id_unique`),
+`subcharters.code` (`code_unique`, parsial string). Data kembar dirapikan dulu: cache/override = simpan terbaru,
+onboarding = gabung `completed[]`, sub-charter = kode kembar berikutnya diberi akhiran `-2` (`code_original`).
+Pemantau integritas memeriksa daftar indeks unik WAJIB (`integrity_monitor.REQUIRED_UNIQUE`) → `missing_indexes`.

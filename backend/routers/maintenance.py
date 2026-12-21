@@ -12,17 +12,20 @@ from db import get_db
 from dependencies import require_role, require_section
 from schemas_ops import MaintenanceComplete, MaintenanceCreate, MaintenanceUpdate
 from services.audit import record
+from services.geo import window_bounds
 from services.refs import must_exist
 from services.availability import (
+    BLOCKED_VEHICLE_STATUSES,
     MAINT_BLOCKING_STATUSES,
     find_conflicts,
     vehicle_lock,
 )
+from services.ops_integrity import biz_dates_or_400
 from services.maintenance import (
     MAINT_STATUSES,
     MAINT_TYPES,
     build_doc_reminders,
-    derive_status,
+    strip_costs,
     summary,
 )
 from services import preventive as preventive_svc
@@ -56,10 +59,20 @@ async def _restore_vehicle_if_free(db, vehicle_id, exclude_id=None):
         q["id"] = {"$ne": exclude_id}
     if await db.maintenance_records.find_one(q, {"_id": 0, "id": 1}):
         return False
-    veh = await db.vehicles.find_one({"id": vehicle_id}, {"_id": 0, "status": 1})
-    if veh and veh.get("status") == "maintenance":
-        await db.vehicles.update_one({"id": vehicle_id}, {"$set": {"status": "available"}})
+    # L-41/R2-06: status operasional DITURUNKAN — unit yang tripnya sedang berjalan kembali 'on_trip'
+    # (dulu selalu 'available' walau masih di jalan). Hanya dari 'maintenance' (lifecycle tak disentuh).
+    from services.trips import STARTED_TRIP_STATUSES
+    busy = await db.trips.find_one({"vehicle_id": vehicle_id, "status": {"$in": list(STARTED_TRIP_STATUSES)}},
+                                   {"_id": 0, "id": 1})
+    await db.vehicles.update_one({"id": vehicle_id, "status": "maintenance"},
+                                 {"$set": {"status": "on_trip" if busy else "available"}})
     return True
+
+
+async def _mark_in_maintenance(db, vehicle_id):
+    """L-41: perawatan berjalan → 'maintenance', KECUALI unit nonaktif/terjual (lifecycle master tak ditimpa)."""
+    await db.vehicles.update_one({"id": vehicle_id, "status": {"$nin": list(BLOCKED_VEHICLE_STATUSES)}},
+                                 {"$set": {"status": "maintenance"}})
 
 
 def _blocking_window(status, start_date, end_date) -> bool:
@@ -75,7 +88,10 @@ async def _assert_no_departure_clash(db, vehicle_id, start_date, end_date, veh_n
     menjadwalkan perawatan di atas keberangkatan yang sudah dikonfirmasi (invariant INV-21
     jadi merah & armada dobel-pakai di lapangan). Sekarang ditolak keras (400).
     """
-    conflicts = await find_conflicts(db, vehicle_id, start_date, end_date)
+    ws, we = window_bounds(start_date, end_date)  # hari WIB utuh, sama dgn sisi booking (E-18)
+    if not ws:
+        raise HTTPException(status_code=400, detail="Tanggal perawatan tidak valid (format YYYY-MM-DD)")
+    conflicts = await find_conflicts(db, vehicle_id, ws.isoformat(), we.isoformat())
     if conflicts:
         codes = ", ".join(c.get("code", c.get("id")) for c in conflicts[:5])
         raise HTTPException(
@@ -97,6 +113,8 @@ async def list_maintenance(vehicle_id: str = Query(default=None), status: str = 
         query["type"] = type
     docs = await get_db().maintenance_records.find(query, {"_id": 0}).sort(
         "scheduled_date", -1).skip(skip).to_list(limit)
+    if user.get("role") == "driver":  # R3-02: biaya bengkel bukan data kerja sopir
+        docs = strip_costs(docs)
     return safe_doc(docs)
 
 
@@ -113,7 +131,10 @@ async def maintenance_reminders(user=Depends(MAINT)):
 
 @router.get("/maintenance/summary")
 async def maintenance_summary(user=Depends(MAINT)):
-    return await summary(get_db())
+    res = await summary(get_db())
+    if user.get("role") == "driver":
+        res.pop("total_service_cost", None)
+    return res
 
 
 @router.get("/maintenance/preventive")
@@ -154,6 +175,7 @@ async def preventive_schedule(vehicle_id: str, user=Depends(MANAGER)):
 async def create_maintenance(body: MaintenanceCreate, user=Depends(MANAGER)):
     db = get_db()
     veh = await _vehicle_or_400(db, body.vehicle_id)
+    biz_dates_or_400(scheduled_date=body.scheduled_date, start_date=body.start_date, end_date=body.end_date)  # L-49
     mtype = body.type if body.type in MAINT_TYPES else "lainnya"
     if body.type and body.type not in MAINT_TYPES:
         # E10: izinkan jenis service custom yang aktif (key terdaftar di service_types)
@@ -189,7 +211,7 @@ async def create_maintenance(body: MaintenanceCreate, user=Depends(MANAGER)):
         await db.maintenance_records.insert_one(doc)
     # Bila window in_progress aktif → tandai armada 'maintenance'.
     if status == "in_progress":
-        await db.vehicles.update_one({"id": body.vehicle_id}, {"$set": {"status": "maintenance"}})
+        await _mark_in_maintenance(db, body.vehicle_id)
     await record(db, actor=user, action="create", entity_type="maintenance", entity_id=doc["id"],
                  after=doc, summary=f"Tambah perawatan {doc.get('title')} ({veh.get('name')})")
     return safe_doc(doc)
@@ -200,6 +222,8 @@ async def get_maintenance(maintenance_id: str, user=Depends(MAINT)):
     doc = await get_db().maintenance_records.find_one({"id": maintenance_id}, {"_id": 0})
     if not doc:
         raise HTTPException(status_code=404, detail="Catatan perawatan tidak ditemukan")
+    if user.get("role") == "driver":
+        doc = strip_costs([doc])[0]
     return safe_doc(doc)
 
 
@@ -210,10 +234,21 @@ async def update_maintenance(maintenance_id: str, body: MaintenanceUpdate, user=
     if not rec:
         raise HTTPException(status_code=404, detail="Catatan perawatan tidak ditemukan")
     updates = {k: v for k, v in body.model_dump(exclude_unset=True).items() if v is not None}
+    biz_dates_or_400(**{k: updates.get(k) for k in ("scheduled_date", "start_date", "end_date")})  # L-49
+    if "workshop_id" in updates:  # L-69/E-58: dulu PATCH menerima bengkel hantu (create sudah dijaga)
+        updates["workshop_id"] = await must_exist(db, "workshops", updates["workshop_id"])
+        if updates["workshop_id"] and not (updates.get("workshop") or "").strip():
+            w = await db.workshops.find_one({"id": updates["workshop_id"]}, {"_id": 0, "name": 1})
+            updates["workshop"] = (w or {}).get("name", "")
     if "type" in updates and updates["type"] not in MAINT_TYPES:
         updates["type"] = "lainnya"
     if "status" in updates and updates["status"] not in MAINT_STATUSES:
         raise HTTPException(status_code=400, detail="Status perawatan tidak valid")
+    # R2-13: done/cancelled TERMINAL — dulu PATCH bisa `done → scheduled` / `cancelled → in_progress`
+    # (biaya pindah periode/ganda, armada salah status). Koreksi = catatan baru.
+    if rec.get("status") in ("done", "cancelled") and updates.get("status", rec.get("status")) != rec.get("status"):
+        raise HTTPException(status_code=400, detail=(
+            "Perawatan yang sudah selesai/dibatalkan tidak bisa diubah statusnya — buat catatan baru"))
     if "odometer" in updates:
         updates["odometer"] = float(updates["odometer"])
     if "cost" in updates:
@@ -229,11 +264,15 @@ async def update_maintenance(maintenance_id: str, body: MaintenanceUpdate, user=
                                              rec.get("vehicle_name"))
             await db.maintenance_records.update_one({"id": maintenance_id}, {"$set": updates})
     elif updates:
-        await db.maintenance_records.update_one({"id": maintenance_id}, {"$set": updates})
+        # CAS status: transisi paralel (mis. /complete) tak ditimpa diam-diam.
+        res = await db.maintenance_records.update_one({"id": maintenance_id, "status": rec.get("status")},
+                                                      {"$set": updates})
+        if not res.matched_count:
+            raise HTTPException(status_code=409, detail="Catatan perawatan baru saja berubah — muat ulang")
     doc = await db.maintenance_records.find_one({"id": maintenance_id}, {"_id": 0})
     # Sinkronkan status armada bila window berubah.
     if doc.get("status") == "in_progress":
-        await db.vehicles.update_one({"id": doc["vehicle_id"]}, {"$set": {"status": "maintenance"}})
+        await _mark_in_maintenance(db, doc["vehicle_id"])
     elif doc.get("status") in ("done", "cancelled"):
         await _restore_vehicle_if_free(db, doc["vehicle_id"], exclude_id=maintenance_id)
     await record(db, actor=user, action="update", entity_type="maintenance", entity_id=maintenance_id,
@@ -247,7 +286,17 @@ async def complete_maintenance(maintenance_id: str, body: MaintenanceComplete, u
     rec = await db.maintenance_records.find_one({"id": maintenance_id}, {"_id": 0})
     if not rec:
         raise HTTPException(status_code=404, detail="Catatan perawatan tidak ditemukan")
-    completed_at = body.completed_at or now_iso()
+    if rec.get("status") not in MAINT_BLOCKING_STATUSES:
+        # E-14: dulu perawatan BATAL bisa "diselesaikan" dan yang sudah selesai diselesaikan ulang
+        # (biaya/tanggal tertimpa → biaya pindah bulan di laba-rugi).
+        raise HTTPException(status_code=400, detail="Hanya perawatan terjadwal/berjalan yang bisa diselesaikan")
+    completed_at = now_iso()
+    if body.completed_at:
+        # B-06: "31/12/2026" dulu tersimpan apa adanya → biaya hilang dari laba-rugi & arus kas.
+        ws, _we = window_bounds(body.completed_at, body.completed_at)
+        if not ws:
+            raise HTTPException(status_code=400, detail="Tanggal selesai tidak valid (format YYYY-MM-DD)")
+        completed_at = body.completed_at if len(str(body.completed_at).strip()) > 10 else ws.isoformat()
     if body.odometer is not None and rec.get("type") == "servis":
         veh = await db.vehicles.find_one({"id": rec["vehicle_id"]}, {"_id": 0, "odometer": 1}) or {}
         if float(body.odometer) < float(veh.get("odometer") or 0):
@@ -259,18 +308,32 @@ async def complete_maintenance(maintenance_id: str, body: MaintenanceComplete, u
         updates["cost"] = money(body.cost)
     if body.note:
         updates["note"] = body.note
-    await db.maintenance_records.update_one({"id": maintenance_id}, {"$set": updates})
+    res = await db.maintenance_records.update_one(
+        {"id": maintenance_id, "status": rec.get("status")}, {"$set": updates})  # CAS (E-14)
+    if not res.modified_count:
+        raise HTTPException(status_code=409, detail="Perawatan sudah berubah status — muat ulang")
     # Update armada: kembalikan available (bila tak ada perawatan aktif lain) + catat servis terakhir.
     await _restore_vehicle_if_free(db, rec["vehicle_id"], exclude_id=maintenance_id)
     veh_updates = {}
     if rec.get("type") == "servis":
         veh_updates["last_service_date"] = completed_at
+        # L-44/B-21: titik nol interval km ikut servis ini — dulu `last_service_odometer` tak pernah
+        # diperbarui sehingga preventif langsung "overdue" sesaat setelah diservis. Odometer servis =
+        # isian form, atau odometer armada saat ini, atau odometer di catatan perawatan.
+        cur = await db.vehicles.find_one({"id": rec["vehicle_id"]}, {"_id": 0, "odometer": 1}) or {}
+        odo = body.odometer if body.odometer is not None else (cur.get("odometer") if cur.get("odometer") is not None
+                                                               else rec.get("odometer"))
         if body.odometer is not None:
             veh_updates["odometer"] = float(body.odometer)
+        if odo is not None:
+            veh_updates["last_service_odometer"] = float(odo)
+        if body.odometer is not None:  # riwayat servis mencatat km saat diservis
+            await db.maintenance_records.update_one({"id": maintenance_id}, {"$set": {"odometer": float(body.odometer)}})
     if veh_updates:
         await db.vehicles.update_one({"id": rec["vehicle_id"]}, {"$set": veh_updates})
     doc = await db.maintenance_records.find_one({"id": maintenance_id}, {"_id": 0})
     await record(db, actor=user, action="complete", entity_type="maintenance", entity_id=maintenance_id,
+                 before={k: rec.get(k) for k in ("status", "cost", "completed_at")}, after=updates,
                  summary=f"Selesaikan perawatan {doc.get('title')} ({doc.get('vehicle_name')})")
     return safe_doc(doc)
 
@@ -281,6 +344,14 @@ async def delete_maintenance(maintenance_id: str, user=Depends(MANAGER)):
     rec = await db.maintenance_records.find_one({"id": maintenance_id}, {"_id": 0})
     if not rec:
         raise HTTPException(status_code=404, detail="Catatan perawatan tidak ditemukan")
+    # L-30/E-13: catatan perawatan (berbiaya) tidak dihapus permanen — dipindah ke arsip lalu keluar dari
+    # laporan (dulu laporan bulan lalu berubah tanpa jejak selain audit terpotong).
+    from pymongo.errors import DuplicateKeyError
+    try:
+        await db.maintenance_archive.insert_one({**rec, "deleted_at": now_iso(), "deleted_by": user.get("id"),
+                                                 "deleted_by_name": user.get("name")})
+    except DuplicateKeyError:
+        pass
     await db.maintenance_records.delete_one({"id": maintenance_id})
     # Bila armada masih 'maintenance' & tak ada perawatan in_progress lain → available.
     await _restore_vehicle_if_free(db, rec["vehicle_id"], exclude_id=maintenance_id)

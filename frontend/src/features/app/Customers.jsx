@@ -28,7 +28,7 @@ export default function Customers() {
     setBusy(true);
     try {
       await apiClient.delete(`/customers/${delTarget.id}`);
-      toast.success("Customer dihapus");
+      toast.success("Customer diarsipkan — riwayat tetap tersimpan");
       setDelTarget(null);
       reload();
     } catch (e) {
@@ -85,7 +85,7 @@ export default function Customers() {
       <CustomerDetailDialog open={Boolean(detailId)} onOpenChange={(v) => !v && setDetailId(null)} customerId={detailId} />
       <ConfirmDialog
         open={Boolean(delTarget)} onOpenChange={(v) => !v && setDelTarget(null)}
-        title="Hapus customer?" description={delTarget ? `"${delTarget.name}" akan dihapus permanen.` : ""}
+        title="Arsipkan customer?" description={delTarget ? `"${delTarget.name}" disembunyikan dari daftar; riwayat booking & penawaran tetap utuh. Aktif lagi otomatis bila kontak yang sama memesan/ditambahkan.` : ""}
         busy={busy} onConfirm={doDelete} testId="customer-delete-confirm"
       />
     </div>

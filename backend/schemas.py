@@ -32,6 +32,7 @@ class APIModel(BaseModel):
 class LoginRequest(APIModel):
     email: str = Field(max_length=160)
     password: str = Field(max_length=200)
+    otp: Optional[str] = Field(default=None, max_length=20)  # S-07: kode MFA owner (TOTP/cadangan) bila aktif
 
 
 class UserCreate(APIModel):
@@ -72,6 +73,13 @@ class GpsDeviceAssign(APIModel):
 class AddOn(APIModel):
     label: str = Field(default="", max_length=120)
     amount: float = Field(default=0, ge=0)  # tak boleh negatif → cegah total_amount negatif (INV-1 tetap, tapi nilai jujur)
+
+    @field_validator("amount", mode="after")
+    @classmethod
+    def _rupiah(cls, v):
+        """L-70/B-16: add-on = rupiah bulat (dulu 250000.75 tersimpan → INV-1 selisih pecahan)."""
+        from core_utils import money
+        return money(v)
 
 
 class BookingCreate(APIModel):
@@ -124,10 +132,12 @@ class GroupUnit(APIModel):
     driver_id: Optional[str] = None
     origin: Optional[str] = Field(default="", max_length=160)
     destination: Optional[str] = Field(default="", max_length=160)
-    start_datetime: str
-    end_datetime: str
+    start_datetime: str = Field(max_length=40)
+    end_datetime: str = Field(max_length=40)
     base_price: float = Field(default=0, ge=0)
-    add_ons: Optional[List[AddOn]] = None
+    add_ons: Optional[List[AddOn]] = Field(default=None, max_length=10)
+    # H-16: opsional — bila diisi WAJIB sama dengan pelanggan grup (satu transaksi = satu pelanggan).
+    customer_id: Optional[str] = Field(default=None, max_length=40)
 
 
 class GroupBookingCreate(APIModel):
@@ -136,7 +146,121 @@ class GroupBookingCreate(APIModel):
     customer_id: str = Field(min_length=1)
     note: Optional[str] = Field(default="", max_length=1000)
     require_dp: Optional[bool] = False
-    units: List[GroupUnit] = Field(min_length=1)
+    units: List[GroupUnit] = Field(min_length=1, max_length=30)
+    # Multi-unit (services.booking_groups): kunci idempoten dari formulir (dibuat saat dialog dibuka) →
+    # klik ganda / ulang jaringan = satu grup.
+    idempotency_key: Optional[str] = Field(default=None, max_length=64)
+    # H-14: harga paket (Σ harga unit = package_total, dibagi berbobot tarif) atau per unit (bawaan).
+    pricing_mode: Optional[str] = Field(default="per_unit", max_length=16)
+    package_total: Optional[float] = Field(default=None, ge=0, le=10_000_000_000)
+
+
+class GroupWithholding(APIModel):
+    """H-05: potongan PPh 23 oleh pelanggan korporat — DATA saja (perlu dikonfirmasi ke konsultan)."""
+    amount: float = Field(default=0, ge=0, le=10_000_000_000)
+    bukti_potong_no: Optional[str] = Field(default="", max_length=64)
+    status: Optional[str] = Field(default="pending", max_length=16)
+
+
+class GroupPaymentCreate(APIModel):
+    """Satu transfer pelanggan untuk grup → dialokasikan DP-dulu ke unit (services.booking_groups)."""
+    amount: float = Field(gt=0, le=10_000_000_000)
+    method: Optional[str] = Field(default="transfer", max_length=20)
+    note: Optional[str] = Field(default="", max_length=400)
+    idempotency_key: Optional[str] = Field(default=None, max_length=64)
+    # H-04: kelebihan bayar / transfer terlambat → titipan (wajib dikonfirmasi eksplisit, cegah salah ketik).
+    accept_unapplied: Optional[bool] = False
+    paid_at: Optional[str] = Field(default=None, max_length=40)  # tanggal transfer bank (ber-zona)
+    bank_ref: Optional[str] = Field(default="", max_length=64)
+    withholding: Optional[GroupWithholding] = None
+
+
+class GroupUnappliedApply(APIModel):
+    group_payment_id: str = Field(min_length=1, max_length=40)
+    amount: Optional[float] = Field(default=None, ge=0, le=10_000_000_000)  # kosong = seluruh titipan
+    idempotency_key: Optional[str] = Field(default=None, max_length=64)
+
+
+class GroupUnappliedRefund(APIModel):
+    group_payment_id: str = Field(min_length=1, max_length=40)
+    amount: Optional[float] = Field(default=None, ge=0, le=10_000_000_000)
+    method: Optional[str] = Field(default="transfer", max_length=20)
+    note: Optional[str] = Field(default="", max_length=400)
+    idempotency_key: Optional[str] = Field(default=None, max_length=64)
+
+
+class GroupUnitFee(APIModel):
+    booking_id: str = Field(min_length=1, max_length=40)
+    fee: float = Field(default=0, ge=0, le=10_000_000_000)
+
+
+class GroupCancelUnits(APIModel):
+    """H-10: batal sebagian/seluruh unit — denda per unit → realokasi ke unit tersisa → refund."""
+    booking_ids: List[str] = Field(min_length=1, max_length=30)
+    fees: Optional[List[GroupUnitFee]] = Field(default=None, max_length=30)
+    reason: Optional[str] = Field(default="", max_length=400)
+    reallocate: Optional[bool] = True
+    refund_method: Optional[str] = Field(default="transfer", max_length=20)
+    idempotency_key: Optional[str] = Field(default=None, max_length=64)
+
+
+class GroupRescheduleUnit(APIModel):
+    booking_id: str = Field(min_length=1, max_length=40)
+    start_datetime: str = Field(min_length=10, max_length=40)
+    end_datetime: str = Field(min_length=10, max_length=40)
+    vehicle_id: Optional[str] = Field(default=None, max_length=40)
+
+
+class GroupReschedule(APIModel):
+    """H-14: jadwal ulang SUBSET unit (semua-atau-tidak); harga ulang opsional (paket: dibagi ulang berbobot)."""
+    units: List[GroupRescheduleUnit] = Field(min_length=1, max_length=30)
+    reprice: Optional[bool] = False
+    reason: Optional[str] = Field(default="", max_length=400)
+    idempotency_key: Optional[str] = Field(default=None, max_length=64)
+
+
+class GroupInvoiceCreate(APIModel):
+    kind: Optional[str] = Field(default="full", max_length=16)
+    due_at: Optional[str] = Field(default=None, max_length=40)
+    notes: Optional[str] = Field(default="", max_length=1000)
+
+
+class GroupProofVerify(APIModel):
+    amount: Optional[float] = Field(default=None, ge=0, le=10_000_000_000)
+    method: Optional[str] = Field(default="transfer", max_length=20)
+    note: Optional[str] = Field(default="", max_length=400)
+
+
+class GroupProofReject(APIModel):
+    reason: str = Field(min_length=3, max_length=240)
+
+
+class GroupPublicLookup(APIModel):
+    code: str = Field(min_length=3, max_length=20)
+    phone: str = Field(min_length=6, max_length=24)
+
+
+class GroupPaymentPreview(APIModel):
+    amount: float = Field(gt=0, le=10_000_000_000)
+    paid_at: Optional[str] = Field(default=None, max_length=40)  # tanggal transfer → detektor duplikat lunak
+
+
+class GroupExtendHold(APIModel):
+    """Perpanjang batas hold SEMUA unit hold grup serentak: `hours` dari batas sekarang (atau dari sekarang bila
+    sudah lewat) ATAU `hold_expires_at` absolut ber-zona. Maks. 168 jam dari sekarang & sebelum unit pertama berangkat."""
+    hours: Optional[int] = Field(default=None, ge=1, le=168)
+    hold_expires_at: Optional[str] = Field(default=None, max_length=40)
+    reason: Optional[str] = Field(default="", max_length=200)
+    idempotency_key: Optional[str] = Field(default=None, max_length=64)
+
+
+class GroupCancel(APIModel):
+    reason: Optional[str] = Field(default="", max_length=400)
+
+
+class GroupAvailabilityRequest(APIModel):
+    start_datetime: str = Field(min_length=10, max_length=40)
+    end_datetime: str = Field(min_length=10, max_length=40)
 
 
 class CancelBooking(APIModel):
@@ -271,6 +395,7 @@ class CustomerCreate(APIModel):
     city: Optional[str] = Field(default="", max_length=80)
     address: Optional[str] = Field(default="", max_length=300)
     notes: Optional[str] = Field(default="", max_length=2000)
+    marketing_consent: Optional[bool] = False  # S-14: persetujuan promosi TERCATAT (tidak diasumsikan)
 
 
 class CustomerUpdate(APIModel):
@@ -281,6 +406,7 @@ class CustomerUpdate(APIModel):
     city: Optional[str] = Field(default=None, max_length=80)
     address: Optional[str] = Field(default=None, max_length=300)
     notes: Optional[str] = Field(default=None, max_length=2000)
+    marketing_consent: Optional[bool] = None  # S-14
 
 
 class PaymentCreate(APIModel):
@@ -290,6 +416,72 @@ class PaymentCreate(APIModel):
     method: Optional[str] = "transfer"
     note: Optional[str] = Field(default="", max_length=1000)
     idempotency_key: Optional[str] = None  # anti double-submit: retry/klik-ganda dgn key sama → 1 pembayaran
+    withholding_ref: Optional[str] = Field(default=None, max_length=80)  # L-23: nomor bukti potong (type=pph23)
+    # L-18 (sisa): lebih bayar → kelebihan dicatat sebagai KREDIT pelanggan (wajib eksplisit; tanpa ini tetap 400)
+    accept_overpay: Optional[bool] = False
+
+
+class PaymentReverse(APIModel):
+    """L-18: pembalik pembayaran salah catat (posting negatif berpasangan)."""
+    reason: str = Field(min_length=3, max_length=300)
+
+
+class CustomerCreditApply(APIModel):
+    """L-18: pakai kredit pelanggan (lebih bayar) untuk booking lain pelanggan yang sama."""
+    booking_id: str = Field(min_length=1, max_length=40)
+    amount: Optional[float] = Field(default=None, ge=0, le=10_000_000_000)  # kosong = sebanyak mungkin
+    idempotency_key: Optional[str] = Field(default=None, max_length=64)
+
+
+class CustomerCreditRefund(APIModel):
+    amount: Optional[float] = Field(default=None, ge=0, le=10_000_000_000)  # kosong = seluruh sisa
+    method: Optional[str] = Field(default="transfer", max_length=20)
+    note: Optional[str] = Field(default="", max_length=300)
+    idempotency_key: Optional[str] = Field(default=None, max_length=64)
+
+
+class DriverFeeAdjustment(APIModel):
+    """L-27: penyesuaian fee sopir (owner, alasan wajib). Positif = tambahan, negatif = potongan."""
+    driver_id: str = Field(min_length=1, max_length=40)
+    amount: float = Field(ge=-1_000_000_000, le=1_000_000_000)
+    reason: str = Field(min_length=3, max_length=300)
+    allow_negative: Optional[bool] = False  # potongan melebihi saldo tersedia (sopir berutang) — eksplisit
+
+
+class DriverFeeReverse(APIModel):
+    reason: str = Field(min_length=3, max_length=300)
+    allow_settled: Optional[bool] = False  # fee sudah dicairkan → saldo sopir minus (penyesuaian eksplisit)
+
+
+class CompletedDriverCorrection(APIModel):
+    """L-27: koreksi sopir booking yang SUDAH SELESAI — fee dipindah (balik sopir lama + entri sopir baru)."""
+    driver_id: str = Field(min_length=1, max_length=40)
+    reason: str = Field(min_length=3, max_length=300)
+    allow_settled: Optional[bool] = False
+
+
+class BillAdjustmentCreate(APIModel):
+    """L-18: penyesuaian tagihan booking (biaya tambahan > 0 / potongan < 0) ber-audit."""
+    label: str = Field(min_length=2, max_length=120)
+    amount: float = Field(ge=-1_000_000_000, le=1_000_000_000)
+    reason: Optional[str] = Field(default="", max_length=300)
+
+
+class ArWriteOff(APIModel):
+    """L-17: hapus buku piutang macet (owner) — booking tetap ada, keluar dari daftar piutang."""
+    reason: str = Field(min_length=3, max_length=300)
+
+
+class FinanceControlsUpdate(APIModel):
+    sod_strict: Optional[bool] = None
+    require_idempotency_key: Optional[bool] = None
+    stamp_duty_threshold: Optional[float] = Field(default=None, ge=0, le=1_000_000_000)
+
+
+class CashOpeningUpdate(APIModel):
+    """L-20: saldo kas+bank pada awal bulan `as_of` (YYYY-MM)."""
+    amount: float = Field(ge=-1_000_000_000_000, le=1_000_000_000_000)
+    as_of: str = Field(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
 
 
 # === Phase 3: Public website + lead capture ===
@@ -338,6 +530,8 @@ class PublicBookingCreate(APIModel):
     hp: Optional[str] = ""             # honeypot
     attribution: Optional[dict] = None
     marketing_consent: Optional[bool] = False
+    # L-58: kunci idempoten dari formulir (klik ganda/retry → pesanan yang SAMA, bukan N booking).
+    idempotency_key: Optional[str] = Field(default="", max_length=64)
 
 
 # === Phase 9 / Tahap B · B1: Pricing Engine ===
@@ -398,15 +592,17 @@ class QuotationItemIn(APIModel):
 class QuotationDraftCreate(APIModel):
     """Buat penawaran (QUO-xxxx) — dari lead/customer atau manual.
     Bila `items` kosong → dibangun otomatis dari Pricing Engine (B1)."""
-    lead_id: Optional[str] = None
-    customer_id: Optional[str] = None
-    customer_name: Optional[str] = ""
+    lead_id: Optional[str] = Field(default=None, max_length=64)
+    customer_id: Optional[str] = Field(default=None, max_length=64)
+    customer_name: Optional[str] = Field(default="", max_length=120)  # L-69
     phone: Optional[str] = Field(default="", max_length=24)
     email: Optional[str] = Field(default="", max_length=160)
+    origin: Optional[str] = Field(default="", max_length=160)  # L-37: titik jemput (master pickup_points)
     destination: Optional[str] = Field(default="", max_length=160)
-    trip_date: Optional[str] = None
+    trip_date: Optional[str] = Field(default=None, max_length=40)
     pax: Optional[int] = Field(default=None, ge=0)
-    vehicle_type: Optional[str] = None
+    units: Optional[int] = Field(default=1, ge=1, le=30)  # L-66: jumlah unit armada (>1 = rombongan → grup)
+    vehicle_type: Optional[str] = Field(default=None, max_length=40)
     days: Optional[int] = Field(default=1, ge=0)
     distance_km: Optional[float] = Field(default=0, ge=0)
     items: Optional[List[QuotationItemIn]] = None
@@ -415,64 +611,74 @@ class QuotationDraftCreate(APIModel):
 
 
 class QuotationDraftUpdate(APIModel):
-    customer_name: Optional[str] = None
+    customer_name: Optional[str] = Field(default=None, max_length=120)
     phone: Optional[str] = Field(default=None, max_length=24)
     email: Optional[str] = Field(default=None, max_length=160)
+    origin: Optional[str] = Field(default=None, max_length=160)
     destination: Optional[str] = Field(default=None, max_length=160)
-    trip_date: Optional[str] = None
+    trip_date: Optional[str] = Field(default=None, max_length=40)
     pax: Optional[int] = Field(default=None, ge=0)
+    units: Optional[int] = Field(default=None, ge=1, le=30)
     items: Optional[List[QuotationItemIn]] = None
     notes: Optional[str] = Field(default=None, max_length=2000)
-    valid_until: Optional[str] = None
+    valid_until: Optional[str] = Field(default=None, max_length=40)
 
 
 class QuotationConvert(APIModel):
-    """Konversi penawaran diterima → booking (butuh armada + jadwal)."""
-    vehicle_id: str = Field(min_length=1)
-    driver_id: Optional[str] = None
-    start_datetime: str
-    end_datetime: str
+    """Konversi penawaran diterima → booking (butuh armada + jadwal + titik jemput).
+    L-66: penawaran rombongan (`units` > 1) → isi `vehicle_ids` (satu per unit) → booking multi-unit (grup)."""
+    vehicle_id: Optional[str] = Field(default="", max_length=64)
+    driver_id: Optional[str] = Field(default=None, max_length=64)
+    vehicle_ids: Optional[List[str]] = Field(default=None, max_length=30)
+    driver_ids: Optional[List[Optional[str]]] = Field(default=None, max_length=30)
+    origin: Optional[str] = Field(default=None, max_length=160)       # L-37: titik jemput wajib saat konversi
+    destination: Optional[str] = Field(default=None, max_length=160)  # override destinasi penawaran (master)
+    start_datetime: str = Field(max_length=40)
+    end_datetime: str = Field(max_length=40)
 
 
 # === Phase 4: CRM Internal (pipeline, assignment, activities, broadcast) ===
 class LeadCreate(APIModel):
-    customer_name: str = Field(min_length=1)
+    # L-69/E-58: batas panjang (INV-STR-01) — dulu nama/teks aktivitas tanpa batas.
+    customer_name: str = Field(min_length=1, max_length=120)
     phone: Optional[str] = Field(default="", max_length=24)
     email: Optional[str] = Field(default="", max_length=160)
-    source: Optional[str] = "manual"  # website | whatsapp | manual
+    source: Optional[str] = Field(default="manual", max_length=40)  # website | whatsapp | manual
     destination: Optional[str] = Field(default="", max_length=160)
-    trip_date: Optional[str] = None
+    trip_date: Optional[str] = Field(default=None, max_length=40)
     pax: Optional[int] = Field(default=1, ge=0)
     message: Optional[str] = Field(default="", max_length=4000)
     value: Optional[float] = Field(default=0, ge=0)
-    stage: Optional[str] = "new"
-    assigned_to: Optional[str] = None
+    stage: Optional[str] = Field(default="new", max_length=20)
+    assigned_to: Optional[str] = Field(default=None, max_length=64)
+    marketing_consent: Optional[bool] = False  # S-14: persetujuan promosi TERCATAT (tidak diasumsikan)
 
 
 class LeadUpdate(APIModel):
-    customer_name: Optional[str] = None
+    marketing_consent: Optional[bool] = None  # S-14
+    customer_name: Optional[str] = Field(default=None, max_length=120)
     phone: Optional[str] = Field(default=None, max_length=24)
     email: Optional[str] = Field(default=None, max_length=160)
     destination: Optional[str] = Field(default=None, max_length=160)
-    trip_date: Optional[str] = None
+    trip_date: Optional[str] = Field(default=None, max_length=40)
     pax: Optional[int] = Field(default=None, ge=0)
     message: Optional[str] = Field(default=None, max_length=4000)
     value: Optional[float] = Field(default=None, ge=0)
-    assigned_to: Optional[str] = None
+    assigned_to: Optional[str] = Field(default=None, max_length=64)
 
 
 class LeadStageUpdate(APIModel):
-    stage: str
-    lost_reason: Optional[str] = ""
+    stage: str = Field(max_length=20)
+    lost_reason: Optional[str] = Field(default="", max_length=400)
 
 
 class LeadAssign(APIModel):
-    assigned_to: Optional[str] = None  # None → auto round-robin
+    assigned_to: Optional[str] = Field(default=None, max_length=64)  # None → auto round-robin
 
 
 class LeadActivityCreate(APIModel):
     type: Optional[str] = Field(default="note", max_length=40)  # note | call
-    text: str = Field(min_length=1)
+    text: str = Field(min_length=1, max_length=4000)
 
 
 class LeadConvert(APIModel):
@@ -760,7 +966,7 @@ class DriverCompUpdate(APIModel):
     """Konfigurasi kompensasi per driver (embedded drivers.comp)."""
     base_salary_monthly: Optional[float] = Field(default=None, ge=0)
     commission_per_trip: Optional[float] = Field(default=None, ge=0)
-    commission_pct_revenue: Optional[float] = Field(default=None, ge=0)  # persen
+    commission_pct_revenue: Optional[float] = Field(default=None, ge=0, le=100)  # persen (L-16: ≤ 100)
     allowance_per_km: Optional[float] = Field(default=None, ge=0)
     revenue_base: Optional[str] = None  # trip | booking
     enable_base: Optional[bool] = None

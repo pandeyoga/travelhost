@@ -28,7 +28,7 @@ SSOT                     : memory/INVARIANTS.md        — semua invariant + car
 
 **Definition of Ready (WAJIB terpenuhi sebelum menulis kode):**
 1. **Baca SSOT** `memory/INVARIANTS.md` — pahami SEMUA invariant yang berlaku.
-2. **Baca** `memory/SESSION_HANDOFF.md` + `memory/BUG_REGISTRY.md` — kondisi terakhir & bug lampau.
+2. **Baca** `memory/BUG_REGISTRY.md` (→ register audit hidup di `docs/audit/`) — kondisi terakhir & bug lampau.
 3. **Mapping perubahan:** koleksi/entitas & endpoint yang akan disentuh; peran (RBAC) yang terlibat;
    status/state-machine yang berubah.
 4. **Kontrak API dulu:** tentukan path (`/api/...`), skema request/response, kode status

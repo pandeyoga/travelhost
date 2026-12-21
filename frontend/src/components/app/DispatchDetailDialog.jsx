@@ -6,7 +6,7 @@ import {
 } from "@/components/ui/dialog";
 import { LoadingState, ErrorState } from "@/components/shared/DataStates";
 import { formatCurrency, formatDateTime } from "@/utils/formatters";
-import { backendHref } from "@/lib/mediaKind";
+import { openAuthed } from "@/lib/authedMedia";
 import { bookingStatusLabel, bookingStatusTone, tripStatusLabel, tripStatusTone } from "@/lib/statusLabels";
 
 const ACTOR_LABEL = { ops: "Ops/ERP", driver: "Driver", system: "Sistem" };
@@ -94,7 +94,7 @@ export default function DispatchDetailDialog({ open, onOpenChange, bookingId }) 
                 <h4 className="mb-1 flex items-center gap-1.5 text-[12px] font-bold text-[#126E2C]"><Camera size={13} /> Bukti Layanan (POD)</h4>
                 <p className="text-[12px] text-[#3C3C43]">Penerima: {trip.pod.recipient_name || "-"} · {formatDateTime(trip.pod.at)}</p>
                 {trip.pod.note ? <p className="text-[12px] text-[#6B6B73]">{trip.pod.note}</p> : null}
-                {trip.pod.photo_url ? <a className="text-[12px] font-semibold text-[#007AFF] hover:underline" href={backendHref(trip.pod.photo_url)} target="_blank" rel="noreferrer" data-testid="dd-pod-photo">Lihat foto POD</a> : null}
+                {trip.pod.photo_url ? <button type="button" className="text-[12px] font-semibold text-[#007AFF] hover:underline" onClick={() => openAuthed(trip.pod.photo_url).catch(() => {})} data-testid="dd-pod-photo">Lihat foto POD</button> : null}
               </section>
             ) : null}
 

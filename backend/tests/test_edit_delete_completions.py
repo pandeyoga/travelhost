@@ -112,11 +112,13 @@ def _find_booking_for_invoice(owner_session):
             if i.get("status") in ("draft", "sent", "partial")}
     for status in ("confirmed", "hold", "partial", "on_trip", "done"):
         for b in rows:
+            # Anak grup multi-unit (GRP-xxxx) ditagih lewat invoice GRUP (409 di jalur per unit) → lewati.
             if (b.get("status") == status and float(b.get("total_amount") or 0) > float(b.get("paid_amount") or 0)
-                    and b["id"] not in busy):
+                    and b["id"] not in busy and not b.get("group_code")):
                 return b
-    # fallback any
-    return rows[0] if rows else None
+    # fallback any (booking tunggal)
+    singles = [b for b in rows if not b.get("group_code")]
+    return singles[0] if singles else None
 
 
 class TestInvoices:

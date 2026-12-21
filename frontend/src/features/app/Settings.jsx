@@ -4,7 +4,6 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import apiClient from "@/services/apiClient";
-import { useAuth } from "@/context/AuthContext";
 import { LoadingState } from "@/components/shared/DataStates";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -13,6 +12,8 @@ import AutomationSettings from "@/components/app/AutomationSettings";
 import BookingFlowPanel from "@/components/app/BookingFlowPanel";
 import TransferRoutesPanel from "@/components/app/TransferRoutesPanel";
 import WhatsAppSettings from "@/components/app/WhatsAppSettings";
+import PrivacyGovernancePanel from "@/components/app/PrivacyGovernancePanel";
+import AccountMfaPanel from "@/components/app/AccountMfaPanel";
 import UnitRatesPanel from "@/components/app/UnitRatesPanel";
 import { VEHICLE_TYPES } from "@/lib/vehicleTypes";
 
@@ -48,7 +49,6 @@ function Field({ label, children }) {
 // Tipe armada yang punya tarif harian: SSOT lib/vehicleTypes (sinkron services/pricing).
 
 export default function Settings() {
-  const { user } = useAuth();
   const [loading, setLoading] = useState(true);
   const [denied, setDenied] = useState(false);
   const [company, setCompany] = useState({});
@@ -212,6 +212,8 @@ export default function Settings() {
 
       <AutomationSettings />
       <WhatsAppSettings />
+      <PrivacyGovernancePanel />
+      <AccountMfaPanel />
     </div>
   );
 }

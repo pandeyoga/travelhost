@@ -200,7 +200,8 @@ def test_unpaid_cancellation_fee_is_not_marked_paid(owner, env, db):
                       json={"reason": "uji", "cancellation_fee": 50000})
     assert r.status_code == 200, r.text
     fee = db.invoices.find_one({"booking_id": bk["id"], "type": "cancellation_fee"})
-    assert fee["status"] == "sent" and not fee.get("paid_at")
+    # L-32 (keuangan2): terbit ≠ terkirim — invoice denda belum dibayar lahir `draft` + `issued_at` (dulu `sent`).
+    assert fee["status"] == "draft" and fee.get("issued_at") and not fee.get("sent_at") and not fee.get("paid_at")
 
 
 def test_reschedule_reprices_unless_kept(owner, env):

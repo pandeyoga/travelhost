@@ -8,7 +8,11 @@ Kontrak rute (semua /api):
   GET    /workshops?active=&q=     -> [workshop]
   POST   /workshops                <- WorkshopCreate -> workshop
   PATCH  /workshops/{workshop_id}  <- WorkshopUpdate -> workshop
-  DELETE /workshops/{workshop_id}  -> {deleted, id}
+  DELETE /workshops/{workshop_id}  -> {deleted, id, archived}
+
+L-61: bengkel yang dirujuk riwayat perawatan DIARSIPKAN (soft-delete: `archived`, `active=False`,
+disembunyikan dari daftar & ditolak sebagai pilihan baru) — dulu hapus keras tanpa cek apa pun →
+`maintenance_records.workshop_id` yatim. Tanpa rujukan → hapus keras (di bawah kunci per bengkel).
 """
 from fastapi import APIRouter, Depends, HTTPException, Query
 
@@ -17,6 +21,8 @@ from db import get_db
 from dependencies import get_current_user, require_role
 from schemas import WorkshopCreate, WorkshopUpdate
 from services.audit import record
+from services.availability import named_lock
+from services.master_data import ARCHIVED_FILTER, ref_counts, refs_text
 from services.refs import city_or_400
 
 router = APIRouter(prefix="/api", tags=["workshops"])
@@ -25,8 +31,9 @@ MANAGER = require_role("owner", "ops_admin")
 
 @router.get("/workshops")
 async def list_workshops(active: bool = Query(default=None), q: str = Query(default=None),
+                        include_archived: bool = Query(default=False),
                         user=Depends(get_current_user)):
-    query = {}
+    query = {} if include_archived else dict(ARCHIVED_FILTER)
     if active is not None:
         query["active"] = active
     docs = await get_db().workshops.find(query, {"_id": 0}).sort("name", 1).to_list(500)
@@ -78,7 +85,22 @@ async def delete_workshop(workshop_id: str, user=Depends(MANAGER)):
     rec = await db.workshops.find_one({"id": workshop_id}, {"_id": 0})
     if not rec:
         raise HTTPException(status_code=404, detail="Vendor/bengkel tidak ditemukan")
-    await db.workshops.delete_one({"id": workshop_id})
+    specs = [("perawatan", "maintenance_records", {"workshop_id": workshop_id})]
+    async with named_lock(db, f"workshop:{workshop_id}"):
+        refs = await ref_counts(db, specs)
+        if not refs:
+            await db.workshops.delete_one({"id": workshop_id})
+            refs = await ref_counts(db, specs)  # rujukan yang lahir bersamaan → jangan biarkan yatim
+            if refs:
+                await db.workshops.insert_one(dict(rec))
+        if refs:
+            await db.workshops.update_one({"id": workshop_id}, {"$set": {
+                "archived": True, "active": False, "archived_at": now_iso(),
+                "archived_by": (user or {}).get("id")}})
+    if refs:
+        await record(db, actor=user, action="archive", entity_type="workshop", entity_id=workshop_id,
+                     before=rec, summary=f"Arsipkan vendor/bengkel {rec.get('name')} (dirujuk {refs_text(refs)})")
+        return {"deleted": True, "archived": True, "id": workshop_id, "references": refs}
     await record(db, actor=user, action="delete", entity_type="workshop", entity_id=workshop_id,
                  before=rec, summary=f"Hapus vendor/bengkel {rec.get('name')}")
-    return {"deleted": True, "id": workshop_id}
+    return {"deleted": True, "archived": False, "id": workshop_id}

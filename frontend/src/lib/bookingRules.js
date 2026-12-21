@@ -25,8 +25,19 @@ export const canComplete = (b, now = Date.now()) => {
   return s !== null && s <= now;
 };
 
-export const canPay = (b) => Boolean(b)
-  && !["cancelled", "pending"].includes(b.status) && !["lunas", "selesai"].includes(b.payment_status);
+// Anak grup GRP-xxxx yang uang/batal/jadwal ulangnya dikelola di LEVEL GRUP (cermin backend
+// services/booking_groups.is_group_finance): punya group_code dan mode keuangan bukan rombongan lama
+// (`per_unit_legacy`). Jalur per-unit (bayar/jadwal ulang/batal) untuk unit ini dijawab 409 server →
+// tombolnya disembunyikan dan diganti tautan "Kelola di grup". Ubah (sopir/rute/catatan) tetap per unit.
+export const GROUP_LEGACY_MODE = "per_unit_legacy";
+export const isGroupManaged = (b) => Boolean(b?.group_code) && (b.group_finance_mode || "group") !== GROUP_LEGACY_MODE;
+export const groupPath = (b) => (b?.group_id ? `/app/bookings/groups/${b.group_id}` : "");
+
+// Anak booking multi-unit (group_code) dibayar di level GRUP (alokasi DP-dulu + konfirmasi serentak).
+// Rombongan lama (`per_unit_legacy`) tetap dibayar per unit — server menerimanya (routers/payments.py) dan
+// halaman grupnya mengarahkan ke sini; dulu tombol Bayar ikut tersembunyi (jalan buntu).
+export const canPay = (b) => Boolean(b) && !isGroupManaged(b)
+  && !["cancelled", "pending"].includes(b.status) && b.payment_status !== "lunas"; // L-26: `selesai` lama bukan berarti lunas
 
 export const canSendInvoiceWa = (b) => Boolean(b?.has_invoice);
 

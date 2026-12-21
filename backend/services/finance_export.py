@@ -12,6 +12,7 @@ from reportlab.lib.units import mm
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
+from services.xlsx_safe import defuse_formulas
 
 CAT_LABEL = {"bbm": "BBM", "tol": "Tol", "uang_jalan": "Uang Jalan", "other": "Lainnya"}
 MONTHS_ID = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"]
@@ -157,5 +158,6 @@ def finance_report_xlsx(data: dict) -> bytes:
     autosize(ws4)
 
     out = BytesIO()
+    defuse_formulas(wb)  # R4-30
     wb.save(out)
     return out.getvalue()

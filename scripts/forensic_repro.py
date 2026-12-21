@@ -2,7 +2,7 @@
 """Reproduksi empiris bug kandidat audit forensik — read/write TERISOLASI + CLEANUP.
 Semua objek uji memakai tanggal 2027 (jauh dari data seed) dan dihapus di akhir.
 """
-import asyncio, os, sys, json
+import asyncio, os, json
 import httpx
 from pymongo import MongoClient
 from dotenv import load_dotenv
@@ -71,7 +71,6 @@ async def main():
         r = await c.post(f"{API}/bookings/{bC['id']}/complete", headers=H)
         bk = DB.bookings.find_one({"id": bC["id"]}, {"payment_status": 1, "paid_amount": 1, "total_amount": 1})
         if bk["payment_status"] == "selesai" and bk["paid_amount"] < bk["total_amount"]:
-            ar = (await c.get(f"{API}/finance/ar/overdue", headers=H)).json() if False else None
             note("BUG-C selesai-menutupi-tunggakan", "TERBUKTI",
                  f"paid={bk['paid_amount']}/total={bk['total_amount']} tapi payment_status='{bk['payment_status']}' (tunggakan 2jt tak terlihat di list)")
         else:
@@ -146,7 +145,9 @@ async def main():
             note("BUG-G race-overpayment", "TERBUKTI",
                  f"4 request paralel 800rb utk tagihan 1jt: HTTP={codes}; total dibayar={total_paid:,.0f} > total={bkG['total_amount']:,.0f} (INV-2 DILANGGAR saat balapan)")
         else:
-            note("BUG-G race-overpayment", "TIDAK TERBUKTI (single-worker serialize)",
+            # Koreksi L-78 (audit 2026-12-16): BUKAN karena "single-worker men-serialize request" —
+            # asyncio menyelang request di tiap await; yang menahan adalah guard atomik RC-01.
+            note("BUG-G race-overpayment", "TIDAK TERBUKTI (guard atomik RC-01 menahan)",
                  f"HTTP={codes}; total_paid={total_paid}")
 
     # ============ CLEANUP total (kembalikan kondisi DB)

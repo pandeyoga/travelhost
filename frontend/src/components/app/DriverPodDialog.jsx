@@ -8,8 +8,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-
-const BACKEND = process.env.REACT_APP_BACKEND_URL || "";
+import { useAuthedObjectUrl } from "@/lib/authedMedia";
 
 export default function DriverPodDialog({ open, task, onOpenChange, onSaved }) {
   const [recipient, setRecipient] = useState("");
@@ -44,7 +43,7 @@ export default function DriverPodDialog({ open, task, onOpenChange, onSaved }) {
     } finally { setSaving(false); }
   };
 
-  const existingPhoto = task?.pod?.photo_url ? `${BACKEND}${task.pod.photo_url}` : null;
+  const existingPhoto = useAuthedObjectUrl(open ? task?.pod?.photo_url : null);
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>

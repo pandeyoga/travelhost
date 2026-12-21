@@ -32,8 +32,10 @@ import DepartureDetailPanel from "@/components/app/calendar/DepartureDetailPanel
 import ScheduleShareDialog from "@/components/app/calendar/ScheduleShareDialog";
 import {
   STATUS_TONE, TONE_DOT, STATUS_LEGEND, VEHICLE_PALETTE, MONTHS, STATUS_FILTERS,
-  buildGrid, dayKey, dayKeyOfIso, packLanes, startOfDay, startOfWeek, weekLabelOf, ymOf,
+  buildGrid, bucketByDay, dateOfKey, dayKey, dayKeyOfIso, dayStartMs, hourOfIso, overlapsRange, packLanes,
+  startOfWeek, usesUnit, weekLabelOf, ymOf,
 } from "@/components/app/calendar/calendarCore";
+import { shiftDate, toInstant, wibToday } from "@/lib/wibTime";
 
 function Dot({ color }) {
   return <span className="inline-block h-2 w-2 shrink-0 rounded-full" style={{ background: color }} aria-hidden="true" />;
@@ -58,7 +60,8 @@ export default function DepartureCalendar() {
 
   const [view, setView] = useState("month");          // month | week
   const [colorMode, setColorMode] = useState("status"); // status | vehicle
-  const [viewDate, setViewDate] = useState(() => new Date());
+  // Tanggal kalender yang dilihat = "hari ini" WIB (bukan tanggal zona perangkat).
+  const [viewDate, setViewDate] = useState(() => dateOfKey(wibToday()));
 
   const [events, setEvents] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -192,47 +195,58 @@ export default function DepartureCalendar() {
     return true;
   }), [events, statusFilter, vehicleFilter, query, riskFilter, riskMap]);
 
-  const byDay = useMemo(() => {
-    const m = {};
-    filtered.forEach((e) => { const k = dayKeyOfIso(e.start_datetime); if (!k) return; (m[k] = m[k] || []).push(e); });
-    Object.values(m).forEach((list) => list.sort((a, b) => (a.start_datetime || "").localeCompare(b.start_datetime || "")));
-    return m;
-  }, [filtered]);
+  // Booking multi-hari muncul di SETIAP tanggal pemakaian unit (berangkat → sedang jalan → kembali).
+  const byDay = useMemo(() => bucketByDay(filtered), [filtered]);
 
   const cells = useMemo(() => buildGrid(viewDate), [viewDate]);
   const weekDays = useMemo(() => Array.from({ length: 7 }, (_, i) => {
     const d = new Date(range.start); d.setDate(range.start.getDate() + i); return d;
   }), [range.start]);
-  const todayKey = dayKey(new Date());
-  const monthTotal = filtered.length;
+  const todayKey = wibToday();
+  // Hitungan header: booking unik yang memakai unit di bulan/minggu yang tampil (bukan per hari), batas
+  // 00.00 WIB. Booking batal tidak memakai unit → dihitung terpisah (kecuali saringan = Dibatalkan).
+  const periodCounts = useMemo(() => {
+    const first = view === "week" ? dayKey(range.start) : `${ymOf(viewDate)}-01`;
+    const next = view === "week" ? shiftDate(dayKey(range.end), 1) : `${ymOf(new Date(viewDate.getFullYear(), viewDate.getMonth() + 1, 1))}-01`;
+    const inPeriod = filtered.filter((ev) => overlapsRange(ev, dayStartMs(first), dayStartMs(next)));
+    const active = inPeriod.filter(usesUnit).length;
+    return { active, cancelled: inPeriod.length - active, all: inPeriod.length };
+  }, [filtered, view, viewDate, range.start, range.end]);
+  const monthTotal = periodCounts.all;
 
   const week = useMemo(() => {
     if (view !== "week") return null;
-    const wStart = startOfDay(weekDays[0]).getTime();
-    const wEnd = startOfDay(weekDays[6]).getTime() + 86400000;
+    // Kolom hari = 00.00–24.00 WIB; jam blok = jam WIB (apa pun zona perangkat).
+    const wStart = dayStartMs(dayKey(weekDays[0]));
+    const wEnd = dayStartMs(shiftDate(dayKey(weekDays[6]), 1));
+    // Batal = penanda 1 jam di jam berangkat (unit tidak terpakai sepanjang rentangnya).
+    const endMs = (e, s) => {
+      const en = toInstant(e.end_datetime).getTime();
+      return !usesUnit(e) || Number.isNaN(en) ? s + 3600000 : en;
+    };
     const inWeek = filtered.filter((e) => {
-      const s = new Date(e.start_datetime).getTime(); const en = new Date(e.end_datetime).getTime();
+      const s = toInstant(e.start_datetime).getTime();
       if (Number.isNaN(s)) return false;
-      const end = Number.isNaN(en) ? s + 3600000 : en;
-      return end > wStart && s < wEnd;
+      return endMs(e, s) > wStart && s < wEnd;
     });
     let minH = 6, maxH = 20;
     inWeek.forEach((e) => {
-      const s = new Date(e.start_datetime); const en = new Date(e.end_datetime);
-      if (!Number.isNaN(s.getTime())) minH = Math.min(minH, s.getHours());
-      if (!Number.isNaN(en.getTime())) maxH = Math.max(maxH, en.getHours() + (en.getMinutes() > 0 || (en.getHours() === s.getHours() && en.getDate() === s.getDate()) ? 1 : 0));
+      const s = toInstant(e.start_datetime).getTime();
+      const en = endMs(e, s);
+      const sh = hourOfIso(s); const eh = hourOfIso(en);
+      minH = Math.min(minH, Math.floor(sh));
+      maxH = Math.max(maxH, Math.ceil(eh) + (eh === sh && dayKeyOfIso(en) === dayKeyOfIso(s) ? 1 : 0));
     });
     minH = Math.max(0, Math.min(minH, 8));
     maxH = Math.min(24, Math.max(maxH, 18));
     if (maxH <= minH) maxH = minH + 6;
     const hours = Array.from({ length: maxH - minH + 1 }, (_, i) => minH + i);
     const columns = weekDays.map((day) => {
-      const ds = startOfDay(day).getTime(); const de = ds + 86400000;
+      const ds = dayStartMs(dayKey(day)); const de = ds + 86400000;
       const segs = [];
       inWeek.forEach((e) => {
-        const s = new Date(e.start_datetime).getTime();
-        const enRaw = new Date(e.end_datetime).getTime();
-        const en = Number.isNaN(enRaw) ? s + 3600000 : enRaw;
+        const s = toInstant(e.start_datetime).getTime();
+        const en = endMs(e, s);
         const os = Math.max(s, ds); const oe = Math.min(en, de);
         if (oe <= os) return;
         let startH = (os - ds) / 3600000;
@@ -263,10 +277,11 @@ export default function DepartureCalendar() {
 
   // Dari panel "Perlu Perhatian": lompat ke tanggalnya + buka detail (pindah bulan bila perlu).
   const openFromAttention = (item) => {
-    const d = new Date(item.start_datetime);
-    if (!Number.isNaN(d.getTime())) {
+    const dk = dayKeyOfIso(item.start_datetime);  // tanggal WIB keberangkatan
+    if (dk) {
+      const d = dateOfKey(dk);
       if (d.getMonth() !== viewDate.getMonth() || d.getFullYear() !== viewDate.getFullYear()) setViewDate(d);
-      setSelectedDay(dayKey(d));
+      setSelectedDay(dk);
     }
     setSelectedId(null);
     openDetail(item.booking_id);
@@ -281,7 +296,7 @@ export default function DepartureCalendar() {
     });
     setSelectedDay(null); backToDay();
   };
-  const gotoToday = () => { const now = new Date(); setViewDate(now); setSelectedDay(dayKey(now)); backToDay(); };
+  const gotoToday = () => { const tk = wibToday(); setViewDate(dateOfKey(tk)); setSelectedDay(tk); backToDay(); };
 
   const afterMutation = () => { reload(); if (selectedId) openDetail(selectedId); };
 
@@ -341,7 +356,11 @@ export default function DepartureCalendar() {
           <button className="secondary-button" onClick={gotoToday} data-testid="dc-today">Hari ini</button>
           <Segmented value={view} onChange={(v) => { setView(v); backToDay(); }} testId="dc-view"
             options={[{ v: "month", l: "Bulan", icon: LayoutGrid }, { v: "week", l: "Minggu", icon: Columns3 }]} />
-          <span className="ml-1 hidden text-[12px] tabular-nums text-[#8E8E93] sm:inline" data-testid="dc-month-total">{monthTotal} keberangkatan</span>
+          <span className="ml-1 hidden text-[12px] tabular-nums text-[#8E8E93] sm:inline" data-testid="dc-month-total"
+            title="Jadwal yang memakai unit pada periode ini; booking batal tidak memakai unit">
+            {statusFilter === "cancelled" ? `${periodCounts.cancelled} batal` : `${periodCounts.active} jadwal`}
+            {statusFilter !== "cancelled" && periodCounts.cancelled ? ` · ${periodCounts.cancelled} batal` : ""}
+          </span>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <CalendarExportPanel

@@ -1,0 +1,115 @@
+# Gate CI backend (audit 2026-12-16 L-81 / R1-15, keputusan pemilik KP-15 "CI wajib + review manusia").
+# Job `static`  : tanpa database — flake8 F/E9, sintaks skrip shell, guardrail statis (+ self-test mutasi).
+# Job `integrity`: MongoDB efemeral (service container) — seed demo, pemeriksa integritas & skema
+#                  BACA-SAJA, backend hidup, uji konkurensi PARALEL nyata, tes regresi infra.
+# Jadikan kedua job "required status checks" di branch protection `main` (GitHub → Settings → Branches).
+name: backend
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.11"  # sama dengan deploy/Dockerfile.backend
+
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - name: Dependensi (tanpa paket internal Emergent, seperti Dockerfile)
+        run: |
+          grep -viE '^(emergentintegrations|litellm)([=<>@ ]|$)' backend/requirements.txt > /tmp/req.txt
+          pip install -r /tmp/req.txt flake8
+      - name: flake8 --select=F,E9 (kode aplikasi + skrip gate)
+        # Baseline pelanggaran LAMA per berkas (jangan ditambah; hapus saat berkasnya dirapikan).
+        run: |
+          flake8 --select=F,E9 \
+            --per-file-ignores="backend/routers/driver.py:F401 backend/services/analytics.py:F841 backend/services/exporter.py:F401 backend/services/payroll_export.py:F541 backend/services/quotations.py:F401 scripts/guardrails/verify_identity_race.py:F401 scripts/guardrails/verify_ssot_relations.py:F401" \
+            backend/server.py backend/db.py backend/core_utils.py backend/dependencies.py \
+            backend/permissions_config.py backend/schemas*.py backend/routers backend/services \
+            backend/tests/test_fix_*.py scripts/guardrails scripts/verify_*.py scripts/seed_data.py \
+            scripts/import_content.py deploy/create_owner.py
+      - name: Sintaks skrip shell
+        run: for f in deploy/*.sh scripts/*.sh; do bash -n "$f" || exit 1; done
+      - name: Kontrak nama koleksi
+        run: python scripts/verify_contract.py --all
+      - name: Guardrail statis (tanpa DB)
+        env:
+          MONGO_URL: mongodb://127.0.0.1:1
+          DB_NAME: ci_static
+        run: |
+          set -e
+          for g in verify_numeric_bounds verify_reservation_locks verify_group_writers verify_rbac_guards verify_guardrail_registry \
+                   verify_auth_coverage verify_effort_quality verify_conversion_hooks verify_ads_write_safety \
+                   verify_audience_consent verify_secret_exposure verify_landing_contract verify_media_safety \
+                   verify_media_unified verify_price_master verify_theme_contrast \
+                   selftest_media_unified selftest_theme_contrast; do
+            echo "::group::$g"; python "scripts/guardrails/$g.py"; echo "::endgroup::"
+          done
+
+  integrity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      mongo:
+        image: mongo:7
+        ports: ["27017:27017"]
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.runCommand({ping:1}).ok'"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      MONGO_URL: mongodb://127.0.0.1:27017
+      DB_NAME: ci_travel
+      CORS_ORIGINS: "*"
+      PUBLIC_SITE_URL: http://localhost:3000
+      LEAD_ADS_WEBHOOK_SECRET: ci-lead-ads-secret
+      API_BASE: http://127.0.0.1:8001
+      REACT_APP_BACKEND_URL: http://127.0.0.1:8001
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - name: Dependensi
+        run: |
+          grep -viE '^(emergentintegrations|litellm)([=<>@ ]|$)' backend/requirements.txt > /tmp/req.txt
+          pip install -r /tmp/req.txt pytest pytest-xdist httpx requests
+      - name: Seed demo (keluaran disembunyikan — berisi kata sandi demo)
+        run: python scripts/seed_data.py > /dev/null
+      - name: Pemeriksa integritas & skema (baca-saja)
+        run: |
+          python scripts/verify_data_integrity.py --json /tmp/integrity.json
+          python scripts/verify_schema.py
+      - name: Jalankan backend
+        working-directory: backend
+        run: |
+          nohup uvicorn server:app --host 127.0.0.1 --port 8001 > /tmp/backend.log 2>&1 &
+          for i in $(seq 1 60); do curl -fsS http://127.0.0.1:8001/api/ >/dev/null && exit 0; sleep 2; done
+          cat /tmp/backend.log; exit 1
+      - name: Uji konkurensi paralel (RC-01 / INV-2 / INV-4 / INV-8)
+        run: python scripts/verify_concurrency.py
+      - name: Tes regresi infra & integritas
+        working-directory: backend
+        run: python -m pytest tests/test_fix_infra.py -q -p no:cacheprovider
+      - name: Integritas sesudah uji (data uji wajib bersih)
+        run: python scripts/verify_data_integrity.py
+      - name: Log backend (bila gagal)
+        if: failure()
+        run: tail -200 /tmp/backend.log || true

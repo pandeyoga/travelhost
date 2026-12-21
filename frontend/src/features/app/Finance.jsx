@@ -4,7 +4,7 @@ import { toast } from "sonner";
 import {
   Banknote, Wallet, TrendingUp, Percent, Plus, FileText, Receipt, Download,
   PieChart as PieIcon, Calendar, FileSpreadsheet, Wrench, Truck,
-  GitCompareArrows, Waves, Send, Loader2, Users, Pencil, Trash2,
+  GitCompareArrows, Waves, Send, Loader2, Users, Pencil, Trash2, Undo2,
 } from "lucide-react";
 import apiClient from "@/services/apiClient";
 import { LoadingState, EmptyState, ErrorState } from "@/components/shared/DataStates";
@@ -19,11 +19,13 @@ import FinanceCashflow from "@/components/app/FinanceCashflow";
 import FinanceReceivables from "@/components/app/FinanceReceivables";
 import PayrollManager from "@/components/app/PayrollManager";
 import DriverWithdrawalsPanel from "@/components/app/DriverWithdrawalsPanel";
+import FinanceRefunds from "@/components/app/FinanceRefunds";
 import ReceiptsPanel, { openPdf } from "@/components/app/ReceiptsPanel";
 import { Eye, ReceiptText } from "lucide-react";
 import { useAuth } from "@/context/AuthContext";
 import { canAccess } from "@/config/navigationConfig";
 import { CAT_LABEL, lastMonths } from "@/lib/financeLabels";
+import { INVOICE_STATUS } from "@/lib/statusLabels";
 
 const TABS = [
   ["pl", "Laba-Rugi", TrendingUp],
@@ -33,26 +35,25 @@ const TABS = [
   ["ar", "Piutang", Wallet],
   ["recon", "Rekonsiliasi", GitCompareArrows],
   ["cashflow", "Arus Kas", Waves],
+  ["refunds", "Refund", Undo2],
   ["payroll", "Payroll", Users],
   ["fees", "Fee Driver", Banknote],
 ];
-const INV_STATUS = {
-  draft: { l: "Draft", tone: "neutral" },
-  sent: { l: "Terkirim", tone: "info" },
-  partial: { l: "Sebagian", tone: "warning" },
-  paid: { l: "Lunas", tone: "success" },
-  void: { l: "Batal", tone: "danger" },
-};
+// Label status invoice = SSOT lib/statusLabels (sama dengan PDF invoice & halaman grup).
+const INV_STATUS = Object.fromEntries(Object.entries(INVOICE_STATUS).map(([k, v]) => [k, { l: v.label, tone: v.tone }]));
 const KIND_TONE = { dp: "tone-warning", settlement: "tone-info", full: "tone-neutral" };
 
+// Ponsel (≈390px): angka rupiah 24px dulu melebar keluar kartu. Sekarang baris KPI selebar halaman
+// (2 kolom < lg, 4 kolom ≥ lg), font mengecil saat kartu sempit, dan angka sangat besar turun baris
+// di spasi ("Rp" / angka), bukan meluap.
 function Kpi({ icon: Icon, label, value, color, isPct }) {
   return (
-    <div className="kpi-card" data-testid={`fin-kpi-${label}`}>
-      <div className="kpi-top">
-        <span className="kpi-icon" style={{ background: `${color}18` }}><Icon size={16} style={{ color }} /></span>
-        <span className="kpi-label">{label}</span>
+    <div className="kpi-card min-w-0 !p-3 sm:!p-4" data-testid={`fin-kpi-${label}`}>
+      <div className="kpi-top min-w-0">
+        <span className="kpi-icon shrink-0" style={{ background: `${color}18` }}><Icon size={16} style={{ color }} /></span>
+        <span className="kpi-label truncate">{label}</span>
       </div>
-      <p className="kpi-value tabular-nums">{isPct ? `${value || 0}%` : formatCurrency(value || 0)}</p>
+      <p className="kpi-value tabular-nums break-words !text-[18px] sm:!text-[24px] lg:!text-[18px] xl:!text-[24px]">{isPct ? `${value || 0}%` : formatCurrency(value || 0)}</p>
     </div>
   );
 }
@@ -103,13 +104,13 @@ export default function Finance() {
   return (
     <div className="space-y-4" data-testid="finance-page">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="grid flex-1 grid-cols-2 gap-3 sm:grid-cols-4">
+        <div className="grid w-full grid-cols-2 gap-2 sm:gap-3 lg:grid-cols-4">
           <Kpi icon={Banknote} label="Pemasukan" value={s.revenue} color="#0058CC" />
           <Kpi icon={Receipt} label="Pengeluaran" value={s.expenses} color="#FF3B30" />
           <Kpi icon={TrendingUp} label="Laba Bersih" value={s.profit} color="#34C759" />
           <Kpi icon={Wallet} label="Piutang (AR)" value={s.outstanding_ar} color="#FF9500" />
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Calendar size={15} className="text-[#8E8E93]" />
           <Select value={period} onValueChange={setPeriod}>
             <SelectTrigger className="w-[160px]" data-testid="finance-period"><SelectValue /></SelectTrigger>
@@ -139,6 +140,7 @@ export default function Finance() {
       {tab === "ar" && <FinanceReceivables onChanged={loadSummary} />}
       {tab === "recon" && <FinanceReconciliation onChanged={loadSummary} />}
       {tab === "cashflow" && <FinanceCashflow />}
+      {tab === "refunds" && <FinanceRefunds onChanged={loadSummary} />}
       {tab === "payroll" && <PayrollManager onChanged={loadSummary} />}
       {tab === "fees" && <DriverWithdrawalsPanel onChanged={loadSummary} />}
     </div>
@@ -149,14 +151,16 @@ function ProfitLoss({ period }) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  // L-22: basis kas (default, laporan lama) atau varian AKRUAL (perlu dikonfirmasi ke konsultan).
+  const [basis, setBasis] = useState("cash");
 
   const load = useCallback(() => {
     setLoading(true);
-    apiClient.get(`/finance/pl-full?period=${period}`)
+    apiClient.get(`/finance/pl-full?period=${period}&basis=${basis}`)
       .then((r) => { setData(r.data); setError(null); })
       .catch(() => setError("Gagal memuat laba-rugi"))
       .finally(() => setLoading(false));
-  }, [period]);
+  }, [period, basis]);
   useEffect(() => { load(); }, [load]);
 
   if (loading) return <LoadingState rows={3} testId="pl-loading" />;
@@ -168,17 +172,37 @@ function ProfitLoss({ period }) {
   const units = Array.isArray(data.per_unit) ? data.per_unit : [];
   const profitPositive = (data.profit || 0) >= 0;
 
+  const accrual = data.basis === "accrual";
+  const lines = accrual ? [
+    ["Pendapatan diakui (booking selesai)", data.revenue_breakdown?.services, "#0058CC"],
+    ["Pendapatan denda pembatalan", data.revenue_breakdown?.cancellation_fees, "#0058CC"],
+    ["Biaya Operasional", data.operational_expenses, "#FF3B30"],
+    ["Biaya Perawatan", data.maintenance_cost, "#FF9500"],
+    ["Piutang dihapuskan", data.written_off, "#C0271E"],
+    ["Total Biaya", data.total_cost, "#C0271E"],
+  ] : [
+    ["Pemasukan (cash-in)", data.revenue, "#0058CC"],
+    ["Biaya Operasional", data.operational_expenses, "#FF3B30"],
+    ["Biaya Perawatan", data.maintenance_cost, "#FF9500"],
+    ["Total Biaya", data.total_cost, "#C0271E"],
+  ];
+
   return (
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-2" data-testid="pl-panel">
       <section className="section-card">
-        <div className="section-head"><div className="flex items-center gap-2"><TrendingUp size={16} className="text-[#34C759]" /><h2>Ringkasan Laba-Rugi</h2></div></div>
+        <div className="section-head">
+          <div className="flex items-center gap-2"><TrendingUp size={16} className="text-[#34C759]" /><h2>Ringkasan Laba-Rugi</h2></div>
+          <div className="flex gap-1" data-testid="pl-basis">
+            {[["cash", "Kas"], ["accrual", "Akrual"]].map(([k, l]) => (
+              <button key={k} className={`tab-button ${basis === k ? "active" : ""}`} onClick={() => setBasis(k)} data-testid={`pl-basis-${k}`}>{l}</button>
+            ))}
+          </div>
+        </div>
         <div className="section-body space-y-3">
-          {[
-            ["Pemasukan (cash-in)", data.revenue, "#0058CC"],
-            ["Biaya Operasional", data.operational_expenses, "#FF3B30"],
-            ["Biaya Perawatan", data.maintenance_cost, "#FF9500"],
-            ["Total Biaya", data.total_cost, "#C0271E"],
-          ].map(([l, v, c]) => (
+          {accrual ? (
+            <p className="rounded-[10px] bg-[#FFF4E5] px-3 py-2 text-[11.5px] text-[#8C4A00]" data-testid="pl-accrual-note">{data.basis_note}</p>
+          ) : null}
+          {lines.map(([l, v, c]) => (
             <div key={l} className="flex items-center justify-between rounded-[10px] border border-[#F2F2F5] px-3 py-2.5">
               <span className="text-[13px] text-[#3C3C43]">{l}</span>
               <span className="text-[14px] font-bold tabular-nums" style={{ color: c }}>{formatCurrency(v)}</span>
@@ -192,6 +216,12 @@ function ProfitLoss({ period }) {
             <span className="flex items-center gap-1"><Percent size={13} /> Margin</span>
             <span className="font-semibold tabular-nums text-[#1C1C1E]">{data.margin || 0}%</span>
           </div>
+          {accrual ? (
+            <div className="space-y-1 px-1 text-[12px] text-[#6B6B73]" data-testid="pl-accrual-extra">
+              <div className="flex justify-between"><span>Kas diterima periode ini</span><span className="tabular-nums">{formatCurrency(data.cash_received)}</span></div>
+              <div className="flex justify-between"><span>Uang muka diterima (kewajiban, akhir periode)</span><span className="tabular-nums font-semibold text-[#1C1C1E]">{formatCurrency(data.deferred_revenue)}</span></div>
+            </div>
+          ) : null}
         </div>
       </section>
 

@@ -37,12 +37,23 @@ import logging
 import re
 from pathlib import Path
 
+from pymongo.errors import DuplicateKeyError
+
 from core_utils import new_id, now_iso, safe_doc
 from services import media_store as ms
 
 logger = logging.getLogger("travel_fleet.media_lib")
 
 MEDIA = "media_assets"
+# A1-02 (audit 2026-12-16): bukti transfer DP pelanggan & bukti pencairan fee sopir adalah data
+# keuangan/pribadi — dulu ikut tampil di Media Library bersama (marketing bisa melihat, mengunduh,
+# mengganti, menghapus). Aset dari sumber ini disembunyikan dari SEMUA operasi pustaka.
+PRIVATE_SOURCES = ("payment_proof", "withdrawal")
+# E-04: gambar dokumen (logo/tanda tangan/stempel) dirujuk doc_assets lewat storage_path — "ganti
+# berkas"/hapus dari pustaka dulu menghapus berkas aslinya (PDF invoice rusak) dan siapa pun ber-section
+# media (marketing) bisa mengganti tanda tangan perusahaan. Dikelola hanya dari menu Dokumen.
+LIBRARY_HIDDEN_SOURCES = PRIVATE_SOURCES + ("documents",)
+NOT_PRIVATE = {"source": {"$nin": list(LIBRARY_HIDDEN_SOURCES)}}
 FOLDERS = "media_folders"
 LANDING_PAGES = "landing_pages"
 
@@ -125,7 +136,15 @@ async def ensure_indexes(db):
     await db[MEDIA].create_index(
         "legacy_key", unique=True,
         partialFilterExpression={"legacy_key": {"$type": "string"}})
-    await db[FOLDERS].create_index([("parent_id", 1), ("name", 1)])
+    # L-82 / R4-31: nama folder UNIK per induk di tingkat database — dulu cari-lalu-buat tanpa unik,
+    # sehingga dua unggahan bukti pertama bersamaan membuat folder "Bukti Pembayaran" kembar (atau 500).
+    # Data kembar lama digabung oleh migrasi `2026-12-16-media-folders-unique-parent-name`.
+    await db[FOLDERS].create_index([("parent_id", 1), ("name", 1)], unique=True, name="parent_id_1_name_1")
+    # L-82: impor konten paralel dulu menghasilkan foto kembar ber-`import_key` sama. Unik untuk aset
+    # AKTIF saja (impor `--force` menghapus-lunak yang lama lalu membuat baru dengan kunci yang sama).
+    await db[MEDIA].create_index(
+        "import_key", unique=True, name="import_key_active_unique",
+        partialFilterExpression={"import_key": {"$type": "string"}, "deleted": False})
 
 
 # --------------------------------------------------------------------------- folder
@@ -203,8 +222,29 @@ async def create_folder(db, name: str, parent_id: str, user: dict) -> dict:
     doc = {"id": new_id("mdf"), "name": clean, "parent_id": parent,
            "created_by": (user or {}).get("email") or "", "created_at": now_iso(),
            "updated_at": now_iso()}
-    await db[FOLDERS].insert_one(dict(doc))
+    try:
+        await db[FOLDERS].insert_one(dict(doc))
+    except DuplicateKeyError:  # balapan: pembuat paralel menang di indeks unik (parent_id, name)
+        raise MediaLibError(f"Folder '{clean}' sudah ada di lokasi ini") from None
     return safe_doc(doc)
+
+
+async def ensure_folder(db, name: str, parent_id: str, user: dict) -> str:
+    """Cari-ATAU-buat folder secara atomik → id folder (L-82). Dipakai jalur sistem (bukti transfer,
+    impor konten, impor aset lama) yang dulu cari-lalu-buat sendiri sehingga dua permintaan paralel
+    menghasilkan folder kembar atau HTTP 500."""
+    parent = str(parent_id or "").strip()
+    clean = sanitize_text(name, 60)
+    found = await db[FOLDERS].find_one({"parent_id": parent, "name": clean}, {"_id": 0, "id": 1})
+    if found:
+        return found["id"]
+    try:
+        return (await create_folder(db, clean, parent, user))["id"]
+    except MediaLibError:
+        again = await db[FOLDERS].find_one({"parent_id": parent, "name": clean}, {"_id": 0, "id": 1})
+        if again:
+            return again["id"]
+        raise
 
 
 async def update_folder(db, folder_id: str, name=None, parent_id=None) -> dict:
@@ -240,7 +280,10 @@ async def update_folder(db, folder_id: str, name=None, parent_id=None) -> dict:
     if dup:
         raise MediaLibError("Sudah ada folder dengan nama itu di lokasi tujuan")
     patch["updated_at"] = now_iso()
-    await db[FOLDERS].update_one({"id": folder_id}, {"$set": patch})
+    try:
+        await db[FOLDERS].update_one({"id": folder_id}, {"$set": patch})
+    except DuplicateKeyError:  # balapan dgn rename/buat paralel (indeks unik parent_id+name)
+        raise MediaLibError("Sudah ada folder dengan nama itu di lokasi tujuan") from None
     return safe_doc({**doc, **patch})
 
 
@@ -250,6 +293,15 @@ async def delete_folder(db, folder_id: str) -> dict:
     if not doc:
         raise MediaLibError("Folder tidak ditemukan")
     parent = doc.get("parent_id") or ROOT
+    # L-82: subfolder yang dinaikkan tak boleh bentrok nama dengan saudara di induk (indeks unik) —
+    # tolak SEBELUM memindahkan apa pun agar tidak ada pemindahan setengah jalan.
+    subs = [d for d in await db[FOLDERS].find({"parent_id": folder_id}, {"_id": 0}).to_list(None)
+            if d.get("parent_id") == folder_id]
+    siblings = {d.get("name") for d in await db[FOLDERS].find({"parent_id": parent}, {"_id": 0}).to_list(None)
+                if (d.get("parent_id") or ROOT) == parent and d.get("id") != folder_id}
+    clash = sorted({d.get("name") for d in subs} & siblings)
+    if clash:
+        raise MediaLibError(f"Subfolder '{clash[0]}' sudah ada di folder induk — ganti nama salah satunya dulu")
     moved = await db[MEDIA].update_many({"folder_id": folder_id},
                                         {"$set": {"folder_id": parent, "updated_at": now_iso()}})
     subs = await db[FOLDERS].update_many({"parent_id": folder_id},
@@ -261,7 +313,7 @@ async def delete_folder(db, folder_id: str) -> dict:
 
 # --------------------------------------------------------------------------- aset
 async def asset_or_404(db, media_id: str, include_deleted: bool = False) -> dict:
-    query = {"id": str(media_id or "").strip()}
+    query = {"id": str(media_id or "").strip(), **NOT_PRIVATE}
     if not include_deleted:
         query["deleted"] = {"$ne": True}
     doc = await db[MEDIA].find_one(query, {"_id": 0})
@@ -271,7 +323,7 @@ async def asset_or_404(db, media_id: str, include_deleted: bool = False) -> dict
 
 
 async def list_assets(db, q=None, kind=None, folder_id=None, limit=60, offset=0) -> dict:
-    query = {"deleted": {"$ne": True}}
+    query = {"deleted": {"$ne": True}, **NOT_PRIVATE}
     if kind in ("image", "video"):
         query["kind"] = kind
     if folder_id is not None:
@@ -288,8 +340,8 @@ async def list_assets(db, q=None, kind=None, folder_id=None, limit=60, offset=0)
     rows = await db[MEDIA].find(query, {"_id": 0}).sort("created_at", -1) \
         .skip(offset).limit(limit).to_list(limit)
     counts = {
-        "image": await db[MEDIA].count_documents({"deleted": {"$ne": True}, "kind": "image"}),
-        "video": await db[MEDIA].count_documents({"deleted": {"$ne": True}, "kind": "video"}),
+        "image": await db[MEDIA].count_documents({"deleted": {"$ne": True}, "kind": "image", **NOT_PRIVATE}),
+        "video": await db[MEDIA].count_documents({"deleted": {"$ne": True}, "kind": "video", **NOT_PRIVATE}),
     }
     counts["all"] = counts["image"] + counts["video"]
     return {"assets": safe_doc([public_doc(r) for r in rows]), "total": total,
@@ -321,7 +373,7 @@ async def move_assets(db, ids: list, folder_id: str) -> int:
     fid = str(folder_id or ROOT).strip()
     if fid:
         await folder_or_404(db, fid)
-    res = await db[MEDIA].update_many({"id": {"$in": clean_ids}, "deleted": {"$ne": True}},
+    res = await db[MEDIA].update_many({"id": {"$in": clean_ids}, "deleted": {"$ne": True}, **NOT_PRIVATE},
                                       {"$set": {"folder_id": fid, "updated_at": now_iso()}})
     return int(res.modified_count)
 
@@ -330,7 +382,7 @@ async def soft_delete_assets(db, ids: list) -> dict:
     clean_ids = [str(i).strip() for i in (ids or []) if str(i).strip()][:MAX_BULK]
     if not clean_ids:
         raise MediaLibError("Pilih minimal satu aset")
-    rows = await db[MEDIA].find({"id": {"$in": clean_ids}, "deleted": {"$ne": True}},
+    rows = await db[MEDIA].find({"id": {"$in": clean_ids}, "deleted": {"$ne": True}, **NOT_PRIVATE},
                                 {"_id": 0, "id": 1, "original_filename": 1}).to_list(MAX_BULK)
     if not rows:
         raise MediaLibError("Aset media tidak ditemukan")
@@ -459,11 +511,7 @@ LEGACY_FOLDER_NAME = "CMS Lama (impor)"
 
 
 async def _legacy_folder_id(db, user: dict) -> str:
-    doc = await db[FOLDERS].find_one({"name": LEGACY_FOLDER_NAME, "parent_id": ROOT}, {"_id": 0, "id": 1})
-    if doc:
-        return doc["id"]
-    created = await create_folder(db, LEGACY_FOLDER_NAME, ROOT, user)
-    return created["id"]
+    return await ensure_folder(db, LEGACY_FOLDER_NAME, ROOT, user)
 
 
 async def import_legacy(db, user: dict) -> dict:
@@ -507,3 +555,123 @@ async def import_legacy(db, user: dict) -> dict:
                 result["errors"].append(f"{path.name}: {exc}")
             logger.warning("impor aset lama gagal (%s): %s", path.name, exc)
     return result
+
+
+# ------------------------------------------------------------ URL bertanda tangan utk aset PRIVAT
+# S-04/E-04/A1-02: bukti transfer (payment_proof) & bukti pencairan (withdrawal) dulu tersaji di
+# `/api/public/media/{id}` tanpa login (cukup tahu id). Kini aset privat HANYA tersaji dengan
+# `?exp=<unix>&sig=<hmac>` yang dibuat server saat dibaca oleh pihak berhak (ops ber-section finance,
+# pelanggan pemegang token status, sopir pemilik pencairan). Rahasia HMAC dibuat acak sekali & disimpan
+# di settings (tak perlu variabel deploy baru). <img src> tetap bisa dipakai (tanpa header Authorization).
+SIGNED_TTL_SECONDS = 6 * 3600
+_SIGN_KEY = {"v": None}
+
+
+async def _sign_key(db) -> bytes:
+    if _SIGN_KEY["v"]:
+        return _SIGN_KEY["v"]
+    import secrets
+    doc = await db.settings.find_one_and_update(
+        {"key": "media_url_secret"}, {"$setOnInsert": {"key": "media_url_secret", "value": secrets.token_hex(32)}},
+        upsert=True, return_document=True)
+    if not doc or not doc.get("value"):
+        doc = await db.settings.find_one({"key": "media_url_secret"}, {"_id": 0})
+    _SIGN_KEY["v"] = str(doc["value"]).encode()
+    return _SIGN_KEY["v"]
+
+
+def _sig(key: bytes, media_id: str, exp: int) -> str:
+    import hashlib
+    import hmac
+    return hmac.new(key, f"{media_id}:{exp}".encode(), hashlib.sha256).hexdigest()[:40]
+
+
+async def signed_url(db, url: str, ttl: int = SIGNED_TTL_SECONDS) -> str:
+    """Tambahkan exp+sig ke URL `/api/public/media/{id}[?v=..]` (URL lain dikembalikan apa adanya)."""
+    import re
+    import time
+    m = re.match(r"^/api/public/media/([A-Za-z0-9_\-]+)", str(url or ""))
+    if not m:
+        return url
+    exp = int(time.time()) + int(ttl)
+    sig = _sig(await _sign_key(db), m.group(1), exp)
+    return f"{url}{'&' if '?' in url else '?'}exp={exp}&sig={sig}"
+
+
+async def verify_signed(db, media_id: str, exp: str, sig: str) -> bool:
+    import hmac
+    import time
+    try:
+        exp_i = int(exp)
+    except (TypeError, ValueError):
+        return False
+    if exp_i < int(time.time()) or not sig:
+        return False
+    return hmac.compare_digest(_sig(await _sign_key(db), media_id, exp_i), str(sig))
+
+
+# ------------------------------------------------------------ S-04 sisa: PERAN aset dokumen
+# Gambar dokumen (source="documents") dulu SEMUANYA publik karena logo dipakai header situs
+# (/api/public/company). Akibatnya spesimen tanda tangan & cap perusahaan bisa diunduh siapa pun
+# yang tahu id-nya. Kini tiap aset dokumen punya peran (`doc_assets.role` + `media_assets.doc_role`):
+#   logo                          → publik (header situs, kop)
+#   letterhead/watermark/signature/stamp/other → privat: hanya lewat URL bertanda tangan (dibuat saat
+#                                   dibaca owner/finance di menu Dokumen) atau dibaca server saat render PDF.
+DOC_ROLES = ("logo", "letterhead", "watermark", "signature", "stamp", "other")
+PUBLIC_DOC_ROLES = ("logo",)
+_LAYOUT_ROLE_FIELDS = {"logo_file_id": "logo", "header_image_file_id": "letterhead",
+                       "footer_image_file_id": "letterhead", "watermark_file_id": "watermark"}
+
+
+def norm_doc_role(role) -> str:
+    r = str(role or "").strip().lower()
+    return r if r in DOC_ROLES else "other"
+
+
+def is_private_media(doc: dict) -> bool:
+    """Aset yang hanya boleh tersaji lewat URL bertanda tangan."""
+    src = (doc or {}).get("source")
+    if src in PRIVATE_SOURCES:
+        return True
+    if src == "documents":
+        return (doc or {}).get("doc_role") not in PUBLIC_DOC_ROLES
+    return False
+
+
+async def doc_asset_url(db, rec: dict) -> str:
+    """URL baca aset dokumen: logo apa adanya, peran lain ditandatangani (berlaku 6 jam)."""
+    url = (rec or {}).get("url") or ""
+    if norm_doc_role((rec or {}).get("role")) in PUBLIC_DOC_ROLES:
+        return url
+    return await signed_url(db, url)
+
+
+async def backfill_doc_roles(db) -> int:
+    """Isi peran aset dokumen lama dari pemakaiannya di layout (idempoten). Logo menang bila satu
+    berkas dipakai ganda (sudah tayang publik di header situs); tak dipakai = `other` (privat)."""
+    roles = {}
+    async for lay in db.document_layouts.find({}, {"_id": 0, "layout": 1}):
+        layout = lay.get("layout") or {}
+        brand = layout.get("brand") or {}
+        for field, role in _LAYOUT_ROLE_FIELDS.items():
+            fid = brand.get(field)
+            if fid and roles.get(fid) != "logo":
+                roles[fid] = role if role == "logo" else roles.get(fid, role)
+        for sig in layout.get("signatures") or []:
+            for field, role in (("sign_file_id", "signature"), ("stamp_file_id", "stamp")):
+                fid = (sig or {}).get(field)
+                if fid and fid not in roles:
+                    roles[fid] = role
+    n = 0
+    async for rec in db.doc_assets.find({"role": {"$exists": False}}, {"_id": 0, "id": 1, "media_id": 1}):
+        role = roles.get(rec["id"], "other")
+        await db.doc_assets.update_one({"id": rec["id"]}, {"$set": {"role": role}})
+        if rec.get("media_id"):
+            await db[MEDIA].update_one({"id": rec["media_id"]}, {"$set": {"doc_role": role}})
+        n += 1
+    # aset media `documents` tanpa doc_assets (mis. impor manual) → privat
+    await db[MEDIA].update_many({"source": "documents", "doc_role": {"$exists": False}},
+                                {"$set": {"doc_role": "other"}})
+    if n:
+        logger.info("doc_assets: peran %s aset lama diisi dari layout", n)
+    return n

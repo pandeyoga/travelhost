@@ -10,7 +10,7 @@ from io import BytesIO
 
 from core_utils import new_id, now_iso, safe_doc
 from db import get_db
-from dependencies import require_section
+from dependencies import require_role, require_section
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from schemas import (
@@ -22,11 +22,15 @@ from schemas import (
     PickupPointUpdate,
 )
 from services.audit import record
+from services.xlsx_safe import defuse_formulas
 
 router = APIRouter(prefix="/api", tags=["master-data"])
 BOOKINGS = require_section("bookings")
 MASTER = require_section("masterdata")
 CITIES = require_section("customers")
+# R3-02: titik jemput master hanya dibuat manajer (dulu section bookings → sopir bisa menulis master
+# & mengaktifkan ulang titik yang dinonaktifkan admin).
+MANAGER = require_role("owner", "ops_admin")
 
 
 def _clean(name: str) -> str:
@@ -50,7 +54,7 @@ async def list_pickup_points(user=Depends(BOOKINGS)):
 
 
 @router.post("/pickup-points")
-async def create_pickup_point(body: PickupPointCreate, user=Depends(BOOKINGS)):
+async def create_pickup_point(body: PickupPointCreate, user=Depends(MANAGER)):
     """Quick-add master. Idempotent: nama yang sudah ada (case-insensitive) dikembalikan, bukan duplikat."""
     db = get_db()
     name = body.name.strip()
@@ -95,7 +99,9 @@ async def update_pickup_point(point_id: str, body: PickupPointUpdate, user=Depen
         if await _name_taken(db.pickup_points, new_name, exclude_id=point_id):
             raise HTTPException(status_code=400, detail=f"Nama '{new_name}' sudah dipakai baris master lain")
         updates["name"] = new_name
-        res = await db.bookings.update_many({"origin": old_name}, {"$set": {"origin": new_name}})
+        # L-63/A1-29 (K-10a): pesanan selesai/batal = snapshot beku (dokumen yang sudah terbit tak berubah).
+        res = await db.bookings.update_many({"origin": old_name, "status": {"$nin": ["completed", "cancelled"]}},
+                                            {"$set": {"origin": new_name}})
         cascaded = res.modified_count
     if body.active is not None:
         updates["active"] = bool(body.active)
@@ -213,9 +219,15 @@ async def update_master_destination(dest_id: str, body: MasterDestinationUpdate,
             raise HTTPException(status_code=400, detail=f"Nama '{new_name}' sudah dipakai destinasi lain")
         updates["name"] = new_name
         for coll in ("bookings", "leads", "quotations"):
-            res = await db[coll].update_many({"destination": old_name},
-                                             {"$set": {"destination": new_name}})
+            q = {"destination": old_name}
+            if coll == "bookings":  # L-63 (K-10a): pesanan selesai/batal tetap snapshot beku
+                q["status"] = {"$nin": ["completed", "cancelled"]}
+            res = await db[coll].update_many(q, {"$set": {"destination": new_name}})
             cascade[coll] = res.modified_count
+            if coll == "bookings" and res.modified_count:
+                await db.trips.update_many(  # nama tujuan trip aktif ikut (koordinat tempatnya sama)
+                    {"dest_name": old_name, "status": {"$in": ["standby", "to_pickup", "on_trip"]}},
+                    {"$set": {"dest_name": new_name}})
     if body.ops_active is not None:
         updates["ops_active"] = bool(body.ops_active)
     if not updates:
@@ -413,6 +425,7 @@ async def master_export(user=Depends(MASTER)):
             width = max((len(str(c.value or "")) for c in col), default=8)
             sheet.column_dimensions[col[0].column_letter].width = min(width + 3, 42)
     buf = BytesIO()
+    defuse_formulas(wb)  # R4-30
     wb.save(buf)
     buf.seek(0)
     return StreamingResponse(

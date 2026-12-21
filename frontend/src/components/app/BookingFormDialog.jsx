@@ -12,12 +12,10 @@ import {
 import { formatCurrency } from "@/utils/formatters";
 import DestinationSelect from "@/components/app/DestinationSelect";
 import PickupPointSelect from "@/components/app/PickupPointSelect";
+import { wibInputToIso } from "@/lib/wibTime";
 
-function toIso(localValue) {
-  if (!localValue) return "";
-  const d = new Date(localValue);
-  return Number.isNaN(d.getTime()) ? "" : d.toISOString();
-}
+// L-50: jam yang diketik = WIB (zona bisnis), dikirim ber-offset +07:00 — bukan zona browser.
+const toIso = wibInputToIso;
 
 const EMPTY = {
   customer_id: "", vehicle_id: "", driver_id: "", origin: "", destination: "",
@@ -42,12 +40,6 @@ export default function BookingFormDialog({ open, onOpenChange, onCreated, initi
   const [newAddon, setNewAddon] = useState(null); // {label, amount} | null
   const [addonSaving, setAddonSaving] = useState(false);
 
-  const loadAddons = useCallback(() => {
-    apiClient.get("/addons").then((r) => {
-      setOpts((o) => ({ ...o, addons: Array.isArray(r.data) ? r.data : [] }));
-    }).catch(() => {});
-  }, []);
-
   useEffect(() => {
     if (!open) return;
     setForm({ ...EMPTY, start: initialStart || "", ...(initial || {}) });
@@ -60,22 +52,24 @@ export default function BookingFormDialog({ open, onOpenChange, onCreated, initi
       drivers: Array.isArray(d.data) ? d.data : [],
       addons: Array.isArray(a.data) ? a.data : [],
     })).catch(() => {});
+    // `initial` sengaja tidak jadi dependensi: objek prefill baru tiap render → form akan ter-reset terus.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, initialStart]);
 
   const set = (k, val) => setForm((f) => ({ ...f, [k]: val }));
 
+  const { vehicle_id: availVehicle, start: availStart, end: availEnd } = form;
   useEffect(() => {
-    const { vehicle_id, start, end } = form;
-    if (!vehicle_id || !start || !end) { setAvail(null); return; }
+    if (!availVehicle || !availStart || !availEnd) { setAvail(null); return; }
     let active = true;
     setChecking(true);
-    const params = new URLSearchParams({ vehicle_id, start: toIso(start), end: toIso(end) });
+    const params = new URLSearchParams({ vehicle_id: availVehicle, start: toIso(availStart), end: toIso(availEnd) });
     apiClient.get(`/bookings/availability?${params.toString()}`)
       .then((r) => { if (active) setAvail(r.data); })
       .catch(() => { if (active) setAvail(null); })
       .finally(() => { if (active) setChecking(false); });
     return () => { active = false; };
-  }, [form.vehicle_id, form.start, form.end]);
+  }, [availVehicle, availStart, availEnd]);
 
   const addonTotal = addonRows.reduce((s, r) => s + (Number(r.amount) || 0), 0);
   const total = (Number(form.base_price) || 0) + addonTotal;

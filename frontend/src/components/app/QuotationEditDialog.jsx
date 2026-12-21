@@ -7,7 +7,9 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import DestinationSelect from "@/components/app/DestinationSelect";
+import PickupPointSelect from "@/components/app/PickupPointSelect";
 import { formatCurrency } from "@/utils/formatters";
+import { wibDate } from "@/lib/wibTime";
 
 function Fld({ label, children }) {
   return <div className="space-y-1"><Label className="text-[12px]">{label}</Label>{children}</div>;
@@ -23,8 +25,9 @@ export default function QuotationEditDialog({ quo, open, onOpenChange, onSaved }
     if (!open || !quo) return;
     setForm({
       customer_name: quo.customer_name || "", phone: quo.phone || "", email: quo.email || "",
-      destination: quo.destination || "", trip_date: (quo.trip_date || "").slice(0, 10), pax: quo.pax || 1,
-      valid_until: (quo.valid_until || "").slice(0, 10), notes: quo.notes || "",
+      origin: quo.origin || "", destination: quo.destination || "", trip_date: (quo.trip_date || "").slice(0, 10),
+      pax: quo.pax || 1, units: quo.units || 1,
+      valid_until: quo.valid_until ? wibDate(quo.valid_until) : "", notes: quo.notes || "",
       items: (quo.items || []).map((i) => ({ label: i.label || "", amount: i.amount ?? 0 })),
     });
   }, [open, quo]);
@@ -40,8 +43,10 @@ export default function QuotationEditDialog({ quo, open, onOpenChange, onSaved }
     try {
       await apiClient.patch(`/quotations/${quo.id}`, {
         customer_name: form.customer_name.trim(), phone: form.phone, email: form.email,
-        destination: form.destination, trip_date: form.trip_date || null, pax: Number(form.pax) || 1,
-        valid_until: form.valid_until ? new Date(form.valid_until).toISOString() : null, notes: form.notes,
+        origin: form.origin || "", destination: form.destination, trip_date: form.trip_date || null,
+        pax: Number(form.pax) || 1, units: Math.min(30, Math.max(1, Number(form.units) || 1)),
+        // L-37: tanggal saja → backend menjadikannya akhir hari WIB (dulu 00.00 UTC = 07.00 WIB hari itu).
+        valid_until: form.valid_until || null, notes: form.notes,
         items: items.map((i) => ({ label: i.label.trim(), amount: Number(i.amount) || 0 })),
       });
       toast.success("Penawaran diperbarui");
@@ -56,7 +61,7 @@ export default function QuotationEditDialog({ quo, open, onOpenChange, onSaved }
       <DialogContent className="max-h-[90vh] max-w-2xl overflow-y-auto" data-testid="quotation-edit-dialog">
         <DialogHeader>
           <DialogTitle>Edit Penawaran {quo?.number}</DialogTitle>
-          <DialogDescription>Hanya penawaran Draft / Terkirim yang bisa diubah. Total dihitung ulang dari item.</DialogDescription>
+          <DialogDescription>Hanya penawaran Draft / Terkirim / Kedaluwarsa yang bisa diubah (perpanjang "Berlaku s/d" untuk menghidupkan lagi). Total dihitung ulang dari item.</DialogDescription>
         </DialogHeader>
         <div className="space-y-3">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -66,6 +71,8 @@ export default function QuotationEditDialog({ quo, open, onOpenChange, onSaved }
             <Fld label="Destinasi (master)"><DestinationSelect value={form.destination} onChange={(v) => set("destination", v)} testId="qe-destination" optionsPath="/leads/destination-options" /></Fld>
             <Fld label="Tanggal Trip"><Input type="date" value={form.trip_date} onChange={(e) => set("trip_date", e.target.value)} data-testid="qe-trip-date" /></Fld>
             <Fld label="Pax"><Input type="number" min="1" value={form.pax} onChange={(e) => set("pax", e.target.value)} data-testid="qe-pax" /></Fld>
+            <Fld label="Jumlah Unit Armada"><Input type="number" min="1" max="30" value={form.units} onChange={(e) => set("units", e.target.value)} data-testid="qe-units" /></Fld>
+            <Fld label="Titik Jemput"><PickupPointSelect value={form.origin} onChange={(v) => set("origin", v)} testId="qe-origin" /></Fld>
             <Fld label="Berlaku s/d"><Input type="date" value={form.valid_until} onChange={(e) => set("valid_until", e.target.value)} data-testid="qe-valid" /></Fld>
           </div>
           <div className="rounded-lg border border-[#E5E5EA]" data-testid="qe-items">

@@ -8,7 +8,8 @@
 #     DOMAIN=rahazatrans.com ERP_DOMAIN=erp.rahazatrans.com ACME_EMAIL=email@anda.com \
 #     OWNER_EMAIL=admin@anda.com OWNER_PASSWORD='RahasiaKuat123' bash deploy/install_vps.sh
 #
-#   Tambah SEED_DEMO=true untuk mengisi data demo (owner/ops/marketing/driver @demo.local, pass demo12345).
+#   Tambah SEED_DEMO=true untuk mengisi data demo (owner/ops/marketing/driver @demo.local; kata sandi
+#   demo dicetak saat seed — JANGAN dipakai di produksi, hapus/ganti akun demo setelah uji).
 #
 #   VPS yang sudah ada project lain (port 80/443 terpakai, mis. SIPRO) terdeteksi otomatis ->
 #   PROXY_MODE=behind, situs jalan di HTTP_PORT (default 8080) dan TLS diserahkan ke proxy yang ada.
@@ -28,6 +29,8 @@ say "Paket dasar & Docker"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq ca-certificates curl git ufw dnsutils openssl
+# Alat backup offsite terenkripsi (L-73): age/gpg untuk enkripsi, rclone untuk unggah (S3-compatible dll.).
+apt-get install -y -qq age gnupg rclone || echo "PERINGATAN: age/gnupg/rclone gagal dipasang — backup offsite tak tersedia"
 if ! command -v docker >/dev/null 2>&1; then
   curl -fsSL https://get.docker.com | sh
 fi
@@ -68,6 +71,12 @@ if [ ! -f "$ENV_FILE" ]; then
     CORS_ORIGINS="*"
   fi
   COMPOSE_FILE="docker-compose.yml"; [ "$PROXY_MODE" = "own" ] && COMPOSE_FILE="docker-compose.yml:docker-compose.tls.yml"
+  # S-09 (opsional): MONGO_AUTH=true → MongoDB dengan autentikasi sejak awal (volume baru).
+  MONGO_ROOT_USER=""; MONGO_ROOT_PASSWORD=""; MONGO_URL_LINE=""
+  if [ "${MONGO_AUTH:-false}" = "true" ]; then
+    MONGO_ROOT_USER="travel_admin"; MONGO_ROOT_PASSWORD="$(openssl rand -hex 24)"
+    MONGO_URL_LINE="MONGO_URL=mongodb://$MONGO_ROOT_USER:$MONGO_ROOT_PASSWORD@mongo:27017/?authSource=admin"
+  fi
   WA_PROFILE="wa"; [ "${WA_ENABLED:-true}" = "true" ] || WA_PROFILE=""
 
   say "Membuat deploy/.env"
@@ -89,15 +98,27 @@ OWNER_EMAIL=${OWNER_EMAIL:-owner@rahazatrans.id}
 OWNER_PASSWORD=${OWNER_PASSWORD:-$(openssl rand -base64 12 | tr -d '/+=' | cut -c1-16)}
 OWNER_NAME=${OWNER_NAME:-Pemilik}
 GPS_WEBHOOK_SECRET=$(openssl rand -hex 24)
+LEAD_ADS_WEBHOOK_SECRET=$(openssl rand -hex 24)
+SETTINGS_ENCRYPTION_KEY_B64=$(openssl rand -base64 32)
+MONGO_ROOT_USER=$MONGO_ROOT_USER
+MONGO_ROOT_PASSWORD=$MONGO_ROOT_PASSWORD
+$MONGO_URL_LINE
+TRUSTED_PROXY=
 OPENWA_API_KEY=$(openssl rand -hex 24)
 OPENWA_EXTRA_ARGS=
 GOOGLE_MAPS_API_KEY=
 MAP_PROVIDER=
 EMERGENT_LLM_KEY=
 MEDIA_BACKEND=local
+# Backup offsite terenkripsi (deploy/README.md §4). Kosong = hanya backup lokal + PERINGATAN harian.
+BACKUP_OFFSITE_TARGET=
+BACKUP_AGE_RECIPIENT=
+BACKUP_GPG_PASSPHRASE=
 EOF
 else
   say "deploy/.env sudah ada — dipakai apa adanya"
+  # S-09: kunci vault ditambahkan bila belum ada (kunci lama tak pernah diganti).
+  grep -q '^SETTINGS_ENCRYPTION_KEY_B64=.\+' "$ENV_FILE" || echo "SETTINGS_ENCRYPTION_KEY_B64=$(openssl rand -base64 32)" >> "$ENV_FILE"
 fi
 
 say "Susun Caddyfile"
@@ -117,16 +138,20 @@ for i in $(seq 1 72); do
   [ "$i" = "72" ] && { docker compose logs --tail=80 backend; die "backend tidak sehat"; }
 done
 
-say "Akun owner"
-docker compose exec -T backend python /app/deploy/create_owner.py
+# Seed demo DULU, baru akun owner: seed_data.py mengosongkan `users` & `settings`, jadi dulu akun owner
+# asli yang baru dibuat ikut terhapus dan yang tersisa hanya akun demo (audit E-21).
 if [ "${SEED_DEMO:-false}" = "true" ]; then
   say "Isi data demo"
   docker compose exec -T backend python /app/scripts/seed_data.py
 fi
+say "Akun owner"
+docker compose exec -T backend python /app/deploy/create_owner.py
 
-say "Cron backup harian 02:00"
+say "Cron backup harian 02:00 + uji pulih bulanan (tgl 1, 03:30)"
 CRON_LINE="0 2 * * * bash $DEPLOY_DIR/backup.sh >> /var/log/travel-backup.log 2>&1"
-( crontab -l 2>/dev/null | grep -v 'deploy/backup.sh' ; echo "$CRON_LINE" ) | crontab -
+CRON_TEST="30 3 1 * * bash $DEPLOY_DIR/restore_test.sh >> /var/log/travel-restore-test.log 2>&1"
+( crontab -l 2>/dev/null | grep -v -e 'deploy/backup.sh' -e 'deploy/restore_test.sh' ; echo "$CRON_LINE"; echo "$CRON_TEST" ) | crontab -
+grep -q '^BACKUP_OFFSITE_TARGET=.\+' "$ENV_FILE" || echo "PERINGATAN: backup offsite belum diatur — lihat deploy/README.md §4 (BACKUP_OFFSITE_TARGET + kunci enkripsi)."
 
 DOMAIN_VAL="$(grep '^DOMAIN=' "$ENV_FILE" | cut -d= -f2-)"
 ERP_VAL="$(grep '^ERP_DOMAIN=' "$ENV_FILE" | cut -d= -f2-)"

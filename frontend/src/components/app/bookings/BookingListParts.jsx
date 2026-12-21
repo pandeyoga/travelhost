@@ -1,11 +1,12 @@
 // BookingListParts.jsx — kolom tabel, kartu ponsel, dan tombol aksi daftar Booking & Trip.
 // Dipisah dari features/app/Bookings.jsx (batas 500 baris) dan dipakai dua tampilan: tabel
 // (layar lebar) dan kartu (layar sempit) — aturan tombol satu tempat (lib/bookingRules).
+import { Link } from "react-router-dom";
 import {
   Wallet, Pencil, CalendarClock, ShieldCheck, Users, Clock, MessageCircle, CheckCircle2, XCircle, Ban,
 } from "lucide-react";
 import { bookingStatusLabel, bookingStatusTone, paymentState } from "@/lib/statusLabels";
-import { EDITABLE, canComplete, canPay, canSendInvoiceWa, isWebSource } from "@/lib/bookingRules";
+import { EDITABLE, canComplete, canPay, canSendInvoiceWa, groupPath, isGroupManaged, isWebSource } from "@/lib/bookingRules";
 import { formatCurrency, formatDateTime } from "@/utils/formatters";
 
 // Sumber pesanan menentukan SOP: pesanan online menunggu ACC/DP & bisa hangus sendiri,
@@ -45,13 +46,18 @@ export const tripLabel = (r) => r.route_name
 
 const tripMeta = (r) => `${r.pax ? `${r.pax} pax` : ""}${r.service_label ? `${r.pax ? " · " : ""}${r.service_label}` : ""}`;
 
-function GroupPill({ r }) {
+// Multi-unit: lencana GRP tertaut ke halaman grup (pembayaran & status grup); grup lama (E20 tanpa kode)
+// tetap lencana "Grup i/n" tanpa tautan.
+function GroupPill({ r, linkable }) {
   if (!r.group_id) return null;
-  return (
-    <span className="status-pill tone-info !px-1.5 !py-0 !text-[10px]" title={`Grup ${r.group_index}/${r.group_size}`}>
-      <Users size={9} /> Grup {r.group_index}/{r.group_size}
+  const label = r.group_code ? `${r.group_code} · ${r.group_index}/${r.group_size}` : `Grup ${r.group_index}/${r.group_size}`;
+  const pill = (
+    <span className="status-pill tone-info !px-1.5 !py-0 !text-[10px]" title={`Unit ${r.group_index} dari ${r.group_size}`}>
+      <Users size={9} /> {label}
     </span>
   );
+  if (!linkable || !r.group_code) return pill;
+  return <Link to={`/app/bookings/groups/${r.group_id}`} className="hover:opacity-80" data-testid={`booking-group-link-${r.id}`}>{pill}</Link>;
 }
 
 // Satu tombol aksi: ikon ringkas di tabel (muat di 1360px tanpa geser), ikon + teks di kartu.
@@ -69,6 +75,24 @@ function ActionButton({ icon: Icon, label, onClick, disabled, testId, color, com
       disabled={disabled} onClick={onClick} data-testid={testId}>
       <Icon size={13} /> {label}
     </button>
+  );
+}
+
+// Unit grup GRP-xxxx: bayar/jadwal ulang/batal per unit ditolak server (409) → satu tautan ke halaman grup.
+function GroupManageLink({ r, compact, testId }) {
+  const label = `Kelola di grup ${r.group_code}`;
+  if (compact) {
+    return (
+      <Link to={groupPath(r)} className="icon-button !h-7 !w-7 shrink-0 !text-[#0A5BD3]" title={`${label} — bayar, jadwal ulang & batal unit dilakukan di halaman grup`}
+        aria-label={label} data-testid={testId}>
+        <Users size={13} />
+      </Link>
+    );
+  }
+  return (
+    <Link to={groupPath(r)} className="secondary-button !px-2.5 !py-1.5 !text-[12px] !text-[#0A5BD3]" aria-label={label} data-testid={testId}>
+      <Users size={13} /> {label}
+    </Link>
   );
 }
 
@@ -93,14 +117,16 @@ export function BookingRowActions({ row: r, busyId, on, compact = true, testPref
     );
   }
   const items = [];
+  const inGroup = isGroupManaged(r);
+  if (inGroup && r.group_id && EDITABLE.includes(r.status)) items.push(<GroupManageLink key="grp" r={r} compact={compact} testId={tid("group")} />);
   if (canSendInvoiceWa(r)) items.push(btn({ key: "wa", icon: MessageCircle, label: "Kirim invoice WA", color: "!text-[#127A36]", disabled: busy, onClick: () => on.invoiceWa(r), testId: tid("invoice-wa") }));
   if (canPay(r)) items.push(btn({ key: "pay", icon: Wallet, label: "Bayar", onClick: () => on.pay(r), testId: tid("pay") }));
   if (EDITABLE.includes(r.status)) {
     items.push(btn({ key: "edit", icon: Pencil, label: "Edit", onClick: () => on.edit(r), testId: tid("edit") }));
-    items.push(btn({ key: "rs", icon: CalendarClock, label: "Jadwal ulang", onClick: () => on.reschedule(r), testId: tid("reschedule") }));
+    if (!inGroup) items.push(btn({ key: "rs", icon: CalendarClock, label: "Jadwal ulang", onClick: () => on.reschedule(r), testId: tid("reschedule") }));
   }
   if (canComplete(r)) items.push(btn({ key: "done", icon: CheckCircle2, label: "Selesai", color: "!text-[#126E2C]", disabled: busy, onClick: () => on.complete(r), testId: tid("complete") }));
-  if (EDITABLE.includes(r.status)) items.push(btn({ key: "cancel", icon: XCircle, label: "Batal", color: "!text-[#A8221A]", disabled: busy, onClick: () => on.cancel(r), testId: tid("cancel") }));
+  if (EDITABLE.includes(r.status) && !inGroup) items.push(btn({ key: "cancel", icon: XCircle, label: "Batal", color: "!text-[#A8221A]", disabled: busy, onClick: () => on.cancel(r), testId: tid("cancel") }));
   if (!items.length) return <span className="text-[12px] text-[#B0B1B8]">—</span>;
   return <div className={`flex flex-wrap gap-1 ${compact ? "justify-end" : ""}`}>{items}</div>;
 }
@@ -110,7 +136,7 @@ export function buildBookingColumns({ canManage, renderActions }) {
     { key: "code", label: "Kode", mono: true, render: (r) => (
       <div className="flex flex-col items-start gap-0.5">
         <span className="font-semibold text-[#1C1C1E]">{r.code}</span>
-        <GroupPill r={r} />
+        <GroupPill r={r} linkable={canManage} />
       </div>
     ) },
     { key: "customer_name", label: "Customer", render: (r) => (
@@ -165,14 +191,14 @@ export function buildBookingColumns({ canManage, renderActions }) {
 }
 
 // Kartu satu booking untuk layar sempit — informasi sama dengan baris tabel, aksi bertombol teks.
-export function BookingCard({ row: r, actions }) {
+export function BookingCard({ row: r, actions, canManage = false }) {
   return (
     <div data-testid={`booking-card-${r.id}`}>
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="font-semibold tabular-nums text-[#1C1C1E]">{r.code}</span>
-            <GroupPill r={r} />
+            <GroupPill r={r} linkable={canManage} />
             <SourceBadge source={r.source} />
           </div>
           <p className="truncate text-[13px] text-[#1C1C1E]" title={r.customer_name}>{r.customer_name}</p>

@@ -7,7 +7,8 @@ Agregasi read-only dari koleksi driver_payouts + expenses (gaji_driver) + paymen
 Export PDF (reportlab) + Excel (openpyxl).
 """
 from xml.sax.saxutils import escape
-from datetime import datetime, timezone
+
+from core_utils import money
 from io import BytesIO
 
 from reportlab.lib import colors
@@ -17,6 +18,8 @@ from reportlab.lib.units import mm
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
+from services.geo import business_month, month_range_wib, wib_month_expr
+from services.xlsx_safe import defuse_formulas
 
 STATUS_LABEL = {"draft": "Draft", "approved": "Disetujui", "paid": "Dibayar"}
 
@@ -26,7 +29,7 @@ def _month(s):
 
 
 async def build(db, period=None) -> dict:
-    period = period or datetime.now(timezone.utc).strftime("%Y-%m")
+    period = period or business_month()
     year = period[:4]
     payouts = await db.driver_payouts.find({}, {"_id": 0}).to_list(10000)
 
@@ -66,7 +69,7 @@ async def build(db, period=None) -> dict:
     # "total_sdm" supaya rekap per sopir = "Biaya SDM" (dulu fee/pencairan tak muncul per sopir).
     fee_rows = await db.expenses.aggregate([
         {"$match": {"category": "gaji_driver", "payout_id": {"$in": [None, ""]},
-                    "created_at": {"$regex": f"^{period}"}}},
+                    "created_at": month_range_wib(period)}},
         {"$group": {"_id": "$driver_id", "t": {"$sum": {"$ifNull": ["$amount", 0]}}}}]).to_list(1000)
     for r in fee_rows:
         row = per_driver.get(r["_id"])
@@ -76,39 +79,37 @@ async def build(db, period=None) -> dict:
                 "driver_id": r["_id"], "driver_name": drv.get("name") or "(sopir terhapus)",
                 "trips": 0, "km": 0.0, "gross": 0.0, "bonus": 0.0, "deduction": 0.0,
                 "total": 0.0, "statuses": [], "ytd": 0.0})
-        row["fee"] = round(float(r["t"]), 2)
+        row["fee"] = money(float(r["t"]))
     for row in per_driver.values():
         row.setdefault("fee", 0.0)
-        row["total_sdm"] = round(row["total"] + row["fee"], 2)
+        row["total_sdm"] = money(row["total"] + row["fee"])
     driver_rows = sorted(per_driver.values(), key=lambda r: r["total_sdm"], reverse=True)
     for r in driver_rows:
         r["km"] = round(r["km"], 1)
         for k in ("gross", "bonus", "deduction", "total", "ytd"):
-            r[k] = round(r[k], 2)
+            r[k] = money(r[k])
 
     # Biaya SDM vs revenue (periode)
     payroll_cost_rows = await db.expenses.aggregate([
         {"$match": {"category": "gaji_driver"}},
-        {"$group": {"_id": {"$substrBytes": [{"$ifNull": ["$created_at", ""]}, 0, 7]},
+        {"$group": {"_id": wib_month_expr({"$ifNull": ["$created_at", ""]}),
                     "t": {"$sum": {"$ifNull": ["$amount", 0]}}}},
     ]).to_list(1000)
-    payroll_cost = round(sum(float(r["t"]) for r in payroll_cost_rows if r["_id"] == period), 2)
-    rev_rows = await db.payments.aggregate([
-        {"$group": {"_id": {"$substrBytes": [{"$ifNull": ["$paid_at", ""]}, 0, 7]},
-                    "t": {"$sum": {"$ifNull": ["$amount", 0]}}}},
-    ]).to_list(1000)
-    revenue = round(sum(float(r["t"]) for r in rev_rows if r["_id"] == period), 2)
+    payroll_cost = money(sum(float(r["t"]) for r in payroll_cost_rows if r["_id"] == period))
+    # Pemasukan periode = definisi KAS yang sama dgn Keuangan → Laba-Rugi (satu sumber).
+    from services.finance import _agg_sum, cash_payments_match
+    revenue = money(await _agg_sum(db, "payments", cash_payments_match(month_range_wib(period))))
     ratio = round(payroll_cost / revenue * 100, 1) if revenue > 0 else 0.0
 
     return {
         "period": period,
         "count": len(in_period),
         "by_status": by_status,
-        "total_gross": round(tot_gross, 2),
-        "total_bonus": round(tot_bonus, 2),
-        "total_deduction": round(tot_ded, 2),
-        "total_net": round(tot_net, 2),
-        "total_fee": round(sum(r["fee"] for r in driver_rows), 2),
+        "total_gross": money(tot_gross),
+        "total_bonus": money(tot_bonus),
+        "total_deduction": money(tot_ded),
+        "total_net": money(tot_net),
+        "total_fee": money(sum(r["fee"] for r in driver_rows)),
         "per_driver": driver_rows,
         "sdm_vs_revenue": {"payroll_cost": payroll_cost, "revenue": revenue, "ratio_pct": ratio},
     }
@@ -202,5 +203,6 @@ def report_xlsx(data: dict, company: dict = None) -> bytes:
                     r["total"], r["ytd"], ", ".join(r["statuses"])])
     autosize(ws); autosize(ws2)
     out = BytesIO()
+    defuse_formulas(wb)  # R4-30
     wb.save(out)
     return out.getvalue()

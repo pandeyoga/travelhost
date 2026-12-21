@@ -51,6 +51,10 @@
                        (ikut bulan kalender · klik tanggal = saring · opsi "Semua periode"; layar
                        < 640px = kartu). Klik baris/kartu/chip → dialog detail TANPA tombol aksi.
                        Tanpa tag pihak-3 (GTM/PostHog) & meta robots noindex.
+                       2026-12-16: booking multi-hari tampil di SETIAP tanggal pemakaian (chip: jam =
+                       berangkat · H2/4 = hari ke-2 dari 4 · "s/d jam" = kembali), sama dengan kalender ERP
+                       (`calendarCore.bucketByDay`); klik tanggal → daftar dikelompokkan Berangkat / Sedang
+                       dalam perjalanan / Kembali (testid dc-daylist-group-{dep|mid|ret}).
                        testid: public-schedule-page/info/title/period/total/search/vehicle ·
                        public-schedule-calendar/prev/next/today/month · dc-cell-{YYYY-MM-DD} ·
                        public-schedule-table-section/table-label · public-schedule-scope-{month|all} ·
@@ -109,6 +113,15 @@ SHELL: Sidebar (grouped, role-filtered) + TopBar + (optional) Right Detail Panel
    │    proof-amount-{id} · proof-verify-{id} · proof-reject-{id}
    ├─ Daftar Booking (tabel; badge status `Hold (Menunggu DP)` untuk pesanan web menunggu DP,
    │    tombol **ACC + Minta DP** `booking-approve-hold-{id}` pada mode `ops_approval`)
+   ├─ **Booking Multi-Unit** (tombol `booking-group-open`, owner/ops_admin) — 1 pelanggan, 2–30 unit,
+   │    satu transaksi: jadwal & rute diisi sekali → centang armada dari matriks ketersediaan
+   │    (`gb-matrix`, `gb-pick-{vehicle_id}`), sopir/harga per unit opsional → ringkasan Σ total & Σ DP
+   │    (`gb-grand-total`, `gb-dp-total`) → `gb-submit` → halaman grup.
+   ├─ Filter chip **Multi-unit** (`booking-filter-group`); lencana `GRP-xxxx · i/n` tertaut ke halaman grup
+   │    (`booking-group-link-{id}`); tombol Bayar per unit disembunyikan untuk anak grup.
+   ├─ **Halaman Grup** `/app/bookings/groups/:groupId` (section `finance`) — ringkasan turunan (total,
+   │    terbayar, sisa, sisa DP grup), tabel unit, riwayat pembayaran grup + alokasinya, **Catat
+   │    pembayaran** (`group-pay-open` → pratinjau alokasi `gp-preview`), **Batalkan grup** (tanpa uang).
    ├─ Kalender (color-coded payment status)
    └─ Detail Booking (panel: timeline + pembayaran)
 🚦 Dispatch (dispatch)        — E3: Ops Cockpit "Hari Ini". KPI (Berangkat/Perlu Assign/Perlu Konfirmasi/Sedang Jalan/Selesai) + tabel keberangkatan. Aksi: Assign driver+unit (geocode tujuan via Nominatim → perbaiki G1), Konfirmasi keberangkatan (WA), Berangkat/Tiba (status driver→customer, WA), POD (Bukti Layanan: foto+penerima+catatan, lokal).

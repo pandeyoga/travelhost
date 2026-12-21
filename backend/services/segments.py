@@ -3,18 +3,31 @@
 Segment = kriteria tersimpan atas `leads` (audience='lead') atau `customers` ('customer').
 Dipakai Kampanye (broadcast nyata) & enroll Sequence. Mengembalikan anggota {target_id,name,phone}.
 """
+import re
 import logging
 from datetime import datetime, timedelta, timezone
 
 logger = logging.getLogger("travel_fleet.segments")
 
 
+def _clean_criteria(criteria) -> dict:
+    """R3-07: kriteria tersimpan berasal dari body `dict` — nilai objek (mis. {"$ne": null}) dulu
+    diteruskan apa adanya sbg operator Mongo. Kini hanya skalar / daftar skalar yang dipakai."""
+    out = {}
+    for k, v in (criteria or {}).items() if isinstance(criteria, dict) else []:
+        if isinstance(v, (str, int, float, bool)) or v is None:
+            out[k] = v
+        elif isinstance(v, list):
+            out[k] = [x for x in v if isinstance(x, (str, int, float))]
+    return out
+
+
 def build_query(criteria, audience):
     """Susun query Mongo dari kriteria. Field tergantung audience (lead|customer)."""
-    c = criteria or {}
+    c = _clean_criteria(criteria)
     q = {}
     if c.get("q"):
-        rx = {"$regex": c["q"], "$options": "i"}
+        rx = {"$regex": re.escape(c["q"]), "$options": "i"}
         name_field = "customer_name" if audience == "lead" else "name"
         q["$or"] = [{name_field: rx}, {"phone": rx}]
     if c.get("source"):
@@ -34,7 +47,7 @@ def build_query(criteria, audience):
     if c.get("type"):
         q["type"] = c["type"]
     if c.get("city"):
-        q["city"] = {"$regex": c["city"], "$options": "i"}
+        q["city"] = {"$regex": re.escape(c["city"]), "$options": "i"}
     if c.get("min_value") is not None:
         field = "value" if audience == "lead" else "lifetime_value"
         q[field] = {"$gte": float(c["min_value"])}
@@ -49,10 +62,16 @@ def build_query(criteria, audience):
     return q
 
 
-async def resolve(db, audience, criteria, limit=5000):
-    """Return (count, members[{target_id,name,phone}]). Hanya anggota ber-telepon utk WA."""
+async def resolve(db, audience, criteria, limit=5000, consent_only=False):
+    """Return (count, members[{target_id,name,phone}]). Hanya anggota ber-telepon utk WA.
+
+    `consent_only=True` (S-14, dipakai kampanye WA): hanya kontak ber-`marketing_consent` TERCATAT
+    True — kontak tanpa persetujuan tidak pernah dikirimi promosi (UU PDP, perlu dikonfirmasi ke konsultan).
+    """
     col = db.leads if audience == "lead" else db.customers
     q = build_query(criteria, audience)
+    if consent_only:
+        q["marketing_consent"] = True
     name_field = "customer_name" if audience == "lead" else "name"
     proj = {"_id": 0, "id": 1, "phone": 1, name_field: 1}
     docs = await col.find(q, proj).to_list(limit)
@@ -61,5 +80,6 @@ async def resolve(db, audience, criteria, limit=5000):
     return len(members), members
 
 
-async def resolve_segment(db, segment, limit=5000):
-    return await resolve(db, segment.get("audience", "customer"), segment.get("criteria") or {}, limit)
+async def resolve_segment(db, segment, limit=5000, consent_only=False):
+    return await resolve(db, segment.get("audience", "customer"), segment.get("criteria") or {}, limit,
+                         consent_only=consent_only)

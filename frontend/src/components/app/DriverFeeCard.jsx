@@ -38,20 +38,22 @@ export default function DriverFeeCard({ driverId = "", isManager = false }) {
   useEffect(() => { load(); }, [load]);
 
   if (!data || data.is_driver === false) return null;
+  const master = data.bank_account || null;
 
   const set = (k, v) => setForm((f) => ({ ...f, [k]: v }));
   const submit = async () => {
     const amount = Number(form.amount);
     if (!(amount > 0)) { toast.error("Nominal pencairan harus lebih dari 0"); return; }
     if (amount > Number(data.available || 0)) { toast.error(`Maksimal ${formatCurrency(data.available)}`); return; }
-    if (!form.bank_name.trim() || !form.account_number.trim() || !form.account_name.trim()) {
+    // S-11: rekening master sopir dipakai bila ada (isian hanya bila master kosong).
+    if (!master && (!form.bank_name.trim() || !form.account_number.trim() || !form.account_name.trim())) {
       toast.error("Lengkapi bank, nomor rekening & nama pemilik rekening"); return;
     }
     setSaving(true);
     try {
       await apiClient.post("/driver/fees/withdraw", {
-        amount, bank_name: form.bank_name.trim(), account_number: form.account_number.trim(),
-        account_name: form.account_name.trim(), note: form.note || "",
+        amount, note: form.note || "",
+        ...(master ? {} : { bank_name: form.bank_name.trim(), account_number: form.account_number.trim(), account_name: form.account_name.trim() }),
         ...(isManager && driverId ? { driver_id: driverId } : {}),
       });
       toast.success("Pengajuan pencairan terkirim — menunggu pembayaran finance");
@@ -140,6 +142,14 @@ export default function DriverFeeCard({ driverId = "", isManager = false }) {
               <label className="mb-1 block text-[12px] font-semibold text-[#6B6B73]">Nominal (Rp)</label>
               <Input type="number" value={form.amount} onChange={(e) => set("amount", e.target.value)} placeholder={String(data.available)} data-testid="fee-wd-amount" />
             </div>
+            {master ? (
+              <p className="rounded-[10px] bg-white px-3 py-2 text-[12.5px] text-[#1C1C1E]" data-testid="fee-wd-master">
+                Ditransfer ke rekening terdaftar: <b>{master.bank_name} · {master.account_number}</b> a.n. {master.account_name}
+                <span className="block text-[11px] text-[#8E8E93]">Rekening hanya bisa diubah owner.</span>
+              </p>
+            ) : (
+            <>
+            <p className="text-[11.5px] text-[#8C4A00]">Rekening sopir belum terdaftar — isian ini dicatat & diperiksa finance sebelum dibayar.</p>
             <div className="grid grid-cols-2 gap-2">
               <div>
                 <label className="mb-1 block text-[12px] font-semibold text-[#6B6B73]">Bank</label>
@@ -154,6 +164,8 @@ export default function DriverFeeCard({ driverId = "", isManager = false }) {
               <label className="mb-1 block text-[12px] font-semibold text-[#6B6B73]">Nama Pemilik Rekening</label>
               <Input value={form.account_name} onChange={(e) => set("account_name", e.target.value)} placeholder="Sesuai buku tabungan" data-testid="fee-wd-name" />
             </div>
+            </>
+            )}
             <div>
               <label className="mb-1 block text-[12px] font-semibold text-[#6B6B73]">Catatan (opsional)</label>
               <Input value={form.note} onChange={(e) => set("note", e.target.value)} placeholder="—" data-testid="fee-wd-note" />

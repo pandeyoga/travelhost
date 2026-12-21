@@ -28,7 +28,9 @@ MAX_RECIPIENTS = 2000
 
 
 def _segment_query(stage, source):
-    q = {}
+    # S-14 (UU PDP, perlu dikonfirmasi ke konsultan): siaran = promosi → hanya lead yang persetujuan
+    # promosinya TERCATAT (`marketing_consent` True). Dulu semua lead di segmen dikirimi.
+    q = {"marketing_consent": True}
     if stage:
         q["stage"] = stage
     if source:

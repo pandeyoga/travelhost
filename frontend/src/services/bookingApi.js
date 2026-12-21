@@ -50,10 +50,12 @@ export async function lookupBooking({ code, phone }) {
   return data;
 }
 
+// S-17: token status dikirim lewat header `X-Status-Token` (bukan `?token=`) agar tidak tercatat di log
+// akses server/proxy. Backend tetap menerima `?token=` untuk tautan & klien lama.
+const statusHeaders = (token) => ({ headers: { "X-Status-Token": token || "" } });
+
 export async function getBookingStatus(code, token) {
-  const { data } = await apiClient.get(`/public/booking/${encodeURIComponent(code)}`, {
-    params: { token },
-  });
+  const { data } = await apiClient.get(`/public/booking/${encodeURIComponent(code)}`, statusHeaders(token));
   return data;
 }
 
@@ -67,6 +69,31 @@ export async function uploadPaymentProof(code, { token, file, amount, senderName
   form.append("note", note || "");
   const { data } = await apiClient.post(
     `/public/booking/${encodeURIComponent(code)}/proof`, form,
+    { headers: { "Content-Type": "multipart/form-data" } });
+  return data;
+}
+
+// --- Status GRUP multi-unit (GRP-xxxx, H-11): tautan ber-token HMAC + unggah bukti transfer grup.
+export async function lookupGroup({ code, phone }) {
+  const { data } = await apiClient.post("/public/booking/group/lookup", { code, phone });
+  return data;
+}
+
+export async function getGroupStatus(code, token) {
+  const { data } = await apiClient.get(`/public/booking/group/${encodeURIComponent(code)}`, statusHeaders(token));
+  return data;
+}
+
+export async function uploadGroupProof(code, { token, file, amount, senderName, bank, note }) {
+  const form = new FormData();
+  form.append("image", file);
+  form.append("token", token || "");
+  form.append("amount", String(amount || 0));
+  form.append("sender_name", senderName || "");
+  form.append("bank", bank || "");
+  form.append("note", note || "");
+  const { data } = await apiClient.post(
+    `/public/booking/group/${encodeURIComponent(code)}/proof`, form,
     { headers: { "Content-Type": "multipart/form-data" } });
   return data;
 }

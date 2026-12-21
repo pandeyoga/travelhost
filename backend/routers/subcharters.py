@@ -10,7 +10,7 @@ Urutan rute: literal/sub-path sebelum /{subcharter_id} berparameter.
 """
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from core_utils import new_id, now_iso, safe_doc
+from core_utils import money, new_id, now_iso, safe_doc
 from db import get_db
 from dependencies import require_section
 from schemas_partner import SubcharterCreate, SubcharterUpdate
@@ -32,6 +32,17 @@ async def _next_code(db):
 def _slim(c):
     return {"id": c.get("id"), "code": c.get("code"),
             "start_datetime": c.get("start_datetime"), "end_datetime": c.get("end_datetime")}
+
+
+async def _assert_no_booking_clash(db, vehicle_id, start, end, booking_id) -> None:
+    """L-12/R2-05: unit mitra yang sedang dipakai BOOKING LAIN (booking.vehicle_id = unit ini) pada rentang yang
+    beririsan → tolak. Booking induk sub-charter ini sendiri bukan bentrok (reservasi yang sama). Dipanggil
+    DI DALAM `vehicle_lock` (kunci yang sama dengan penulis booking)."""
+    from services.availability import find_conflicts
+    clash = await find_conflicts(db, vehicle_id, start, end, exclude_id=booking_id, include_subcharters=False)
+    if clash:
+        codes = ", ".join(c.get("code") or c.get("id") for c in clash[:5])
+        raise HTTPException(status_code=400, detail=f"Unit mitra sedang dipakai booking aktif lain: {codes}")
 
 
 @router.get("/subcharters")
@@ -77,6 +88,8 @@ async def create_subcharter(body: SubcharterCreate, user=Depends(PARTNERS)):
     booking = await db.bookings.find_one({"id": body.booking_id}, {"_id": 0})
     if not booking:
         raise HTTPException(status_code=400, detail="Booking tidak ditemukan")
+    if booking.get("status") in ("cancelled", "completed"):  # R2-05: COGS utk pesanan batal/selesai
+        raise HTTPException(status_code=400, detail="Booking sudah dibatalkan/selesai — tidak bisa dibuat sub-charter")
     partner = await db.partners.find_one({"id": body.partner_id}, {"_id": 0})
     if not partner:
         raise HTTPException(status_code=400, detail="Mitra tidak ditemukan")
@@ -101,7 +114,7 @@ async def create_subcharter(body: SubcharterCreate, user=Depends(PARTNERS)):
         "partner_id": body.partner_id, "partner_name": partner.get("name"),
         "vehicle_id": vehicle_id, "vehicle_label": vehicle_label or "Unit mitra",
         "start_datetime": start, "end_datetime": end,
-        "cost": float(body.cost), "status": "requested", "note": body.note or "",
+        "cost": money(body.cost), "status": "requested", "note": body.note or "",
         "expense_id": None, "confirmed_at": None, "settled_at": None, "created_at": now_iso(),
     }
     # RC-16 (anti-TOCTOU): cek-final bentrok unit mitra + insert HARUS serial per unit.
@@ -111,6 +124,7 @@ async def create_subcharter(body: SubcharterCreate, user=Depends(PARTNERS)):
             if conflicts:
                 codes = ", ".join(c.get("code", c.get("id")) for c in conflicts)
                 raise HTTPException(status_code=400, detail=f"Unit mitra bentrok dengan sub-charter aktif: {codes}")
+            await _assert_no_booking_clash(db, vehicle_id, start, end, body.booking_id)
             await db.subcharters.insert_one(doc)
     else:
         await db.subcharters.insert_one(doc)
@@ -142,7 +156,7 @@ async def update_subcharter(subcharter_id: str, body: SubcharterUpdate, user=Dep
     if body.cost is not None:
         if float(body.cost) <= 0:
             raise HTTPException(status_code=400, detail="Biaya sewa harus lebih dari 0")
-        updates["cost"] = float(body.cost)
+        updates["cost"] = money(body.cost)
     for f in ("start_datetime", "end_datetime", "note", "vehicle_label"):
         v = getattr(body, f)
         if v is not None:
@@ -167,6 +181,7 @@ async def update_subcharter(subcharter_id: str, body: SubcharterUpdate, user=Dep
             if conflicts:
                 codes = ", ".join(c.get("code", c.get("id")) for c in conflicts)
                 raise HTTPException(status_code=400, detail=f"Unit mitra bentrok dengan sub-charter aktif: {codes}")
+            await _assert_no_booking_clash(db, eff_vehicle, eff_start, eff_end, sc.get("booking_id"))
             if updates:
                 await db.subcharters.update_one({"id": subcharter_id}, {"$set": updates})
         return safe_doc(await db.subcharters.find_one({"id": subcharter_id}, {"_id": 0}))
@@ -184,9 +199,21 @@ async def confirm_subcharter(subcharter_id: str, user=Depends(PARTNERS)):
         raise HTTPException(status_code=404, detail="Sub-charter tidak ditemukan")
     if sc.get("status") != "requested":
         raise HTTPException(status_code=400, detail="Order sudah dikonfirmasi/selesai/dibatalkan")
-    expense_id, _trip_id = await sc_svc.book_cogs_expense(db, sc, user)
-    await db.subcharters.update_one({"id": subcharter_id}, {"$set": {
-        "status": "confirmed", "expense_id": expense_id, "confirmed_at": now_iso()}})
+    bk = await db.bookings.find_one({"id": sc.get("booking_id")}, {"_id": 0, "status": 1}) or {}
+    if bk.get("status") == "cancelled":  # R2-05: jangan bukukan biaya mitra utk pesanan batal
+        raise HTTPException(status_code=400, detail="Booking induk sudah dibatalkan — batalkan order sub-charter ini")
+    # E-10: KLAIM status dulu (CAS) — dulu cek-lalu-tulis: dua klik paralel = COGS ganda.
+    claimed = await db.subcharters.update_one({"id": subcharter_id, "status": "requested"},
+                                              {"$set": {"status": "confirmed", "confirmed_at": now_iso()}})
+    if not claimed.modified_count:
+        raise HTTPException(status_code=409, detail="Order sedang/sudah dikonfirmasi — muat ulang")
+    try:
+        expense_id, _trip_id = await sc_svc.book_cogs_expense(db, sc, user)
+    except Exception:
+        await db.subcharters.update_one({"id": subcharter_id, "status": "confirmed"},
+                                        {"$set": {"status": "requested"}, "$unset": {"confirmed_at": ""}})
+        raise
+    await db.subcharters.update_one({"id": subcharter_id}, {"$set": {"expense_id": expense_id}})
     sc = await db.subcharters.find_one({"id": subcharter_id}, {"_id": 0})
     payload = await sc_svc.build_partner_payload(db, sc)
     await emit(db, "subcharter.confirmed", payload, source="subcharter", ref_type="subcharter",
@@ -205,15 +232,42 @@ async def settle_subcharter(subcharter_id: str, user=Depends(PARTNERS)):
         raise HTTPException(status_code=404, detail="Sub-charter tidak ditemukan")
     if sc.get("status") != "confirmed":
         raise HTTPException(status_code=400, detail="Hanya order 'confirmed' yang bisa dilunasi")
+    # L-12 (sisa): SATU kunci utang mitra (`partner-ap:{mitra}`) untuk tombol Lunasi DAN pelunasan manual
+    # (POST /partners/{id}/settlements) — dulu tiap jalur menghitung sisa sendiri tanpa kunci bersama →
+    # pelunasan parsial yang masuk di sela "baca sisa" & "insert sisa" membuat mitra dibayar lebih.
+    from services.availability import named_lock
+    async with named_lock(db, f"partner-ap:{sc.get('partner_id')}", "Pelunasan mitra sedang diproses, coba lagi sebentar"):
+        return await _settle_locked(db, subcharter_id, user)
+
+
+async def _settle_locked(db, subcharter_id: str, user):
+    sc = await db.subcharters.find_one({"id": subcharter_id}, {"_id": 0})
+    if not sc or sc.get("status") != "confirmed":
+        raise HTTPException(status_code=409, detail="Order sedang/sudah dilunasi — muat ulang")
+    # E-10: KLAIM status dulu (CAS) — dua klik paralel dulu mencatat pelunasan mitra ganda.
+    claimed = await db.subcharters.update_one({"id": subcharter_id, "status": "confirmed"},
+                                              {"$set": {"status": "settled", "settled_at": now_iso()}})
+    if not claimed.modified_count:
+        raise HTTPException(status_code=409, detail="Order sedang/sudah dilunasi — muat ulang")
+    # Pelunasan parsial (POST /partners/{id}/settlements ber-subcharter_id) sah → tombol Lunasi hanya
+    # mencatat SISA (dulu selalu biaya penuh → mitra dibayar lebih). Penanda `settle_of` unik = satu
+    # pelunasan-akhir per sub-charter (E-10; dulu indeks unik di subcharter_id memblok pelunasan parsial).
+    paid_before = sum(money(x.get("amount")) for x in await db.partner_settlements.find(
+        {"subcharter_id": subcharter_id}, {"_id": 0, "amount": 1}).to_list(None))
+    remaining = max(money(sc.get("cost")) - paid_before, 0)  # L-70: rupiah bulat
     settlement = {
         "id": new_id("pst"), "partner_id": sc.get("partner_id"), "partner_name": sc.get("partner_name"),
-        "subcharter_id": subcharter_id, "amount": float(sc.get("cost", 0) or 0),
+        "subcharter_id": subcharter_id, "settle_of": subcharter_id, "amount": remaining,
         "method": "transfer", "note": f"Pelunasan {sc.get('code')}", "paid_at": now_iso(),
         "recorded_by": user.get("id"), "created_at": now_iso(),
     }
-    await db.partner_settlements.insert_one(settlement)
-    await db.subcharters.update_one({"id": subcharter_id}, {"$set": {
-        "status": "settled", "settled_at": now_iso()}})
+    try:
+        if remaining > 0:
+            await db.partner_settlements.insert_one(settlement)
+    except Exception:
+        await db.subcharters.update_one({"id": subcharter_id, "status": "settled"},
+                                        {"$set": {"status": "confirmed"}, "$unset": {"settled_at": ""}})
+        raise
     sc = await db.subcharters.find_one({"id": subcharter_id}, {"_id": 0})
     payload = await sc_svc.build_partner_payload(db, sc)
     await emit(db, "subcharter.settled", payload, source="subcharter", ref_type="subcharter",

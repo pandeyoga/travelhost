@@ -13,6 +13,9 @@ export default function Login() {
   const [password, setPassword] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
+  // S-07: langkah kedua bila akun owner mengaktifkan MFA (kode 6 digit / kode cadangan).
+  const [mfaStep, setMfaStep] = useState(false);
+  const [otp, setOtp] = useState("");
 
   if (!loading && user) return <Navigate to="/app/dashboard" replace />;
 
@@ -21,13 +24,21 @@ export default function Login() {
     setErrorMsg("");
     setSubmitting(true);
     try {
-      await login(email.trim(), password);
+      await login(email.trim(), password, mfaStep ? otp.trim() : undefined);
       toast.success("Berhasil masuk");
       navigate("/app/dashboard", { replace: true });
     } catch (err) {
-      const msg = err?.response?.data?.detail || "Gagal masuk. Periksa email/kata sandi.";
-      setErrorMsg(msg);
-      toast.error(msg);
+      const detail = err?.response?.data?.detail;
+      if (detail && typeof detail === "object") {
+        if (detail.code === "mfa_required" || detail.code === "mfa_invalid") setMfaStep(true);
+        if (detail.code === "mfa_invalid") setOtp("");
+        setErrorMsg(detail.code === "mfa_required" ? "" : (detail.message || "Kode tidak valid"));
+        if (detail.code !== "mfa_required") toast.error(detail.message || "Kode tidak valid");
+      } else {
+        const msg = detail || "Gagal masuk. Periksa email/kata sandi.";
+        setErrorMsg(msg);
+        toast.error(msg);
+      }
     } finally {
       setSubmitting(false);
     }
@@ -62,6 +73,15 @@ export default function Login() {
             <Input id="password" type="password" autoComplete="current-password" placeholder="••••••••"
               value={password} onChange={(e) => setPassword(e.target.value)} required data-testid="login-password-input" />
           </div>
+
+          {mfaStep ? (
+            <div className="space-y-1.5" data-testid="login-mfa-step">
+              <Label htmlFor="otp" className="text-[13px] font-semibold text-[#3C3C43]">Kode autentikator</Label>
+              <Input id="otp" inputMode="text" autoComplete="one-time-code" autoFocus placeholder="123456 / kode cadangan"
+                value={otp} onChange={(e) => setOtp(e.target.value)} required maxLength={20} data-testid="login-otp-input" />
+              <p className="text-[11.5px] text-[#6B6B73]">Buka aplikasi autentikator di ponsel, atau pakai satu kode cadangan.</p>
+            </div>
+          ) : null}
 
           {errorMsg ? <p className="text-sm text-[#C62828]" data-testid="login-error">{errorMsg}</p> : null}
 

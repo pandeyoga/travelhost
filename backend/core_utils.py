@@ -11,6 +11,7 @@ import hashlib
 import secrets
 import uuid
 from datetime import datetime, timezone
+from decimal import ROUND_HALF_UP, Decimal
 
 import bcrypt
 
@@ -21,7 +22,13 @@ except Exception:  # pragma: no cover
 
 # Dipakai HANYA untuk verifikasi hash LEGACY (pra-E0) saat migrasi transparan.
 _SALT = "travel-fleet::"
-_SENSITIVE = {"password_hash", "_id"}
+# S-16: `chat_token` = kredensial pengunjung web-chat (POST /api/public/chat menulis atas namanya) —
+# dulu ikut terkirim ke admin lewat GET /conversations & /customers. `token_hash` = hash sesi (S-07).
+# S-12 (ronde 2): `public_token` = kredensial halaman status pelanggan (lihat/unggah bukti/batal) — dulu
+# ikut di GET /api/bookings & detail (juga ke sopir). Tautan untuk ops dibuat lewat
+# GET /api/bookings/{id}/public-link (beraudit). `mfa_*` = rahasia TOTP/kode cadangan owner (S-07).
+_SENSITIVE = {"password_hash", "_id", "chat_token", "token_hash", "public_token",
+              "mfa_secret_enc", "mfa_pending_enc", "mfa_backup_hashes", "mfa_last_step"}
 _BCRYPT_PREFIXES = ("$2a$", "$2b$", "$2y$")
 
 
@@ -33,15 +40,26 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def round_half_up(value) -> int:
+    """L-70/E-59: pembulatan SETENGAH KE ATAS (menjauhi nol) — sama dengan `Math.round` frontend untuk
+    nilai positif. Dulu `round()` Python (half-to-even): money(2.5)=2, harga 1.502.500→1.502.000 tetapi
+    1.503.500→1.504.000, sehingga angka backend ≠ frontend."""
+    f = float(value)
+    if f != f or f in (float("inf"), float("-inf")):
+        raise OverflowError("nilai tidak hingga")
+    return int(Decimal(repr(f)).quantize(Decimal(1), rounding=ROUND_HALF_UP))
+
+
 def money(value) -> int:
     """Normalisasi nilai uang ke INTEGER rupiah (RC-11).
 
     Rupiah (IDR) tak punya sub-satuan; menyimpan bilangan bulat menghilangkan drift
-    akumulasi float (mis. 0.1+0.2). None/''/invalid -> 0. Pembulatan ke rupiah terdekat.
+    akumulasi float (mis. 0.1+0.2). None/''/invalid -> 0. Pembulatan ke rupiah terdekat
+    (setengah ke atas — L-70).
     """
     try:
-        return int(round(float(value or 0)))
-    except (TypeError, ValueError, OverflowError):  # OverflowError: Infinity (dulu → 500)
+        return round_half_up(value or 0)
+    except (TypeError, ValueError, OverflowError, ArithmeticError):  # Infinity/NaN (dulu → 500)
         return 0
 
 

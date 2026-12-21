@@ -2,6 +2,12 @@
 
 Akses owner/ops_admin (section 'customers'). Detail menyertakan riwayat booking
 + statistik terhitung (Customer 360). Mutasi & delete dengan guard FK.
+
+L-61 (audit 2026-12-16): DELETE = ARSIP (soft-delete). Dulu hapus keras hanya dijaga `bookings`
+→ `leads.linked_customer_id`, `quotations.customer_id`, percakapan menggantung; dan hapus ∥ buat
+booking menghasilkan booking yatim (R4-29). Dokumen pelanggan kini tidak pernah hilang: diarsipkan,
+disembunyikan dari daftar & pilihan, dan aktif lagi bila kontak yang sama kembali (buat/memesan).
+`total_trips` diturunkan saat dibaca dari transaksi selesai (L-62).
 """
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pymongo.errors import DuplicateKeyError
@@ -11,8 +17,10 @@ from db import get_db
 from dependencies import require_section
 from schemas import CustomerCreate, CustomerUpdate
 from services.audit import record
+from services.growth import completed_txn_counts
+from services.master_data import ARCHIVED_FILTER, ref_counts, refs_text
 from services.refs import CUSTOMER_TYPES, city_or_400, must_be_choice
-from services.identity import find_customer_by_identity, normalize_phone
+from services.identity import find_customer_by_identity, normalize_email, normalize_phone
 
 router = APIRouter(prefix="/api", tags=["customers"])
 CUST = require_section("customers")
@@ -20,11 +28,16 @@ CUST = require_section("customers")
 
 @router.get("/customers")
 async def list_customers(type: str = Query(default=None), limit: int = Query(default=200, le=500),
-                        skip: int = Query(default=0, ge=0), user=Depends(CUST)):
-    query = {}
+                        skip: int = Query(default=0, ge=0), include_archived: bool = Query(default=False),
+                        user=Depends(CUST)):
+    db = get_db()
+    query = {} if include_archived else dict(ARCHIVED_FILTER)
     if type:
         query["type"] = type
-    docs = await get_db().customers.find(query, {"_id": 0}).sort("name", 1).skip(skip).to_list(limit)
+    docs = await db.customers.find(query, {"_id": 0}).sort("name", 1).skip(skip).to_list(limit)
+    trips = await completed_txn_counts(db, [d.get("id") for d in docs])
+    for d in docs:
+        d["total_trips"] = trips.get(d.get("id"), 0)  # L-62: turunan, bukan field basi
     return safe_doc(docs)
 
 
@@ -33,13 +46,15 @@ async def create_customer(body: CustomerCreate, user=Depends(CUST)):
     db = get_db()
     # B4 Dedupe: tolak bila kontak (nomor/email) sudah terdaftar.
     dup = await find_customer_by_identity(db, phone=body.phone, email=body.email)
+    if dup and dup.get("archived"):
+        return await _restore_from_create(db, dup, body, user)
     if dup:
         raise HTTPException(status_code=409,
                             detail=f"Kontak sudah terdaftar sebagai '{dup.get('name')}' ({dup.get('phone') or dup.get('email')})")
     doc = {
         "id": new_id("cus"), "name": body.name.strip(), "phone": body.phone or "",
         "phone_normalized": normalize_phone(body.phone),
-        "email": body.email or "",
+        "email": normalize_email(body.email),
         # INV-REF-01: jenis pelanggan menentukan perlakuan penawaran/faktur — nilai di luar
         # daftar membuat penyaring "Individu/Korporat" bocor tanpa ada yang menyadarinya.
         "type": must_be_choice(body.type, CUSTOMER_TYPES, field_label="Jenis pelanggan",
@@ -48,6 +63,10 @@ async def create_customer(body: CustomerCreate, user=Depends(CUST)):
         "city": await city_or_400(db, body.city, field_label="Kota pelanggan"),
         "address": body.address or "", "total_trips": 0, "lifetime_value": 0.0,
         "notes": body.notes or "", "created_at": now_iso(),
+        # S-14: persetujuan promosi dicatat beserta waktu & sumber (bukti), tidak diasumsikan.
+        "marketing_consent": bool(body.marketing_consent),
+        "consent_at": now_iso() if body.marketing_consent else None,
+        "consent_source": f"admin:{user.get('email') or user.get('id')}" if body.marketing_consent else None,
     }
     try:
         await db.customers.insert_one(doc)
@@ -61,6 +80,29 @@ async def create_customer(body: CustomerCreate, user=Depends(CUST)):
     await record(db, actor=user, action="create", entity_type="customer", entity_id=doc["id"],
                  after=doc, summary=f"Tambah customer {doc.get('name')}")
     return safe_doc(doc)
+
+
+async def _restore_from_create(db, dup: dict, body, user):
+    """Kontak yang sama ada di ARSIP → aktifkan lagi (id & riwayat tetap) alih-alih 409 buntu."""
+    patch = {"archived": False, "restored_at": now_iso()}
+    if body.name and body.name.strip():
+        patch["name"] = body.name.strip()
+    for key in ("address", "notes"):
+        val = getattr(body, key, None)
+        if val:
+            patch[key] = val
+    if body.email and not dup.get("email"):
+        patch["email"] = normalize_email(body.email)
+    if body.type:
+        patch["type"] = must_be_choice(body.type, CUSTOMER_TYPES, field_label="Jenis pelanggan",
+                                       default=dup.get("type") or "individual")
+    if body.city:
+        patch["city"] = await city_or_400(db, body.city, field_label="Kota pelanggan")
+    await db.customers.update_one({"id": dup["id"]}, {"$set": patch})
+    doc = await db.customers.find_one({"id": dup["id"]}, {"_id": 0})
+    await record(db, actor=user, action="restore", entity_type="customer", entity_id=dup["id"],
+                 before=dup, after=doc, summary=f"Pulihkan customer dari arsip {doc.get('name')}")
+    return {**safe_doc(doc), "restored": True}
 
 
 @router.get("/customers/{customer_id}")
@@ -90,6 +132,7 @@ async def get_customer(customer_id: str, user=Depends(CUST)):
 
     total_spent = sum(float(b.get("paid_amount", 0) or 0) for b in bookings)
     active = sum(1 for b in bookings if b.get("status") in ("confirmed", "ongoing"))
+    total_trips = (await completed_txn_counts(db, [customer_id])).get(customer_id, 0)
 
     # Timeline terpadu (desc by tanggal) — sumber: booking, penawaran, lead, percakapan.
     timeline = []
@@ -113,6 +156,7 @@ async def get_customer(customer_id: str, user=Depends(CUST)):
 
     out = safe_doc(doc)
     out["phone_normalized"] = norm
+    out["total_trips"] = total_trips
     out["bookings"] = bookings
     out["leads"] = leads
     out["quotations"] = quotations
@@ -125,6 +169,7 @@ async def get_customer(customer_id: str, user=Depends(CUST)):
         "leads_count": len(leads),
         "quotations_count": len(quotations),
         "conversations_count": len(conversations),
+        "total_trips": total_trips,
     }
     return out
 
@@ -138,18 +183,30 @@ async def update_customer(customer_id: str, body: CustomerUpdate, user=Depends(C
     updates = {k: v for k, v in body.model_dump(exclude_unset=True).items() if v is not None}
     if "phone" in updates:
         updates["phone_normalized"] = normalize_phone(updates["phone"])
+    if "email" in updates:
+        updates["email"] = normalize_email(updates["email"])
     if "type" in updates:
         updates["type"] = must_be_choice(updates["type"], CUSTOMER_TYPES,
                                          field_label="Jenis pelanggan",
                                          default=before.get("type"))
     if "city" in updates:
         updates["city"] = await city_or_400(db, updates["city"], field_label="Kota pelanggan")
+    if "marketing_consent" in updates:
+        if bool(updates["marketing_consent"]) == bool(before.get("marketing_consent")):
+            updates.pop("marketing_consent")  # tak berubah → bukti persetujuan lama dipertahankan
+        else:
+            on = bool(updates["marketing_consent"])
+            updates["consent_at"] = now_iso() if on else None
+            updates["consent_source"] = f"admin:{user.get('email') or user.get('id')}"
     if updates:
         try:
             await db.customers.update_one({"id": customer_id}, {"$set": updates})
         except DuplicateKeyError:
             # ID-RACE: nomor ter-normalisasi bentrok dgn customer lain (index unik-parsial).
             raise HTTPException(status_code=409, detail="Nomor telepon sudah dipakai customer lain")
+    if updates.get("name") and updates["name"] != before.get("name"):  # L-63: pesanan aktif ikut nama baru
+        from services.ops_integrity import refresh_active_snapshot
+        await refresh_active_snapshot(db, "customer_id", customer_id, "customer_name", updates["name"])
     doc = await db.customers.find_one({"id": customer_id}, {"_id": 0})
     await record(db, actor=user, action="update", entity_type="customer", entity_id=customer_id,
                  before=before, after=doc, summary=f"Ubah customer {doc.get('name')}")
@@ -158,13 +215,42 @@ async def update_customer(customer_id: str, body: CustomerUpdate, user=Depends(C
 
 @router.delete("/customers/{customer_id}")
 async def delete_customer(customer_id: str, user=Depends(CUST)):
+    """L-61: ARSIPKAN (soft-delete). Dokumen tetap ada → booking/penawaran/lead/percakapan yang
+    merujuknya tidak menggantung, termasuk booking yang dibuat BERSAMAAN dengan penghapusan
+    (R4-29). Pelanggan arsip disembunyikan dari daftar & aktif lagi bila kontaknya kembali."""
     db = get_db()
     before = await db.customers.find_one({"id": customer_id}, {"_id": 0})
     if not before:
         raise HTTPException(status_code=404, detail="Customer tidak ditemukan")
-    if await db.bookings.count_documents({"customer_id": customer_id}):
-        raise HTTPException(status_code=400, detail="Customer masih memiliki booking — tidak bisa dihapus")
-    await db.customers.delete_one({"id": customer_id})
-    await record(db, actor=user, action="delete", entity_type="customer", entity_id=customer_id,
-                 before=before, summary=f"Hapus customer {before.get('name')}")
-    return {"deleted": True, "id": customer_id}
+    open_bk = await db.bookings.count_documents(
+        {"customer_id": customer_id, "status": {"$in": ["pending", "hold", "confirmed", "ongoing"]}})
+    if open_bk:
+        raise HTTPException(status_code=400, detail=(
+            f"Customer masih memiliki {open_bk} booking berjalan — selesaikan/batalkan dulu"))
+    refs = await ref_counts(db, [
+        ("booking", "bookings", {"customer_id": customer_id}),
+        ("penawaran", "quotations", {"customer_id": customer_id}),
+        ("lead", "leads", {"$or": [{"linked_customer_id": customer_id},
+                                    {"converted_customer_id": customer_id}]}),
+        ("percakapan", "conversations", {"customer_id": customer_id}),
+    ])
+    await db.customers.update_one({"id": customer_id}, {"$set": {
+        "archived": True, "archived_at": now_iso(), "archived_by": (user or {}).get("id")}})
+    await record(db, actor=user, action="archive", entity_type="customer", entity_id=customer_id,
+                 before=before, summary=f"Arsipkan customer {before.get('name')}"
+                 + (f" (dirujuk {refs_text(refs)})" if refs else ""))
+    return {"deleted": True, "archived": True, "id": customer_id, "references": refs}
+
+
+@router.post("/customers/{customer_id}/restore")
+async def restore_customer(customer_id: str, user=Depends(CUST)):
+    db = get_db()
+    before = await db.customers.find_one({"id": customer_id}, {"_id": 0})
+    if not before:
+        raise HTTPException(status_code=404, detail="Customer tidak ditemukan")
+    await db.customers.update_one({"id": customer_id},
+                                  {"$set": {"archived": False, "restored_at": now_iso()}})
+    doc = await db.customers.find_one({"id": customer_id}, {"_id": 0})
+    await record(db, actor=user, action="restore", entity_type="customer", entity_id=customer_id,
+                 before=before, after=doc, summary=f"Pulihkan customer {doc.get('name')}")
+    return safe_doc(doc)

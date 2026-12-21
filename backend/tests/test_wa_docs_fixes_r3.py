@@ -338,3 +338,20 @@ def test_refund_has_no_receipt_and_void_invoice_not_sent(owner, db):
     finally:
         db.payments.delete_one({"id": f"pay_{tag}"})
         db.invoices.delete_one({"id": f"inv_{tag}"})
+
+
+def test_sync_system_rules_fresh_install_gets_all_rules(tmpdb):
+    """E-20 (audit 2026-12-16): instalasi baru tanpa seed dulu hanya mendapat 4 dari 24 rule."""
+    async def body(db):
+        first = await sync_system_rules(db)
+        n1 = await db.automation_rules.count_documents({})
+        # DB yang sudah terkena penanda v1 (hanya 4 rule baru terpasang) diperbaiki saat startup
+        await db.automation_rules.delete_many({"name": {"$nin": ["Bukti DP masuk", "Bukti DP ditolak",
+                                                                  "Info hold hangus ke pelanggan",
+                                                                  "Instruksi DP setelah disetujui"]}})
+        await db.settings.update_one({"key": "automation_system_rules"},
+                                     {"$set": {"value": {"installed": ["x"]}}})
+        await sync_system_rules(db)
+        return first, n1, await db.automation_rules.count_documents({})
+    first, n1, n2 = tmpdb(body)
+    assert first["added"] == len(default_rules()) == n1 == n2

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { BadgeCheck, Loader2, Receipt, ThumbsDown, ExternalLink, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import apiClient from "@/services/apiClient";
+import { todayWib, toWibDate } from "@/lib/financeLabels";
 import { formatCurrency, formatDateTime } from "@/utils/formatters";
 
 // PaymentProofsPanel — antrean BUKTI TRANSFER dari pelanggan web (kanal utama DP masuk).
@@ -16,6 +17,7 @@ export default function PaymentProofsPanel({ onChanged }) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState("");
   const [amounts, setAmounts] = useState({});
+  const [dates, setDates] = useState({}); // tanggal transfer; awal = tanggal bukti diunggah
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -24,6 +26,7 @@ export default function PaymentProofsPanel({ onChanged }) {
       const { data } = await apiClient.get("/bookings/payment-proofs", { params: { status: "pending" } });
       setRows(data?.proofs || []);
       setAmounts(Object.fromEntries((data?.proofs || []).map((p) => [p.id, p.amount_claimed || 0])));
+      setDates(Object.fromEntries((data?.proofs || []).map((p) => [p.id, toWibDate(p.created_at)])));
     } catch (e) {
       if (e?.response?.status === 403) setError("");
       else setError(e?.response?.data?.detail || "Gagal memuat bukti pembayaran");
@@ -37,7 +40,7 @@ export default function PaymentProofsPanel({ onChanged }) {
     setBusy(p.id);
     try {
       const { data } = await apiClient.post(
-        `/bookings/${p.booking_id}/proofs/${p.id}/verify`, { amount: Number(amounts[p.id]) || 0 });
+        `/bookings/${p.booking_id}/proofs/${p.id}/verify`, { amount: Number(amounts[p.id]) || 0, paid_at: dates[p.id] || undefined });
       const st = data?.booking?.status;
       toast.success(st === "confirmed"
         ? `Pembayaran tercatat — ${p.booking_code} otomatis dikonfirmasi`
@@ -122,6 +125,13 @@ export default function PaymentProofsPanel({ onChanged }) {
                       onChange={(e) => setAmounts((a) => ({ ...a, [p.id]: e.target.value }))}
                       className="mt-1 w-40 rounded-[10px] border border-[#E5E5EA] px-3 py-2 text-[13px] tabular-nums outline-none"
                       data-testid={`proof-amount-${p.id}`} />
+                  </div>
+                  <div>
+                    <span className="block text-[11.5px] text-[#6B6B73]">Tanggal transfer</span>
+                    <input type="date" max={todayWib()} value={dates[p.id] ?? ""}
+                      onChange={(e) => setDates((d) => ({ ...d, [p.id]: e.target.value }))}
+                      className="mt-1 rounded-[10px] border border-[#E5E5EA] px-3 py-2 text-[13px] outline-none"
+                      data-testid={`proof-date-${p.id}`} />
                   </div>
                   <button className="primary-button" disabled={busy === p.id} onClick={() => verify(p)}
                     data-testid={`proof-verify-${p.id}`}>

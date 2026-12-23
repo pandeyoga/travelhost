@@ -89,7 +89,7 @@ function DashboardOverview() {
             <Kpi icon={Contact} label="Customer" value={data.customers} sub="Total pelanggan" color="#AF52DE" testId="kpi-customers" />
             {role !== "driver" ? (
               <>
-                <Kpi icon={Banknote} label="Pemasukan Bulan Ini" value={data.revenue_month} currency sub="Pembayaran masuk" color="#0058CC" testId="kpi-revenue-month" tip="Total pembayaran yang masuk pada bulan berjalan." />
+                <Kpi icon={Banknote} label="Pendapatan Bulan Ini" value={data.revenue_month} currency sub={data.held_month ? `DP ditahan ${formatCurrency(data.held_month)}` : `Uang diterima ${formatCurrency(data.cash_month || 0)}`} color="#0058CC" testId="kpi-revenue-month" tip={data.revenue_note || "Sama dengan Keuangan, tab Laba-Rugi."} />
                 <Kpi icon={Wallet} label="Piutang (AR)" value={data.outstanding_ar} currency sub="Belum tertagih" color="#FF3B30" testId="kpi-ar" tip="Piutang: total tagihan booking yang belum dibayar pelanggan." />
               </>
             ) : null}

@@ -2,7 +2,10 @@
 
 Kode yang diuji: `main` @ f85af78 (sama dengan yang terpasang di VPS). Cara uji: database bersih, 9 booking dibuat
 lewat API, tanggal bayar digeser ke November/Desember, lalu angka tiap layar dibandingkan dengan hitungan tangan.
-Sepuluh tab Keuangan dibuka lewat browser. **Belum ada kode aplikasi yang diubah.**
+Sepuluh tab Keuangan dibuka lewat browser.
+
+**Status: semua temuan (KU-01 s.d. KU-15) dan aturan "saat lunas" sudah dikerjakan** di branch
+`claude/nice-faraday-e2ohg0`; lihat bagian 5. Bagian 1 sampai 4 adalah catatan audit SEBELUM perbaikan.
 
 ## 1. Permintaan klien
 
@@ -26,8 +29,9 @@ Selesai, pada bulan tanggal pulang). Tanggal lunas juga belum disimpan di bookin
 - Baris penghubung setiap bulan, supaya selisih kas dan pendapatan selalu bisa dijelaskan:
   `DP ditahan awal + uang diterima − jadi pendapatan − jadi utang refund = DP ditahan akhir`.
   Pada data uji: 5.500.000 + 12.300.000 − 16.200.000 − 600.000 = 1.000.000 (termasuk potongan PPh 23 Rp 40.000).
-- Pengakuan disimpan sebagai catatan bertanggal, bukan dihitung ulang dari keadaan terakhir. Tanpa ini, biaya tambahan
-  di Desember akan menghapus pendapatan booking yang sudah lunas di November.
+- Pengakuan mengikuti tanggal kejadian, bukan dihitung ulang dari keadaan terakhir. Tanpa ini, biaya tambahan di
+  Desember akan menghapus pendapatan booking yang sudah lunas di November. (Rancangan awal: disimpan sebagai catatan
+  tersendiri. Yang dibangun: diturunkan dari riwayat bertanggal, lihat bagian 5.)
 
 | Keadaan | Aturan bawaan yang diusulkan |
 |---|---|
@@ -67,6 +71,12 @@ laporan manajemen. Untuk laporan resmi dan pajak, tampilan Akrual tetap disediak
 | KU-13 | Rendah | Daftar invoice, kwitansi, dan biaya berhenti di 300 baris tanpa pemberitahuan | Batas bawaan 300; layar tidak meminta halaman berikutnya | `routers/invoices.py`, `routers/expenses.py` |
 | KU-14 | Rendah | Dialog hapus biaya menyebut "dihapus permanen", padahal diarsipkan | — | `Finance.jsx` |
 
+Ditemukan saat perbaikan:
+
+| ID | Tingkat | Temuan | Bukti | Lokasi |
+|---|---|---|---|---|
+| KU-15 | Sedang | Pembayaran yang lebih bayar **tidak pernah bisa dibalik**, bahkan setelah titipannya dikembalikan penuh seperti yang diminta pesan galatnya | Bayar lebih, kembalikan titipan, balik pembayaran: tetap 409 | `routers/finance.py` `reverse_payment` |
+
 **Ralat.** Catatan 16 dan 20 Desember menyebut pemasukan sudah satu definisi di semua layar. Itu benar untuk Keuangan,
 Laporan, Arus Kas, Payroll, dan proyeksi, tetapi KPI BI Cockpit dan Beranda tidak ikut diperiksa (KU-02).
 
@@ -88,3 +98,61 @@ tersimpan adalah tanggal input, bukan tanggal transfer (KU-03).
 3. Aturan "saat lunas" + saldo DP ditahan, sekaligus KU-02, KU-06, KU-07 (satu definisi, rincian per booking).
 4. KU-04, KU-05, KU-09; lalu KU-08 bila pemilik setuju mengunci bulan yang sudah dilaporkan.
 5. KU-10 sampai KU-14.
+
+## 5. Yang dikerjakan
+
+### Aturan pendapatan
+
+Pilihan ada di Keuangan › Aturan & kunci (khusus owner). Berlaku untuk Keuangan, Beranda, Laporan, BI Cockpit, rasio
+Payroll, dan ekspor. Arus Kas selalu memakai tanggal uang bergerak.
+
+| Pengaturan | Bawaan | Pilihan lain |
+|---|---|---|
+| Kapan booking menjadi pendapatan | Saat lunas | Saat uang diterima; saat perjalanan selesai |
+| Lunas sebelum bulan berangkat | Bulan berangkat | Bulan lunas |
+| Biaya booking ikut bulan pendapatannya | Ya | Tidak |
+| Kunci bulan | Tidak ada yang terkunci | Terkunci sampai bulan tertentu |
+
+Bawaan baris kedua dan ketiga adalah usulan atas pertanyaan di bagian 1 yang **belum dijawab klien**. Mengubahnya tidak
+butuh perubahan kode.
+
+- **Berbeda dari rancangan awal:** pendapatan dihitung dari riwayat bertanggal (pembayaran, penyesuaian, perubahan harga
+  atau jadwal, pembatalan, penghapusan piutang), bukan disimpan sebagai salinan. Hasilnya sama untuk kejadian baru, dan
+  tidak ada angka kedua yang bisa berbeda dari sumbernya. Perubahan harga dan jadwal dicatat di `finance_log` mulai versi
+  ini; perubahan sebelum versi ini tidak punya riwayat, jadi memakai harga dan jadwal terakhir.
+- **Angka bulan lama ikut berubah** begitu versi ini terpasang, karena aturan utamanya berganti dari kas ke saat lunas.
+  Angka lama tetap bisa dilihat dengan memilih "Uang diterima".
+- Memilih aturan lain di halaman Keuangan hanya mengubah tampilan; aturan utama tidak berubah.
+
+### Per temuan
+
+| ID | Perbaikan |
+|---|---|
+| KU-01 | Uang yang sudah direfund tidak lagi dihitung menutup invoice denda |
+| KU-02 | Satu sumber angka: `services/revenue.py`, dipakai semua layar |
+| KU-03 | Kolom tanggal di Catat Pembayaran, verifikasi bukti (tunggal dan grup), dan biaya. Paling lama 400 hari ke belakang, tidak boleh di masa depan. Owner bisa meluruskan tanggal bayar lama dengan alasan (tercatat di audit) |
+| KU-04 | Pendapatan per unit dibaca dari booking; biaya tanpa armada tampil di baris "Tanpa unit" |
+| KU-05 | Biaya booking mengikuti bulan pendapatannya; gaji dicatat pada akhir periode kerjanya |
+| KU-06 | Aturan yang dipilih berlaku untuk kartu, laba-rugi, rekap, dan ekspor |
+| KU-07 | Daftar biaya, invoice, dan kwitansi mengikuti bulan; rincian per booking untuk pendapatan, biaya, dan DP ditahan |
+| KU-08 | Kunci bulan oleh owner. **Bawaannya mati**; kapan mulai dipakai adalah keputusan pemilik (K-05) |
+| KU-09 | Kategori gaji staf, sewa kantor, listrik & internet, iklan, pajak |
+| KU-10 | Lebih bayar bisa dicatat dari dialog pembayaran; tab Refund & Titipan untuk memakai atau mengembalikannya |
+| KU-11 | Bulan berjalan dihitung menurut WIB |
+| KU-12 | Pilihan 24 bulan dan tab Rekap Tahun |
+| KU-13 | "Muat lebih banyak" dan jumlah baris tampil di kaki daftar |
+| KU-14 | Dialog hapus menyebut arsip |
+| KU-15 | Pembayaran bisa dibalik setelah titipannya dikembalikan penuh |
+
+### Pemeriksaan
+
+- `backend/tests/test_fix_keuangan3.py`: 39 tes, termasuk contoh November/Desember dengan hitungan tangan.
+- Uji acak aturan "saat lunas" (6.000 booking, 9.404 pembayaran, dua aturan bulan, 36 bulan): DP ditahan awal bulan selalu
+  sama dengan akhir bulan sebelumnya, pendapatan tidak pernah melebihi uang yang diterima, dan tidak ada biaya hilang.
+- Browser: DP November, pelunasan Desember, lunas lebih awal, lebih bayar, biaya kantor, ubah tanggal, rekap, ganti
+  aturan, kunci bulan, ekspor, layar HP.
+
+### Batasan
+
+- Kunci bulan tidak menahan perubahan aturan "perjalanan selesai" bila booking lama baru ditandai selesai kemudian.
+- Booking yang dulu dicatat susulan tetap memakai tanggal input sampai owner meluruskan tanggal bayarnya.

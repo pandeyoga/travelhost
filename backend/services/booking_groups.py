@@ -639,6 +639,8 @@ async def record_group_payment(db, gid: str, body, user, *, proof_id: str = None
     idem = (getattr(body, "idempotency_key", None) or "").strip() or None
     withholding = _withholding(body, amount)
     paid_at = _bank_time(getattr(body, "paid_at", None))
+    from services.finance_controls import assert_open
+    await assert_open(db, paid_at, "Tanggal transfer")
     async with group_op(db, gid, "payment"):
         g = await group_or_404(db, gid)
         require_finance_group(g)
@@ -688,7 +690,9 @@ async def _apply(db, g: dict, gp: dict, user, *, notify: bool = True) -> dict:
                 cash_effect="in", key=f"gp:{gp['id']}:{ln['line_no']}", user=user,
                 note=f"Pembayaran grup {g.get('code')} (baris {ln['line_no']})" + (f" — {gp['note']}" if gp.get("note") else ""),
                 extra={"group_id": g["id"], "group_payment_id": gp["id"], "line_no": ln["line_no"],
-                       "paid_at": gp.get("paid_at") or now_iso()})
+                       "paid_at": gp.get("paid_at") or now_iso(),
+                       # titipan yang baru dialokasikan: kas tetap tanggal transfer, pembayaran unit = hari dipakai
+                       **({"applied_on": ln["applied_on"]} if ln.get("applied_on") else {})})
     except HTTPException as exc:
         # Status unit berubah di sela (mis. dibatalkan) → baris yang sudah masuk tetap tercatat (idempoten),
         # sisanya ditinjau ops — TIDAK menebak alokasi baru diam-diam.
@@ -793,6 +797,28 @@ async def _receipt_or_404(db, gid: str, gpid: str) -> dict:
     return gp
 
 
+async def change_receipt_date(db, gp_id: str, value, reason: str, user) -> dict:
+    """KU-03: luruskan tanggal transfer satu penerimaan grup beserta semua baris unitnya (satu transfer = satu tanggal)."""
+    from services.finance_controls import assert_open, transaction_date
+    first = await db.group_payments.find_one({"id": gp_id, "kind": "receipt"}, {"_id": 0, "group_id": 1})
+    if not first:
+        raise GroupError("Pembayaran tidak ditemukan", status_code=404)
+    async with group_op(db, first["group_id"], "payment_date"):
+        gp = await _receipt_or_404(db, first["group_id"], gp_id)
+        if gp.get("reversed_by_id"):
+            raise GroupError("Penerimaan ini sudah dibalik — tanggalnya tidak bisa diubah", status_code=409)
+        if gp.get("state") != "applied":
+            raise GroupError("Penerimaan ini belum selesai diterapkan — muat ulang", status_code=409)
+        await assert_open(db, gp.get("paid_at"), "Tanggal transfer lama")
+        new = await transaction_date(db, value, "Tanggal transfer")
+        await db.group_payments.update_one({"id": gp_id}, {"$set": {"paid_at": new, "business_date": wib_date(new)}})
+        await db.payments.update_many({"group_payment_id": gp_id, "type": {"$nin": ["refund", "reversal"]}}, {"$set": {"paid_at": new}})
+        await record(db, actor=user, action="update", entity_type="group_payment", entity_id=gp_id,
+                     before={"paid_at": gp.get("paid_at")}, after={"paid_at": new},
+                     summary=f"Ubah tanggal bayar grup {gp.get('group_code')} {wib_date(gp.get('paid_at'))} → {wib_date(new)}: {reason.strip()[:160]}")
+        return safe_doc({**gp, "paid_at": new, "business_date": wib_date(new)})
+
+
 async def apply_unapplied(db, gid: str, body, user) -> dict:
     """Alokasikan titipan ke unit (DP dulu, lalu yang berangkat paling awal). Baris baru ditambahkan ke rencana
     penerimaan asal dengan tanggal kas asal (paid_at) — kas bulan penerimaan tidak berubah."""
@@ -813,6 +839,7 @@ async def apply_unapplied(db, gid: str, body, user) -> dict:
             raise GroupError(f"Nominal alokasi harus 1–{rp(avail)} (titipan tersedia)")
         kids = await _children(db, gid)
         lines, left = plan_allocation(want, kids, start_line=len(gp.get("plan") or []) + 1)
+        lines = [{**ln, "applied_on": now_iso()} for ln in lines]
         used = want - left
         if used <= 0:
             raise GroupError("Tidak ada sisa tagihan unit aktif — titipan hanya bisa dikembalikan (refund)")

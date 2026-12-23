@@ -14,7 +14,8 @@ from dependencies import require_section
 from schemas import ExpenseCreate, ExpenseUpdate
 from services.audit import record
 from services.driver_fee_ledger import is_system_expense
-from services.finance import EXPENSE_CATEGORIES, recompute_trip_profit
+from services.finance import EXPENSE_CATEGORIES, EXPENSE_DATE_EXPR, expense_date_match, recompute_trip_profit
+from services.finance_controls import assert_open, transaction_date
 
 router = APIRouter(prefix="/api", tags=["expenses"])
 FIN = require_section("finance")
@@ -30,6 +31,7 @@ def _category_or_400(value):
 
 @router.get("/expenses")
 async def list_expenses(booking_id: str = Query(default=None), trip_id: str = Query(default=None),
+                        period: str = Query(default=None, pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
                         limit: int = Query(default=300, le=1000), skip: int = Query(default=0, ge=0),
                         archived: bool = Query(default=False), user=Depends(FIN)):
     query = {}
@@ -40,8 +42,16 @@ async def list_expenses(booking_id: str = Query(default=None), trip_id: str = Qu
         query["booking_id"] = booking_id
     if trip_id:
         query["trip_id"] = trip_id
-    docs = await get_db().expenses.find(query, {"_id": 0}).sort("created_at", -1).skip(skip).to_list(limit)
+    if period:  # KU-07: daftar mengikuti bulan yang dipilih, menurut tanggal biaya
+        query.update(expense_date_match(period))
+    docs = await get_db().expenses.aggregate([
+        {"$match": query}, {"$addFields": {"_on": EXPENSE_DATE_EXPR}}, {"$sort": {"_on": -1, "created_at": -1, "id": 1}},
+        {"$skip": skip}, {"$limit": limit}, {"$project": {"_id": 0, "_on": 0}}]).to_list(limit)
     return safe_doc(docs)
+
+
+def _date_of(expense: dict):
+    return expense.get("expense_date") or expense.get("created_at")
 
 
 @router.post("/expenses")
@@ -57,6 +67,7 @@ async def create_expense(body: ExpenseCreate, user=Depends(FIN)):
         if not trip:
             raise HTTPException(status_code=400, detail="Trip tidak ditemukan")
     category = _category_or_400(body.category)
+    expense_date = await transaction_date(db, body.expense_date, "Tanggal biaya")
     doc = {
         "id": new_id("exp"),
         "booking_id": body.booking_id or None,
@@ -66,7 +77,7 @@ async def create_expense(body: ExpenseCreate, user=Depends(FIN)):
         "note": body.note or "",
         "booking_code": (booking or {}).get("code"),
         "recorded_by": user.get("id"),
-        "created_at": now_iso(),
+        "expense_date": expense_date, "created_at": now_iso(),
     }
     await db.expenses.insert_one(doc)
     if body.trip_id:
@@ -84,11 +95,15 @@ async def update_expense(expense_id: str, body: ExpenseUpdate, user=Depends(FIN)
     if not before:
         raise HTTPException(status_code=404, detail="Pengeluaran tidak ditemukan")
     data_in = body.model_dump(exclude_unset=True)
-    if is_system_expense(before) and any(k in data_in for k in ("amount", "category", "booking_id")):
+    if is_system_expense(before) and any(k in data_in for k in ("amount", "category", "booking_id", "expense_date")):
         raise HTTPException(status_code=400, detail="Pengeluaran otomatis (payroll/fee sopir/sewa mitra) "
                             "tidak bisa diubah nominal/kategorinya di sini — ubah lewat modul asalnya")
+    if set(data_in) - {"note"}:  # catatan boleh dilengkapi; nominal/kategori/tanggal bulan terkunci tidak
+        await assert_open(db, _date_of(before), "Pengeluaran")
     updates = {}
-    data = body.model_dump(exclude_unset=True)
+    data = data_in
+    if data.get("expense_date"):
+        updates["expense_date"] = await transaction_date(db, data["expense_date"], "Tanggal biaya")
     if "booking_id" in data:
         bid = data["booking_id"] or None
         booking = await db.bookings.find_one({"id": bid}, {"_id": 0, "code": 1}) if bid else None
@@ -122,8 +137,9 @@ async def delete_expense(expense_id: str, reason: str = Query(default="", max_le
     if is_system_expense(before):
         raise HTTPException(status_code=400, detail="Pengeluaran otomatis (payroll/fee sopir/sewa mitra) "
                             "tidak bisa dihapus — batalkan lewat modul asalnya")
+    await assert_open(db, _date_of(before), "Pengeluaran")
     # L-30/E-13: TIDAK dihapus permanen — dipindah ke arsip (siapa/kapan/alasan) lalu keluar dari laporan.
-    # Retensi pembukuan (UU KUP) perlu dikonfirmasi ke konsultan; kunci periode = keputusan pemilik KP-05.
+    # Retensi pembukuan (UU KUP) perlu dikonfirmasi ke konsultan; kunci bulan = `assert_open` di atas (KU-08).
     try:
         await db.expense_archive.insert_one({**before, "deleted_at": now_iso(), "deleted_by": user.get("id"),
                                              "deleted_by_name": user.get("name"),

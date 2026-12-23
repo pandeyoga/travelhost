@@ -74,6 +74,11 @@ async def _record(db, body, user, idem, *, notify: bool, promote: bool, extra: d
         if prior:
             return await _replay(db, prior, body.booking_id, amount, ptype, pmethod, user,
                                  notify=notify, promote=promote)
+    # KU-03: tanggal transfer sebenarnya. Titipan/kredit & pembayaran grup membawa tanggal kasnya sendiri lewat `extra`.
+    paid_at = (extra or {}).get("paid_at")
+    if not paid_at:
+        from services.finance_controls import transaction_date
+        paid_at = await transaction_date(db, getattr(body, "paid_at", None), "Tanggal transfer")
     # L-05/E-07: `penalty` hanya utk SISA DENDA booking yang sudah dibatalkan. Dulu denda "positif" ke
     # booking aktif menaikkan terbayar & bisa mempromosikan hold → confirmed tanpa DP. Biaya tambahan
     # booking aktif dicatat lewat Penyesuaian tagihan (POST /finance/bookings/{id}/adjustments).
@@ -109,7 +114,7 @@ async def _record(db, body, user, idem, *, notify: bool, promote: bool, extra: d
     doc = {
         "id": new_id("pay"), "booking_id": body.booking_id, "amount": amount,
         "type": ptype, "method": pmethod, "cash_effect": "in",  # H-04/R5 §3.3: laporan kas cukup baca satu field
-        "note": body.note or "", "recorded_by": user.get("id"), "paid_at": now_iso(), "created_at": now_iso(),
+        "note": body.note or "", "recorded_by": user.get("id"), "paid_at": paid_at, "created_at": now_iso(),
         "idempotency_key": idem, **(extra or {}),
         # L-72: baris DITULIS DULU sebagai `pending`, baru `paid_amount` digerakkan sekali (penanda
         # `bookings.applied_payments`). Crash di titik mana pun → replay/penyapu menyelesaikan atau
@@ -420,3 +425,38 @@ async def alert_dp_short_after_reversal(db, bookings: list, *, ref_type: str, re
                  "terkonfirmasi & armada tetap dipesan — tagih ulang DP ke pelanggan atau batalkan booking."),
         "ref_type": ref_type, "ref_id": ref_id, "scheduled_at": now_iso(), "target_role": "manager"})
     return len(short)
+
+
+# ---------------------------------------------------------------- koreksi tanggal bayar (KU-03)
+async def change_payment_date(db, payment_id: str, value, reason: str, user) -> dict:
+    """Owner meluruskan tanggal kas satu penerimaan (dulu selalu = tanggal input). Nominal/terbayar tidak berubah;
+    bulan asal DAN bulan tujuan harus terbuka. Penerimaan grup → satu penerimaan beserta semua baris unitnya."""
+    from services.finance_controls import assert_open, transaction_date
+    pay = await db.payments.find_one({"id": payment_id}, {"_id": 0})
+    gp_id = (pay or {}).get("group_payment_id") or (None if pay else payment_id)
+    if gp_id:
+        from services.booking_groups import change_receipt_date
+        return await change_receipt_date(db, gp_id, value, reason, user)
+    if pay.get("reversed_by"):
+        raise HTTPException(status_code=409, detail="Pembayaran ini sudah dibalik — tanggalnya tidak bisa diubah")
+    if pay.get("apply_state") == "pending":
+        raise HTTPException(status_code=409, detail="Pembayaran ini belum selesai dicatat — muat ulang sebentar lagi")
+    if money(pay.get("amount")) <= 0 or pay.get("type") in ("refund", "reversal"):
+        raise HTTPException(status_code=400, detail="Hanya tanggal pembayaran masuk yang bisa diubah")
+    if pay.get("credit_id"):
+        raise HTTPException(status_code=400, detail="Pembayaran ini memakai kredit pelanggan — ubah tanggal pembayaran asalnya")
+    await assert_open(db, pay.get("paid_at"), "Tanggal transfer lama")
+    new = await transaction_date(db, value, "Tanggal transfer")
+    res = await db.payments.update_one({"id": payment_id, "paid_at": pay.get("paid_at"), "reversed_by": None},
+                                       {"$set": {"paid_at": new}})
+    if not res.matched_count:
+        raise HTTPException(status_code=409, detail="Pembayaran baru saja berubah — muat ulang")
+    # Kelebihan bayarnya adalah uang yang sama: kas kredit & pemakaiannya ikut tanggal baru.
+    for cr in await db.customer_credits.find({"source_payment_id": payment_id, "kind": "overpay"}, {"_id": 0, "id": 1}).to_list(None):
+        await db.customer_credits.update_one({"id": cr["id"]}, {"$set": {"paid_at": new}})
+        await db.customer_credits.update_many({"credit_id": cr["id"], "kind": "apply"}, {"$set": {"paid_at": new}})
+        await db.payments.update_many({"credit_id": cr["id"]}, {"$set": {"paid_at": new}})
+    out = {**pay, "paid_at": new}
+    await record(db, actor=user, action="update", entity_type="payment", entity_id=payment_id, before=pay, after=out,
+                 summary=f"Ubah tanggal bayar {str(pay.get('paid_at'))[:10]} → {str(new)[:10]}: {reason.strip()[:160]}")
+    return safe_doc(out)

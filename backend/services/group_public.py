@@ -217,7 +217,7 @@ async def _proof(db, gid: str, proof_id: str) -> dict:
     return p
 
 
-async def verify_group_proof(db, gid: str, proof_id: str, *, amount=None, method=None, note=None, user=None) -> dict:
+async def verify_group_proof(db, gid: str, proof_id: str, *, amount=None, method=None, note=None, paid_at=None, user=None) -> dict:
     """Sahkan bukti grup → `group_payments` berkunci `proof:{id}` (replay aman); kelebihan = titipan."""
     from types import SimpleNamespace
     proof = await _proof(db, gid, proof_id)
@@ -228,9 +228,11 @@ async def verify_group_proof(db, gid: str, proof_id: str, *, amount=None, method
     amt = money(amount if amount is not None else proof.get("amount_claimed"))
     if amt <= 0:
         raise GroupError("Nominal pembayaran harus lebih dari 0 — isi nominal sesuai bukti")
+    from services.finance_controls import transaction_date
+    on = await transaction_date(db, paid_at, "Tanggal transfer") if paid_at else None
     gp = await grp.record_group_payment(db, gid, SimpleNamespace(
         amount=amt, method=method or "transfer", note=(note or f"Verifikasi bukti transfer {proof_id}")[:400],
-        idempotency_key=f"proof:{proof_id}", accept_unapplied=True, withholding=None, paid_at=None,
+        idempotency_key=f"proof:{proof_id}", accept_unapplied=True, withholding=None, paid_at=on,
         bank_ref=(proof.get("sender_name") or "")[:64]), user, proof_id=proof_id)
     await db.payment_proofs.update_one({"id": proof_id, "status": "pending"}, {"$set": {
         "status": "verified", "verified_by": (user or {}).get("email") or (user or {}).get("id"),

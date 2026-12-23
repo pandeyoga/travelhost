@@ -30,6 +30,7 @@ from services.ops_integrity import actor_fields
 from services.availability import (assert_vehicle_bookable, find_conflicts, find_maintenance_conflicts, vehicle_lock)
 from services.events import emit
 from services.pricing import get_dp_percent, get_pricing_rules
+from services.revenue import with_finance_log
 
 router = APIRouter(prefix="/api", tags=["booking-admin"])
 FIN = require_section("finance")            # verifikasi uang = permukaan keuangan
@@ -137,7 +138,7 @@ async def verify_proof(booking_id: str, proof_id: str, body: ProofVerifyRequest,
     if await db.payment_proofs.find_one({"id": proof_id, "group_id": booking_id}, {"_id": 1}):
         from services.group_public import verify_group_proof  # H-11: bukti GRUP → pembayaran grup `proof:{id}`
         return await verify_group_proof(db, booking_id, proof_id, amount=body.amount, method=body.method,
-                                        note=body.note, user=user)
+                                        note=body.note, paid_at=body.paid_at, user=user)
     proof, booking = await _proof_or_404(db, booking_id, proof_id)
     if proof.get("status") == "verified":
         return {"verified": True, "already": True, "proof": safe_doc(proof)}
@@ -157,7 +158,7 @@ async def verify_proof(booking_id: str, proof_id: str, body: ProofVerifyRequest,
         PaymentCreate(booking_id=booking_id, amount=float(amount),
                       type="dp" if money(booking.get("paid_amount")) <= 0 else "settlement",
                       method=body.method or "transfer",
-                      note=(body.note or f"Verifikasi bukti transfer {proof_id}")[:400],
+                      note=(body.note or f"Verifikasi bukti transfer {proof_id}")[:400], paid_at=body.paid_at,
                       idempotency_key=f"proof:{proof_id}"),
         user=user)
     await db.payment_proofs.update_one(
@@ -262,11 +263,11 @@ async def approve_hold(booking_id: str, body: ApproveHoldRequest, user=Depends(M
             raise HTTPException(status_code=400, detail=f"Armada dalam masa perawatan: {titles}")
         updated = await db.bookings.find_one_and_update(
             {"id": booking_id, "status": "pending", "paid_amount": booking.get("paid_amount")},  # R2-03
-            {"$set": {"status": "hold", "vehicle_id": vehicle_id,
-                      "vehicle_name": vehicle.get("name"),
-                      "requested_vehicle_type": vehicle.get("type"),
-                      "approved_at": now_iso(), **actor_fields(user, "approved"),  # L-68: user id + nama
-                      **price_set, **hold}})
+            with_finance_log(booking, {"status": "hold", "vehicle_id": vehicle_id,
+                                       "vehicle_name": vehicle.get("name"),
+                                       "requested_vehicle_type": vehicle.get("type"),
+                                       "approved_at": now_iso(), **actor_fields(user, "approved"),  # L-68: user id + nama
+                                       **price_set, **hold}))
     if not updated:
         raise HTTPException(status_code=400, detail="Status permintaan sudah berubah — muat ulang")
     if drop_promo:  # promo tak berlaku utk unit pengganti → kuotanya dikembalikan

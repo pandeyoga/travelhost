@@ -10,7 +10,7 @@ from core_utils import safe_doc
 from db import get_db
 from dependencies import get_current_user
 from permissions_config import SECTION_ACCESS
-from services.geo import business_month, month_range_wib, parse_iso
+from services.geo import parse_iso
 from services.rbac_scope import scope_bookings_query
 
 router = APIRouter(prefix="/api", tags=["dashboard"])
@@ -52,15 +52,6 @@ async def dashboard(user=Depends(get_current_user)):
     leads_total = await db.leads.count_documents({})
     leads_new = await db.leads.count_documents({"stage": "new"})
 
-    async def _sum(coll, match):
-        rows = await db[coll].aggregate([
-            {"$match": match}, {"$group": {"_id": None, "t": {"$sum": {"$ifNull": ["$amount", 0]}}}}
-        ]).to_list(1)
-        return float(rows[0]["t"]) if rows else 0.0
-
-    total_revenue = await _sum("payments", {})
-    revenue_month = await _sum("payments", {"paid_at": month_range_wib(business_month())})  # bulan WIB
-
     # L-17: piutang dasbor = definisi piutang Keuangan (SSOT services.finance.accounts_receivable) — dulu
     # termasuk permintaan `pending`/hold & tanpa denda batal, sehingga angka dasbor ≠ halaman Piutang.
     from services.finance import accounts_receivable
@@ -93,8 +84,12 @@ async def dashboard(user=Depends(get_current_user)):
         "recent_bookings": safe_doc(recent),
     }
     if role in ("owner", "ops_admin"):
-        base["total_revenue"] = round(total_revenue, 2)
-        base["revenue_month"] = round(revenue_month, 2)
+        # KU-02: angka yang sama dgn Keuangan → Laba-Rugi (dulu Σ semua baris payments: PPh 23 & refund yang
+        # belum ditransfer ikut dihitung).
+        from services.finance_automation import pl_full
+        pl = await pl_full(db)
+        base.update({"revenue_month": pl["revenue"], "revenue_basis": pl["basis"], "revenue_note": pl["basis_note"],
+                     "cash_month": pl["cash_received"], "held_month": (pl.get("bridge") or {}).get("closing")})
         base["outstanding_ar"] = round(outstanding_ar, 2)
     if role == "driver":  # dulu = jumlah booking aktif SELURUH perusahaan
         base["my_active_bookings"] = await db.bookings.count_documents(

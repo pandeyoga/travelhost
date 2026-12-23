@@ -13,10 +13,10 @@ Reuse: services.finance (accounts_receivable, EXPENSE_CATEGORIES), services.anal
 from datetime import datetime, timezone
 
 from core_utils import money
-from services.finance import CASH_DATE_EXPR, EXPENSE_CATEGORIES, accounts_receivable, cash_payments_match
+from services.finance import CASH_DATE_EXPR, EXPENSE_CATEGORIES, EXPENSE_DATE_EXPR, accounts_receivable
 from services.analytics import _month_keys, _next_months
 from services.events import emit
-from services.geo import business_month, month_range_wib, wib_month_expr
+from services.geo import business_month, wib_month_expr
 
 
 def _now():
@@ -27,7 +27,7 @@ def _month(dt_str):
     return business_month(dt_str) if dt_str else ""  # bulan WIB (E-27)
 
 
-def _maint_date(m):
+def realized_date(m):
     """Tanggal realisasi biaya maintenance: completed_at bila ada, jika tidak created_at."""
     return m.get("completed_at") or m.get("created_at") or m.get("scheduled_date") or ""
 
@@ -38,154 +38,126 @@ _MAINT_REALIZED = {"status": "done"}
 
 
 # ----------------------------------------------------------------------------- P&L + maintenance
-async def pl_full(db, period=None, basis: str = "cash"):
-    """P&L komprehensif: revenue (cash-in) - opex - maintenance, total & per unit.
-    `basis="accrual"` → varian akrual (L-22, lihat `pl_accrual`)."""
-    if not period:
-        period = business_month()
-    if basis == "accrual":
-        return await pl_accrual(db, period)
-
-    rev_rows = await db.payments.aggregate([
-        {"$match": cash_payments_match(month_range_wib(period))},
-        {"$group": {"_id": None, "t": {"$sum": {"$ifNull": ["$amount", 0]}}}},
-    ]).to_list(1)
-    revenue = float(rev_rows[0]["t"]) if rev_rows else 0.0
-
-    exp_rows = await db.expenses.aggregate([
-        {"$match": {"created_at": month_range_wib(period)}},
-        {"$group": {"_id": "$category", "amount": {"$sum": {"$ifNull": ["$amount", 0]}}}},
-    ]).to_list(100)
-    opex_total = sum(float(r["amount"]) for r in exp_rows)
-    by_cat = {c: 0.0 for c in EXPENSE_CATEGORIES}
-    for r in exp_rows:
-        cat = r["_id"] if r["_id"] in EXPENSE_CATEGORIES else "other"
-        by_cat[cat] += float(r["amount"])
-    expense_by_category = [{"category": c, "amount": money(v)} for c, v in by_cat.items()]
-
-    # Maintenance (fetch kecil → filter period di Python pakai tanggal efektif).
-    maint = await db.maintenance_records.find(
-        _MAINT_REALIZED, {"_id": 0, "vehicle_id": 1, "vehicle_name": 1, "cost": 1,
-             "completed_at": 1, "created_at": 1, "scheduled_date": 1}).to_list(None)
-    maint_total = 0.0
-    maint_by_veh = {}
-    for m in maint:
-        if _month(_maint_date(m)) != period:
-            continue
-        c = float(m.get("cost", 0) or 0)
-        maint_total += c
-        maint_by_veh[m.get("vehicle_id")] = maint_by_veh.get(m.get("vehicle_id"), 0.0) + c
-
-    total_cost = money(opex_total + maint_total)
-    profit = money(revenue - total_cost)
-    margin = round((profit / revenue * 100), 1) if revenue > 0 else 0.0
-
-    # Per unit: revenue trip yang SELESAI pada periode (end_at) — dulu created_at & ikut trip
-    # batal/masa depan; opex = expense yg terkait trip itu (incl. fee sopir akrual) + maintenance.
-    trips = await db.trips.find(
-        {"status": "completed", "end_at": month_range_wib(period)},
-        {"_id": 0, "id": 1, "vehicle_id": 1, "revenue": 1}).to_list(None)
-    rev_by_veh, trip_to_veh, trip_ids = {}, {}, []
-    for t in trips:
-        v = t.get("vehicle_id")
-        rev_by_veh[v] = rev_by_veh.get(v, 0.0) + float(t.get("revenue", 0) or 0)
-        trip_to_veh[t["id"]] = v
-        trip_ids.append(t["id"])
-    opex_by_veh = {}
-    if trip_ids:
-        ex_rows = await db.expenses.aggregate([
-            {"$match": {"trip_id": {"$in": trip_ids}}},
-            {"$group": {"_id": "$trip_id", "amount": {"$sum": {"$ifNull": ["$amount", 0]}}}},
-        ]).to_list(None)
-        for r in ex_rows:
-            v = trip_to_veh.get(r["_id"])
-            opex_by_veh[v] = opex_by_veh.get(v, 0.0) + float(r["amount"])
-
-    vehicles = await db.vehicles.find({}, {"_id": 0, "id": 1, "name": 1, "code": 1}).to_list(1000)
-    per_unit = []
-    for v in vehicles:
-        vid = v["id"]
-        rev = money(rev_by_veh.get(vid, 0.0))
-        ope = money(opex_by_veh.get(vid, 0.0))
-        mnt = money(maint_by_veh.get(vid, 0.0))
-        per_unit.append({
-            "vehicle_id": vid, "vehicle_name": v.get("name") or v.get("code"),
-            "revenue": rev, "operational_expenses": ope, "maintenance": mnt,
-            "profit": money(rev - ope - mnt),
-        })
-    per_unit.sort(key=lambda x: -x["profit"])
-
-    return {
-        "period": period, "basis": "cash",
-        "revenue": money(revenue),
-        "operational_expenses": money(opex_total),
-        "maintenance_cost": money(maint_total),
-        "total_cost": total_cost,
-        "profit": profit,
-        "margin": margin,
-        "expense_by_category": expense_by_category,
-        "per_unit": per_unit,
-    }
-
-
 ACCRUAL_NOTE = ("Varian akrual (pendapatan diakui saat booking selesai; DP = uang muka/kewajiban) — "
                 "perlu dikonfirmasi ke konsultan (PSAK 115/SAK EP).")
+SETTLED_NOTE = ("DP ditahan dulu. Seluruh nilai booking menjadi pendapatan saat booking lunas; tanggal uang diterima "
+                "tetap terlihat di Arus Kas.")
+SETTLED_DEPARTURE_NOTE = " Booking yang lunas sebelum bulan berangkat dihitung pada bulan berangkat."
+CASH_NOTE = "Pendapatan dihitung pada tanggal uang diterima, termasuk DP untuk perjalanan bulan berikutnya."
 
 
-async def pl_accrual(db, period):
-    """L-22/E-15: laba-rugi AKRUAL sebagai tampilan terpisah (laporan kas tetap default).
+def basis_note(bk, basis: str) -> str:
+    if basis == "accrual":
+        return ACCRUAL_NOTE
+    if basis == "cash":
+        return CASH_NOTE
+    return SETTLED_NOTE + (SETTLED_DEPARTURE_NOTE if bk.rule == "departure" else "")
 
-    - Pendapatan jasa = total booking `completed` yang berakhir (`end_datetime`, WIB) pada periode.
-    - Pendapatan denda = denda pembatalan booking yang dibatalkan pada periode (bila tak tercatat:
-      uang yang ditahan).
-    - Uang muka diterima (kewajiban kontrak) per akhir periode = Σ pembayaran s.d. akhir periode milik
-      booking yang belum selesai/batal pada akhir periode — BUKAN pendapatan.
-    - Biaya = biaya yang sama dengan laporan kas (fee sopir akrual saat trip selesai, payroll saat
-      disetujui, sewa mitra saat dikonfirmasi, perawatan saat selesai, biaya manual saat dicatat)
-      + piutang yang dihapuskan pada periode.
-    Perlu dikonfirmasi ke konsultan (PSAK 115/SAK EP)."""
-    cash = await pl_full(db, period, basis="cash")
-    rng = month_range_wib(period)
-    done = await db.bookings.aggregate([
-        {"$match": {"status": "completed", "end_datetime": rng}},
-        {"$group": {"_id": None, "t": {"$sum": {"$ifNull": ["$total_amount", 0]}}, "n": {"$sum": 1}}},
-    ]).to_list(1)
-    services_rev = money(done[0]["t"]) if done else 0
-    cancelled = await db.bookings.find(
-        {"status": "cancelled", "cancelled_at": rng},
-        {"_id": 0, "cancellation_fee": 1, "paid_amount": 1}).to_list(None)
-    fee_rev = sum(money(b.get("cancellation_fee")) or max(money(b.get("paid_amount")), 0) for b in cancelled)
-    wo = await db.bookings.aggregate([
-        {"$match": {"ar_written_off_at": rng}},
-        {"$group": {"_id": None, "t": {"$sum": {"$ifNull": ["$ar_written_off_amount", 0]}}}}]).to_list(1)
-    written_off = money(wo[0]["t"]) if wo else 0
-    # Uang muka diterima per akhir periode.
-    end_excl = rng["$lt"]
-    paid_rows = await db.payments.aggregate([
-        {"$match": {"paid_at": {"$lt": end_excl}, "apply_state": {"$ne": "pending"}}},
-        {"$group": {"_id": "$booking_id", "t": {"$sum": {"$ifNull": ["$amount", 0]}}}}]).to_list(None)
-    paid_by = {r["_id"]: money(r["t"]) for r in paid_rows if money(r["t"]) > 0}
-    deferred = 0
-    if paid_by:
-        async for b in db.bookings.find({"id": {"$in": list(paid_by)}},
-                                        {"_id": 0, "id": 1, "status": 1, "end_datetime": 1, "cancelled_at": 1}):
-            if b.get("status") == "completed" and str(b.get("end_datetime") or "") < end_excl:
-                continue  # sudah diakui sebagai pendapatan
-            if b.get("status") == "cancelled" and str(b.get("cancelled_at") or "") < end_excl:
-                continue  # sudah menjadi denda / dikembalikan
-            deferred += paid_by[b["id"]]
-    revenue = services_rev + fee_rev
-    total_cost = money(cash["total_cost"]) + written_off
-    profit = revenue - total_cost
-    return {
-        **cash, "basis": "accrual", "basis_note": ACCRUAL_NOTE,
-        "revenue": revenue,
-        "revenue_breakdown": {"services": services_rev, "services_count": int(done[0]["n"]) if done else 0,
-                              "cancellation_fees": fee_rev, "cancellation_count": len(cancelled)},
-        "cash_received": cash["revenue"], "deferred_revenue": deferred, "written_off": written_off,
-        "total_cost": total_cost, "profit": profit,
-        "margin": round(profit / revenue * 100, 1) if revenue > 0 else 0.0,
+
+async def pl_full(db, period=None, basis: str = None, bk=None):
+    """Laba-rugi satu bulan WIB: total, kategori biaya, dan per unit. Pendapatan & biaya dari SATU sumber
+    (services.revenue) dengan aturan `basis` (kosong = aturan utama dari pengaturan keuangan)."""
+    from services import revenue as rev
+    period = period or business_month()
+    bk = bk or await rev.load(db)
+    basis = basis or bk.basis
+    lo, hi = rev.month_bounds(period)
+    income, costs = rev.revenue_rows(bk, basis, lo, hi), rev.cost_rows(bk, basis, lo, hi)
+    maint = [c for c in costs if c["category"] == "perawatan"]
+    written = [c for c in costs if c["category"] == "piutang_dihapus"]
+    opex = [c for c in costs if c["category"] not in ("perawatan", "piutang_dihapus")]
+    by_cat = {c: 0 for c in EXPENSE_CATEGORIES}
+    for c in opex:
+        by_cat[c["category"] if c["category"] in by_cat else "other"] += c["amount"]
+    revenue, total_cost = rev.total(income), rev.total(costs)
+    per_unit, unassigned = await _per_unit(db, bk, income, costs)
+    out = {
+        "period": period, "basis": basis, "main_basis": bk.basis, "month_rule": bk.rule,
+        "basis_note": basis_note(bk, basis),
+        "revenue": revenue, "operational_expenses": rev.total(opex), "maintenance_cost": rev.total(maint),
+        "total_cost": total_cost, "profit": revenue - total_cost,
+        "margin": round((revenue - total_cost) / revenue * 100, 1) if revenue > 0 else 0.0,
+        "expense_by_category": [{"category": c, "amount": v} for c, v in by_cat.items()],
+        "per_unit": per_unit, "unassigned": unassigned,
+        "cash_received": money((await customer_cash(db))[0].get(period, 0)),
     }
+    if basis == "settled":
+        out.update({"bridge": rev.bridge(bk, period), "held_costs_total": rev.total(rev.held_costs(bk, hi))})
+    if basis == "accrual":
+        done, fees = [r for r in income if r["kind"] == "selesai"], [r for r in income if r["kind"] == "denda"]
+        out.update({"written_off": rev.total(written), "deferred_revenue": _deferred(bk, hi),
+                    "revenue_breakdown": {"services": rev.total(done), "services_count": len(done),
+                                          "cancellation_fees": rev.total(fees), "cancellation_count": len(fees)}})
+    return out
+
+
+async def _per_unit(db, bk, income, costs):
+    """Laba-rugi per armada. KU-04: pendapatan dari BOOKING unit itu (dulu hanya dari trip, sehingga booking yang
+    diselesaikan tanpa aplikasi sopir membuat semua unit Rp 0). `unassigned` = sisa yang tidak terkait armada (biaya
+    kantor, gaji, booking tanpa unit) → jumlah per unit + unassigned selalu = total laporan."""
+    rows, blank = {}, {"revenue": 0, "operational_expenses": 0, "maintenance": 0}
+    names = {v["id"]: v.get("name") or v.get("code") async for v in db.vehicles.find({}, {"_id": 0, "id": 1, "name": 1, "code": 1})}
+    for vid in names:
+        rows[vid] = dict(blank)
+    rest = dict(blank)
+    for r in income:
+        rows.get((bk.bookings.get(r["booking_id"]) or {}).get("vehicle_id"), rest)["revenue"] += r["amount"]
+    for c in costs:
+        rows.get(c["vehicle_id"], rest)["maintenance" if c["category"] == "perawatan" else "operational_expenses"] += c["amount"]
+
+    def close(r):
+        return {**r, "profit": r["revenue"] - r["operational_expenses"] - r["maintenance"]}
+    units = [{"vehicle_id": vid, "vehicle_name": names[vid], **close(r)} for vid, r in rows.items()]
+    return sorted(units, key=lambda x: -x["profit"]), close(rest)
+
+
+def _deferred(bk, until: str) -> int:
+    """Akrual: uang muka diterima (kewajiban) per akhir periode = pembayaran booking yang belum selesai/batal saat itu."""
+    from services.revenue import day
+    total = 0
+    for bid, pays in bk.pays.items():
+        b = bk.bookings.get(bid) or {}
+        ended = {"completed": b.get("end_datetime"), "cancelled": b.get("cancelled_at")}.get(b.get("status"))
+        if not b or (ended and day(ended) <= until):
+            continue
+        total += max(sum(money(p.get("amount")) for p in pays if day(p.get("paid_at")) <= until), 0)
+    return total
+
+
+async def pl_detail(db, period=None, basis: str = None) -> dict:
+    """Rincian di balik angka laba-rugi: booking mana saja, biaya mana saja, dan DP siapa yang masih ditahan (KU-07)."""
+    from services import revenue as rev
+    period = period or business_month()
+    bk = await rev.load(db)
+    basis = basis or bk.basis
+    lo, hi = rev.month_bounds(period)
+
+    def label(r):
+        b = bk.bookings.get(r["booking_id"]) or {}
+        return {**{k: v for k, v in r.items() if k != "held"}, "code": b.get("code"), "customer_name": b.get("customer_name"),
+                "start_datetime": b.get("start_datetime")}
+    settled = basis == "settled"
+    return {"period": period, "basis": basis,
+            "revenue": sorted((label(r) for r in rev.revenue_rows(bk, basis, lo, hi) if r["amount"]), key=lambda r: (r["date"], r["code"] or "")),
+            "costs": sorted((label(r) for r in rev.cost_rows(bk, basis, lo, hi)), key=lambda r: r["date"]),
+            "held": rev.held_rows(bk, hi) if settled else [],
+            "held_costs": [label(r) for r in rev.held_costs(bk, hi)] if settled else []}
+
+
+async def yearly(db, year: int, basis: str = None) -> dict:
+    """Rekap 12 bulan (KU-12): pendapatan, biaya, laba, kas diterima, dan DP ditahan akhir bulan."""
+    from services import revenue as rev
+    bk = await rev.load(db)
+    basis = basis or bk.basis
+    income, costs = rev.by_month(rev.revenue_rows(bk, basis)), rev.by_month(rev.cost_rows(bk, basis))
+    cash, months = (await customer_cash(db))[0], []
+    for m in range(1, 13):
+        k = f"{year:04d}-{m:02d}"
+        r, c = income.get(k, 0), costs.get(k, 0)
+        months.append({"month": k, "revenue": r, "expenses": c, "profit": r - c, "cash_received": money(cash.get(k, 0)),
+                       "held": rev.bridge(bk, k)["closing"] if basis == "settled" else None})
+    return {"year": year, "basis": basis, "basis_note": basis_note(bk, basis), "months": months,
+            "total": {f: sum(x[f] for x in months) for f in ("revenue", "expenses", "profit", "cash_received")}}
 
 
 # ----------------------------------------------------------------------------- reconciliation (G5)
@@ -297,16 +269,9 @@ async def get_opening_balance(db) -> dict:
     return None
 
 
-async def cashflow(db, months_back=6, horizon=3):
-    """Arus kas bulanan (basis kas).
-
-    Kas MASUK = pembayaran pelanggan bernilai kas (bukan potongan PPh 23, L-23); pembalik salah catat
-    (L-18) mengurangi kas masuk. Kas KELUAR = biaya dibayar + pencairan fee sopir + pelunasan ke mitra
-    (`partner_settlements.paid_at`, L-20/L-12 — dulu dibaca dari expense sewa mitra saat DIKONFIRMASI)
-    + perawatan selesai + refund pelanggan saat DITRANSFER (L-19).
-    L-20: "saldo" hanya saldo kas bila saldo awal diisi owner (`opening_balance`); tanpa itu nilainya
-    net kumulatif jendela (`balance_basis="cumulative_net"`)."""
-    months = _month_keys(months_back)
+async def customer_cash(db) -> tuple:
+    """(kas masuk, kas keluar) dari PELANGGAN per bulan WIB. Dipakai Arus Kas dan angka "Uang diterima", termasuk
+    titipan yang belum menjadi pembayaran booking mana pun."""
     cash_date = {"$ifNull": [{"$cond": [{"$eq": ["$refund_status", "paid"]}, "$refund_paid_at", "$paid_at"]}, ""]}
     pay_rows = await db.payments.aggregate([
         # Non-kas: potongan PPh 23 (L-23, `cash_effect` False lama / "none") & realokasi antar-unit grup (H-10).
@@ -362,16 +327,30 @@ async def cashflow(db, months_back=6, horizon=3):
             cin[k] = cin.get(k, 0.0) + float(r["t"])
         else:
             cout[k] = cout.get(k, 0.0) + abs(float(r["t"]))
+    return cin, cout
+
+
+async def cashflow(db, months_back=6, horizon=3):
+    """Arus kas bulanan (basis kas).
+
+    Kas MASUK = pembayaran pelanggan bernilai kas (bukan potongan PPh 23, L-23); pembalik salah catat
+    (L-18) mengurangi kas masuk. Kas KELUAR = biaya dibayar + pencairan fee sopir + pelunasan ke mitra
+    (`partner_settlements.paid_at`, L-20/L-12 — dulu dibaca dari expense sewa mitra saat DIKONFIRMASI)
+    + perawatan selesai + refund pelanggan saat DITRANSFER (L-19).
+    L-20: "saldo" hanya saldo kas bila saldo awal diisi owner (`opening_balance`); tanpa itu nilainya
+    net kumulatif jendela (`balance_basis="cumulative_net"`)."""
+    months = _month_keys(months_back)
+    cin, cout = await customer_cash(db)
     # KAS keluar = uang yang benar-benar keluar (basis kas). Dulu semua expense dihitung pada
     # created_at → akrual payroll yang BELUM dibayar ikut jadi kas keluar.
-    #  - expense biasa (tanpa flag `paid`)            → tanggal dibuat
+    #  - expense biasa (tanpa flag `paid`)            → tanggal biaya (`expense_date`, KU-03)
     #  - akrual payroll (`paid` True/False)           → hanya bila lunas, pada paid_at
     #  - akrual fee sopir (source=driver_fee)         → DILEWATI; kasnya = pencairan di bawah
     #  - COGS sewa mitra (subcharter_id)              → DILEWATI; kasnya = pelunasan mitra di bawah
     exp_rows = await db.expenses.aggregate([
         {"$match": {"source": {"$ne": "driver_fee"}, "paid": {"$ne": False},
                     "subcharter_id": {"$in": [None, ""]}}},
-        {"$group": {"_id": wib_month_expr({"$ifNull": ["$paid_at", {"$ifNull": ["$created_at", ""]}]}),
+        {"$group": {"_id": wib_month_expr({"$ifNull": ["$paid_at", EXPENSE_DATE_EXPR]}),
                     "t": {"$sum": {"$ifNull": ["$amount", 0]}}}},
     ]).to_list(None)
     for r in exp_rows:
@@ -394,7 +373,7 @@ async def cashflow(db, months_back=6, horizon=3):
     # maintenance per bulan (tanggal efektif)
     maint = await db.maintenance_records.find(_MAINT_REALIZED, {"_id": 0, "cost": 1, "completed_at": 1, "created_at": 1, "scheduled_date": 1}).to_list(None)
     for m in maint:
-        mk = _month(_maint_date(m))
+        mk = _month(realized_date(m))
         cout[mk] = cout.get(mk, 0.0) + float(m.get("cost", 0) or 0)
 
     def net_of(k):
@@ -520,12 +499,13 @@ async def send_bulk_ar_reminders(db):
 
 
 # ----------------------------------------------------------------------------- assemble report
-async def assemble_finance_report(db, period=None):
+async def assemble_finance_report(db, period=None, basis: str = None):
     from services.analytics import ar_aging
-    pl = await pl_full(db, period)
+    pl = await pl_full(db, period, basis)
     return {
         "period": pl["period"],
         "pl": pl,
+        "detail": await pl_detail(db, pl["period"], pl["basis"]),
         "ar_aging": await ar_aging(db),
         "cashflow": await cashflow(db, months_back=6, horizon=3),
         "reconciliation": (await reconciliation(db))["summary"],

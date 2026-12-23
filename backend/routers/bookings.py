@@ -22,6 +22,7 @@ from services.counters import next_booking_code
 from services.events import emit
 from services.geo import parse_input_dt
 from services.finance import derive_payment_status
+from services.revenue import with_finance_log
 from services.pricing import compute_quote, dp_amount_for, get_dp_percent, get_pricing_rules, span_days
 from services.refs import destination_or_400, origin_or_400
 from services.documents import OPEN_STATUS as OPEN_INVOICE
@@ -680,7 +681,7 @@ async def reschedule_booking(booking_id: str, body: BookingReschedule, user=Depe
         cas = {"id": booking_id, "status": {"$nin": ["cancelled", "completed"]}}
         if price:  # L-28: CAS juga pada terbayar yang divalidasi (pembayaran di sela → harga baru < terbayar)
             cas["paid_amount"] = booking.get("paid_amount")
-        done = await db.bookings.update_one(cas, {"$set": updates})
+        done = await db.bookings.update_one(cas, with_finance_log(booking, updates))
         if not done.matched_count:
             raise HTTPException(status_code=409, detail="Status/pembayaran booking berubah — muat ulang")
     if drop_promo:

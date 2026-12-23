@@ -74,3 +74,9 @@ nomor yang bolong karena dokumen dihapus permanen (E-13; tidak ada jejak penghap
 Diuji sintaksnya pada DB lokal `audit_kueri` (salinan data demo, sudah di-drop). Versi `2026-12-16b` (+ q20) diuji
 pada DB demo (0 indeks terblokir) dan DB uji berisi duplikat sengaja (terdeteksi semua; jumlah dokumen & indeks DB
 sebelum = sesudah; nilai kunci seperti email tidak muncul di keluaran).
+
+## `kueri-pendapatan.py` (2026-12-23)
+
+Membandingkan pendapatan per bulan menurut tiga aturan (kas masuk, saat lunas, saat berangkat), saldo DP ditahan, dan
+jumlah kasus yang perlu keputusan. Baca-saja; keluaran hanya angka dan kode booking. Latar belakang:
+[audit keuangan](../2026-12-23-audit-keuangan.md).

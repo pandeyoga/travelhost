@@ -9,6 +9,7 @@ kode commit `9e4bb3d` (bukti berkas:baris merujuk commit itu). Perbaikan masuk d
 | Berkas | Isi |
 |---|---|
 | [2026-12-16-audit-data-lanjutan.md](2026-12-16-audit-data-lanjutan.md) | **Laporan akhir** (putaran 2): ringkasan eksekutif, peta sebab-akibat, kematangan, keamanan, FMEA, fitur multi-unit, peta jalan P0/P1/P2, keputusan pemilik. Register gabungan L-xx / S-xx / H-xx / KP-xx dengan status perbaikan. |
+| [2026-12-23-audit-keuangan.md](2026-12-23-audit-keuangan.md) | **Audit modul keuangan** + rancangan permintaan klien "DP ditahan sampai lunas" (KU-01 s.d. KU-14). |
 | [2026-12-16-audit-data.md](2026-12-16-audit-data.md) | Laporan putaran 1 (E-xx, akar AM-x, keputusan K-xx). |
 
 ## Rincian

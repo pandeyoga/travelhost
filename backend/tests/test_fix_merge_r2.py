@@ -62,9 +62,10 @@ def test_integrity_monitor_ignores_pending_payment_rows():
         db.bookings.delete_one({"id": bid})
 
 
-def test_dashboard_revenue_matches_cash_pl_definition(owner):  # noqa: F811
+def test_reports_revenue_matches_pl_and_cash_definition(owner):  # noqa: F811
     """Periode kosong (2003-02) diisi: 1 bayar kas, 1 PPh 23 non-kas, 1 baris pending, 1 refund belum
-    ditransfer. Pemasukan Ringkasan, forecast Analitik & rasio Payroll = Laba-Rugi kas = hanya bayar kas."""
+    ditransfer. Laba-Rugi kas = hanya bayar kas; Ringkasan = Laba-Rugi menurut aturan utama ("saat lunas":
+    booking 900 rb baru terbayar bersih 650 rb → DP ditahan, belum pendapatan)."""
     db, tag = _db(), uuid.uuid4().hex[:8]
     bid = f"bk_mr2r_{tag}"
     at = "2003-02-10T03:00:00+00:00"
@@ -81,10 +82,12 @@ def test_dashboard_revenue_matches_cash_pl_definition(owner):  # noqa: F811
     try:
         s = requests.get(f"{API}/reports/summary?period=2003-02", headers=owner, timeout=30)
         assert s.status_code == 200, s.text
+        cash = requests.get(f"{API}/finance/pl-full?period=2003-02&basis=cash", headers=owner, timeout=30).json()
+        assert cash["revenue"] == 700_000, cash
         pl = requests.get(f"{API}/finance/pl-full?period=2003-02", headers=owner, timeout=30)
         assert pl.status_code == 200, pl.text
         pl_rev = pl.json().get("revenue")
-        assert pl_rev == 700_000, pl.json()
+        assert pl_rev == 0 and pl.json()["bridge"]["closing"] == 650_000, pl.json()
         assert s.json()["revenue_total"] == pl_rev
         assert s.json()["revenue_by_month"][-1] == {**s.json()["revenue_by_month"][-1], "month": "2003-02",
                                                     "revenue": pl_rev}

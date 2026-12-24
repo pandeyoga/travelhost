@@ -365,25 +365,38 @@ async def _basis_for(db, booking_ids: list) -> int:
 
 async def paid_basis(db, inv: dict) -> int:
     """Basis pembayaran sebuah invoice (lihat BASIS_MATCH): booking-nya; invoice GRUP (scope=group, H-07) = Σ unit
-    di `booking_ids` (komposisi beku saat terbit). Realokasi antar-unit tak mengubah basis grup."""
+    di `booking_ids` (komposisi beku saat terbit). Realokasi antar-unit tak mengubah basis grup.
+
+    KU-01: invoice DENDA pembatalan ditutup oleh uang yang benar-benar DITAHAN (terbayar − refund), bukan oleh
+    uang yang sudah diputuskan dikembalikan. Tanpa ini sisa denda yang belum dibayar dianggap lunas."""
     if inv.get("scope") == "group":
         return await _basis_for(db, inv.get("booking_ids") or [])
-    return await _basis_for(db, [inv.get("booking_id")] if inv.get("booking_id") else [])
+    if not inv.get("booking_id"):
+        return 0
+    if inv.get("type") == "cancellation_fee":
+        b = await db.bookings.find_one({"id": inv["booking_id"]}, {"_id": 0, "paid_amount": 1}) or {}
+        return money(b.get("paid_amount"))
+    return await _basis_for(db, [inv["booking_id"]])
 
 
 async def basis_map(db) -> dict:
-    """Peta booking → basis cakupan invoice (BASIS_MATCH) untuk pemindai massal (rekonsiliasi/sinkron status)."""
+    """Peta booking → {"gross", "net"} untuk pemindai massal (rekonsiliasi/sinkron status): `gross` = BASIS_MATCH
+    (tanpa refund pembatalan) untuk invoice biasa; `net` = Σ semua baris (uang tertahan) untuk invoice denda."""
+    is_refund = {"$eq": ["$type", "refund"]}
+    amt = {"$ifNull": ["$amount", 0]}
     rows = await db.payments.aggregate([
-        {"$match": BASIS_MATCH},
-        {"$group": {"_id": "$booking_id", "t": {"$sum": {"$ifNull": ["$amount", 0]}}}}]).to_list(None)
-    return {r["_id"]: float(r["t"]) for r in rows}
+        {"$match": {"apply_state": {"$ne": "pending"}}},
+        {"$group": {"_id": "$booking_id", "net": {"$sum": amt},
+                    "gross": {"$sum": {"$cond": [is_refund, 0, amt]}}}}]).to_list(None)
+    return {r["_id"]: {"gross": float(r["gross"]), "net": float(r["net"])} for r in rows}
 
 
-def basis_from_map(inv: dict, paid_by_booking: dict) -> float:
-    """Versi tanpa DB dari paid_basis untuk pemindai massal; `paid_by_booking` dari `basis_map`."""
+def basis_from_map(inv: dict, basis: dict) -> float:
+    """Versi tanpa DB dari paid_basis untuk pemindai massal; `basis` dari `basis_map`."""
     if inv.get("scope") == "group":
-        return sum(float(paid_by_booking.get(b, 0.0) or 0) for b in inv.get("booking_ids") or [])
-    return float(paid_by_booking.get(inv.get("booking_id"), 0.0) or 0)
+        return sum(float((basis.get(b) or {}).get("gross") or 0) for b in inv.get("booking_ids") or [])
+    row = basis.get(inv.get("booking_id")) or {}
+    return float(row.get("net" if inv.get("type") == "cancellation_fee" else "gross") or 0)
 
 
 def invoice_status_for(inv: dict, covered, *, keep_paid: bool = True) -> str:

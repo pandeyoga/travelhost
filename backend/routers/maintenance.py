@@ -12,6 +12,8 @@ from db import get_db
 from dependencies import require_role, require_section
 from schemas_ops import MaintenanceComplete, MaintenanceCreate, MaintenanceUpdate
 from services.audit import record
+from services.finance_automation import realized_date
+from services.finance_controls import assert_open
 from services.geo import window_bounds
 from services.refs import must_exist
 from services.availability import (
@@ -251,6 +253,8 @@ async def update_maintenance(maintenance_id: str, body: MaintenanceUpdate, user=
             "Perawatan yang sudah selesai/dibatalkan tidak bisa diubah statusnya — buat catatan baru"))
     if "odometer" in updates:
         updates["odometer"] = float(updates["odometer"])
+    if "cost" in updates and rec.get("status") == "done":
+        await assert_open(db, realized_date(rec), "Biaya perawatan")
     if "cost" in updates:
         updates["cost"] = money(updates["cost"])
     # INV-21: re-validasi dgn NILAI EFEKTIF (gabungan rec + updates) — pola sama seperti
@@ -297,6 +301,7 @@ async def complete_maintenance(maintenance_id: str, body: MaintenanceComplete, u
         if not ws:
             raise HTTPException(status_code=400, detail="Tanggal selesai tidak valid (format YYYY-MM-DD)")
         completed_at = body.completed_at if len(str(body.completed_at).strip()) > 10 else ws.isoformat()
+        await assert_open(db, completed_at, "Tanggal selesai perawatan")
     if body.odometer is not None and rec.get("type") == "servis":
         veh = await db.vehicles.find_one({"id": rec["vehicle_id"]}, {"_id": 0, "odometer": 1}) or {}
         if float(body.odometer) < float(veh.get("odometer") or 0):
@@ -344,6 +349,8 @@ async def delete_maintenance(maintenance_id: str, user=Depends(MANAGER)):
     rec = await db.maintenance_records.find_one({"id": maintenance_id}, {"_id": 0})
     if not rec:
         raise HTTPException(status_code=404, detail="Catatan perawatan tidak ditemukan")
+    if rec.get("status") == "done":
+        await assert_open(db, realized_date(rec), "Biaya perawatan")
     # L-30/E-13: catatan perawatan (berbiaya) tidak dihapus permanen — dipindah ke arsip lalu keluar dari
     # laporan (dulu laporan bulan lalu berubah tanpa jejak selain audit terpotong).
     from pymongo.errors import DuplicateKeyError

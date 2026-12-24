@@ -96,9 +96,10 @@ async def build(db, period=None) -> dict:
                     "t": {"$sum": {"$ifNull": ["$amount", 0]}}}},
     ]).to_list(1000)
     payroll_cost = money(sum(float(r["t"]) for r in payroll_cost_rows if r["_id"] == period))
-    # Pemasukan periode = definisi KAS yang sama dgn Keuangan → Laba-Rugi (satu sumber).
-    from services.finance import _agg_sum, cash_payments_match
-    revenue = money(await _agg_sum(db, "payments", cash_payments_match(month_range_wib(period))))
+    # Pemasukan periode = angka Keuangan → Laba-Rugi (satu sumber, aturan utama).
+    from services import revenue as rev
+    bk = await rev.load(db)
+    revenue = rev.total(rev.revenue_rows(bk, bk.basis, *rev.month_bounds(period)))
     ratio = round(payroll_cost / revenue * 100, 1) if revenue > 0 else 0.0
 
     return {

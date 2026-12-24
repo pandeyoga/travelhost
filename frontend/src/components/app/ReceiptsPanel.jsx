@@ -1,9 +1,13 @@
-import { useCallback, useEffect, useState } from "react";
+import { useState } from "react";
 import { Link } from "react-router-dom";
 import { toast } from "sonner";
-import { Download, Eye, Loader2, ReceiptText, Send, Users } from "lucide-react";
+import { CalendarClock, Download, Eye, Loader2, ReceiptText, Send, Users } from "lucide-react";
 import apiClient from "@/services/apiClient";
 import { LoadingState, EmptyState, ErrorState } from "@/components/shared/DataStates";
+import PaymentDateDialog from "@/components/app/finance/PaymentDateDialog";
+import useMonthList from "@/components/app/finance/useMonthList";
+import { ListFooter, ScopeToggle } from "@/components/app/finance/ListControls";
+import { useAuth } from "@/context/AuthContext";
 import { paymentMethodLabel } from "@/lib/statusLabels";
 import { formatCurrency, formatDate } from "@/utils/formatters";
 
@@ -31,18 +35,12 @@ const base = (p) => (isGroupRow(p) ? `/booking-groups/${p.group_id}/payments/${p
 // Kwitansi yang dibatalkan karena penerimaannya dibalik (salah catat) — tidak diterbitkan/dikirim lagi.
 const isVoided = (p) => Boolean(p.receipt_voided_at || p.reversed);
 
-export default function ReceiptsPanel() {
-  const [rows, setRows] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
+export default function ReceiptsPanel({ period, monthLabel, onChanged }) {
+  const { user } = useAuth();
+  const list = useMonthList("/receipts", period, "Gagal memuat pembayaran");
+  const { rows, loading, error, load } = list;
   const [busy, setBusy] = useState("");
-
-  const load = useCallback(() => {
-    setLoading(true);
-    apiClient.get("/receipts").then((r) => { setRows(Array.isArray(r.data) ? r.data : []); setError(null); })
-      .catch(() => setError("Gagal memuat pembayaran")).finally(() => setLoading(false));
-  }, []);
-  useEffect(() => { load(); }, [load]);
+  const [dateTarget, setDateTarget] = useState(null);
 
   const issue = async (p) => {
     setBusy(p.id);
@@ -59,9 +57,14 @@ export default function ReceiptsPanel() {
 
   if (loading) return <LoadingState testId="receipts-loading" />;
   if (error) return <ErrorState message={error} onRetry={load} />;
-  if (rows.length === 0) return <EmptyState title="Belum ada pembayaran" description="Kwitansi diterbitkan dari pembayaran yang tercatat (tab Piutang › Bayar)." testId="receipts-empty" />;
+  const scope = <ScopeToggle list={list} label={monthLabel} testId="receipts" />;
+  if (rows.length === 0) return (
+    <div className="space-y-3">{scope}<EmptyState title="Belum ada pembayaran" description={list.scope === "month" ? `Tidak ada uang diterima pada ${monthLabel}.` : "Kwitansi diterbitkan dari pembayaran yang tercatat (tab Piutang › Bayar)."} testId="receipts-empty" /></div>
+  );
 
   return (
+    <div className="space-y-3">
+    {scope}
     <section className="section-card" data-testid="receipts-panel">
       <div className="section-head"><div className="flex items-center gap-2"><ReceiptText size={16} className="text-[#34C759]" /><h2>Kwitansi Pembayaran</h2></div></div>
       <div className="divide-y divide-[#F2F2F5]" data-testid="receipts-list">
@@ -86,6 +89,9 @@ export default function ReceiptsPanel() {
               </div>
               <div className="flex flex-shrink-0 items-center gap-2">
                 <span className={`text-[14px] font-bold tabular-nums ${voided ? "text-[#8E8E93] line-through" : "text-[#126E2C]"}`}>{formatCurrency(p.amount)}</span>
+                {user?.role === "owner" && !voided && !p.credit_id ? (
+                  <button className="icon-button !h-8 !w-8" title="Ubah tanggal bayar" onClick={() => setDateTarget(p)} data-testid={`receipt-date-${p.id}`}><CalendarClock size={14} /></button>
+                ) : null}
                 {voided ? (
                   p.receipt_no ? (
                     <button className="icon-button !h-8 !w-8" title="Lihat PDF (arsip)" onClick={() => openPdf(`${base(p)}/receipt/pdf`)} data-testid={`receipt-view-${p.id}`}><Eye size={14} /></button>
@@ -104,6 +110,9 @@ export default function ReceiptsPanel() {
           );
         })}
       </div>
+      <ListFooter list={list} testId="receipts" />
+      <PaymentDateDialog payment={dateTarget} onOpenChange={(v) => !v && setDateTarget(null)} onSaved={() => { load(); onChanged && onChanged(); }} />
     </section>
+    </div>
   );
 }

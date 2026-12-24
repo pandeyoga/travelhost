@@ -95,7 +95,7 @@ function Kpi({ icon: Icon, label, value, color }) {
 
 export default function Reports() {
   const { user } = useAuth();
-  const months = lastMonths(6);
+  const months = lastMonths(24);
   const [period, setPeriod] = useState(months[0][0]);
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -171,9 +171,9 @@ export default function Reports() {
   if (!data) return <EmptyState title="Belum ada data" description="Laporan belum tersedia." testId="reports-empty" />;
 
   const chartData = (data.revenue_by_month || []).map((m) => ({
-    name: monthShort(m.month), Pemasukan: m.revenue, Pengeluaran: m.expenses,
+    name: monthShort(m.month), Pendapatan: m.revenue, Pengeluaran: m.expenses,
   }));
-  const hasTrend = chartData.some((m) => m.Pemasukan > 0 || m.Pengeluaran > 0);
+  const hasTrend = chartData.some((m) => m.Pendapatan > 0 || m.Pengeluaran > 0);
   const maxCat = Math.max(1, ...(data.expense_by_category || []).map((c) => c.amount));
   const statuses = (data.bookings_by_status || []).filter((b) => b.count > 0);
   const topCustomers = data.top_customers || [];
@@ -191,7 +191,7 @@ export default function Reports() {
     <div className="space-y-4" data-testid="reports-page">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="grid flex-1 grid-cols-2 gap-3 sm:grid-cols-4">
-          <Kpi icon={Banknote} label="Total Pemasukan" value={data.revenue_total} color="#0058CC" />
+          <Kpi icon={Banknote} label="Total Pendapatan" value={data.revenue_total} color="#0058CC" />
           <Kpi icon={Receipt} label="Total Pengeluaran" value={data.expense_total} color="#FF3B30" />
           <Kpi icon={TrendingUp} label="Laba Bersih" value={data.profit_total} color="#34C759" />
           <Kpi icon={Wallet} label="Piutang (AR)" value={data.outstanding_ar} color="#FF9500" />
@@ -208,12 +208,14 @@ export default function Reports() {
         </div>
       </div>
 
+      {data.basis_note ? <p className="text-[12px] text-[#6B6B73]" data-testid="reports-basis-note">Aturan pendapatan: {data.basis_note}</p> : null}
+
       {/* Hold hangus: ditaruh TINGGI di halaman karena isinya menuntut tindakan hari ini
           (tamu yang sudah transfer tapi bukti belum diverifikasi), bukan sekadar rekap. */}
       <HoldExpiredReport />
 
       <section className="section-card">
-        <div className="section-head"><div className="flex items-center gap-2"><TrendingUp size={16} className="text-[#007AFF]" /><h2>Tren Pemasukan vs Pengeluaran (6 bulan)</h2></div></div>
+        <div className="section-head"><div className="flex items-center gap-2"><TrendingUp size={16} className="text-[#007AFF]" /><h2>Tren Pendapatan vs Pengeluaran (6 bulan)</h2></div></div>
         <div className="section-body">
           {!hasTrend ? (
             <p className="py-10 text-center text-[13px] text-[#6B6B73]" data-testid="reports-trend-empty">Belum ada transaksi pada rentang ini.</p>
@@ -226,7 +228,7 @@ export default function Reports() {
                   <YAxis tick={{ fontSize: 11 }} stroke="#8E8E93" tickFormatter={(v) => `${Math.round(v / 1000000)}jt`} />
                   <Tooltip formatter={(v) => formatCurrency(v)} contentStyle={{ borderRadius: 12, border: "1px solid #E5E5EA", fontSize: 12 }} />
                   <Legend wrapperStyle={{ fontSize: 12 }} />
-                  <Bar dataKey="Pemasukan" fill="#007AFF" radius={[6, 6, 0, 0]} maxBarSize={36} />
+                  <Bar dataKey="Pendapatan" fill="#007AFF" radius={[6, 6, 0, 0]} maxBarSize={36} />
                   <Bar dataKey="Pengeluaran" fill="#FF3B30" radius={[6, 6, 0, 0]} maxBarSize={36} />
                 </BarChart>
               </ResponsiveContainer>

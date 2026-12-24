@@ -236,7 +236,9 @@ def test_bi_kpis_include_realized_maintenance(tmpdb):
     from services.analytics import _kpis_for
 
     async def body(db):
-        await db.payments.insert_one({"id": "p", "amount": 1000000, "paid_at": "2031-01-10T03:00:00+00:00"})
+        await db.bookings.insert_one({"id": "b", "status": "confirmed", "total_amount": 1000000, "paid_amount": 1000000,
+                                      "start_datetime": "2031-01-10T03:00:00+00:00"})
+        await db.payments.insert_one({"id": "p", "booking_id": "b", "amount": 1000000, "paid_at": "2031-01-10T03:00:00+00:00"})
         await db.maintenance_records.insert_many([
             {"id": "m1", "status": "done", "cost": 400000, "completed_at": "2031-01-12T03:00:00+00:00"},
             {"id": "m2", "status": "scheduled", "cost": 999999, "scheduled_date": "2031-01-15"}])

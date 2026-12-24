@@ -164,7 +164,7 @@ async def rotate_group_public_link(group_id: str, user=Depends(MANAGER)):
 @router.post("/booking-groups/{group_id}/proofs/{proof_id}/verify")
 async def verify_group_proof(group_id: str, proof_id: str, body: GroupProofVerify, user=Depends(MANAGER)):
     return await gpub.verify_group_proof(get_db(), group_id, proof_id, amount=body.amount, method=body.method,
-                                         note=body.note, user=user)
+                                         note=body.note, paid_at=body.paid_at, user=user)
 
 
 @router.post("/booking-groups/{group_id}/proofs/{proof_id}/reject")

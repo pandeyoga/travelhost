@@ -229,6 +229,7 @@ class GroupProofVerify(APIModel):
     amount: Optional[float] = Field(default=None, ge=0, le=10_000_000_000)
     method: Optional[str] = Field(default="transfer", max_length=20)
     note: Optional[str] = Field(default="", max_length=400)
+    paid_at: Optional[str] = Field(default=None, max_length=40)  # KU-03: tanggal di bukti transfer
 
 
 class GroupProofReject(APIModel):
@@ -419,6 +420,13 @@ class PaymentCreate(APIModel):
     withholding_ref: Optional[str] = Field(default=None, max_length=80)  # L-23: nomor bukti potong (type=pph23)
     # L-18 (sisa): lebih bayar → kelebihan dicatat sebagai KREDIT pelanggan (wajib eksplisit; tanpa ini tetap 400)
     accept_overpay: Optional[bool] = False
+    paid_at: Optional[str] = Field(default=None, max_length=40)  # KU-03: tanggal transfer (kosong = sekarang)
+
+
+class PaymentDateUpdate(APIModel):
+    """KU-03: owner meluruskan tanggal bayar yang dulu dicatat susulan."""
+    paid_at: str = Field(min_length=10, max_length=40)
+    reason: str = Field(min_length=3, max_length=300)
 
 
 class PaymentReverse(APIModel):
@@ -476,6 +484,14 @@ class FinanceControlsUpdate(APIModel):
     sod_strict: Optional[bool] = None
     require_idempotency_key: Optional[bool] = None
     stamp_duty_threshold: Optional[float] = Field(default=None, ge=0, le=1_000_000_000)
+    revenue_basis: Optional[str] = Field(default=None, max_length=20)
+    revenue_month_rule: Optional[str] = Field(default=None, max_length=20)
+    cost_follows_booking: Optional[bool] = None
+
+
+class PeriodLockUpdate(APIModel):
+    """KU-08: bulan s.d. `closed_through` dikunci; kosong = buka kunci."""
+    closed_through: str = Field(pattern=r"^(\d{4}-(0[1-9]|1[0-2]))?$")
 
 
 class CashOpeningUpdate(APIModel):
@@ -698,9 +714,10 @@ class BroadcastCreate(APIModel):
 class ExpenseCreate(APIModel):
     booking_id: Optional[str] = None
     trip_id: Optional[str] = None
-    category: str = "other"  # bbm | tol | uang_jalan | other
+    category: str = "other"  # services.finance.EXPENSE_CATEGORIES
     amount: float = Field(gt=0)
     note: Optional[str] = Field(default="", max_length=1000)
+    expense_date: Optional[str] = Field(default=None, max_length=40)  # KU-03: tanggal biaya terjadi (kosong = sekarang)
 
 
 class ExpenseUpdate(APIModel):
@@ -708,6 +725,7 @@ class ExpenseUpdate(APIModel):
     category: Optional[str] = None
     amount: Optional[float] = Field(default=None, gt=0)
     note: Optional[str] = Field(default=None, max_length=1000)
+    expense_date: Optional[str] = Field(default=None, max_length=40)
 
 
 class InvoiceCreate(APIModel):

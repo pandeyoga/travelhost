@@ -131,7 +131,8 @@ async def _finish_apply(db, cr: dict, entry: dict, user) -> dict:
                             idempotency_key=None, withholding_ref=None, accept_overpay=False)
     try:
         pay = await record_payment(db, pbody, user, idempotency_key=f"credit:{entry['id']}",
-                                   extra={"paid_at": cr.get("paid_at") or now_iso(), "credit_id": cr["id"],
+                                   extra={"paid_at": cr.get("paid_at") or now_iso(), "applied_on": now_iso(),
+                                          "credit_id": cr["id"],
                                           "credit_entry_id": entry["id"]})
     except HTTPException as exc:
         if exc.status_code == 409:  # sedang diproses (kunci) — biarkan planned, diulang nanti

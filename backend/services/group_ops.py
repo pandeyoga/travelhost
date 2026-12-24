@@ -21,6 +21,7 @@ from services.availability import (assert_vehicle_bookable, driver_lock, find_co
 from services.events import emit
 from services import booking_groups as grp
 from services.booking_groups import GroupError, rp
+from services.revenue import with_finance_log
 
 CANCELLABLE = ("hold", "confirmed")
 
@@ -400,7 +401,7 @@ async def _run_reschedule(db, g: dict, op: dict, user) -> None:
             if r["moved"]:
                 n["rescheduled_at"] = now_iso()
             await db.bookings.update_one({"id": r["booking_id"], "status": {"$nin": ["cancelled", "completed"]}},
-                                         {"$set": {**n, "group_op_id": op["id"]}})
+                                         with_finance_log(kids.get(r["booking_id"]) or {}, {**n, "group_op_id": op["id"]}))
     for r in rows:
         if r["moved"]:
             await db.trips.update_many({"booking_id": r["booking_id"], "status": {"$in": ["standby", "to_pickup"]}},

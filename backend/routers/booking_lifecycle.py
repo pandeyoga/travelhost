@@ -30,6 +30,7 @@ from services.availability import (assert_vehicle_bookable, driver_lock, find_co
                                    find_maintenance_conflicts, vehicle_lock)
 from services.events import emit
 from services.finance import derive_payment_status, refresh_payment_status
+from services.revenue import with_finance_log
 from services.geo import parse_input_dt, parse_iso
 from services.ops_integrity import actor_fields, cancel_fields
 
@@ -111,7 +112,7 @@ async def approve_booking(booking_id: str, body: BookingApprove, user=Depends(MA
             updates.update({"driver_id": driver["id"], "driver_name": driver.get("name")})
         # R2-03: CAS juga pada paid_amount — bayar ∥ approve dulu membuat terbayar > total baru.
         won = await db.bookings.update_one({"id": booking_id, "status": "pending",
-                                            "paid_amount": booking.get("paid_amount")}, {"$set": updates})
+                                            "paid_amount": booking.get("paid_amount")}, with_finance_log(booking, updates))
         if not won.matched_count:
             raise HTTPException(status_code=409, detail="Status permintaan sudah berubah — muat ulang")
     if drop_promo:

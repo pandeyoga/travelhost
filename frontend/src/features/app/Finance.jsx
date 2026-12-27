@@ -2,8 +2,8 @@ import { useCallback, useEffect, useState } from "react";
 import { Navigate } from "react-router-dom";
 import { toast } from "sonner";
 import {
-  Banknote, Wallet, TrendingUp, Percent, Plus, FileText, Receipt, Download,
-  PieChart as PieIcon, Calendar, FileSpreadsheet, Wrench, Truck,
+  Banknote, Wallet, TrendingUp, Plus, FileText, Receipt, Download,
+  Calendar, CalendarRange, FileSpreadsheet, Lock, PiggyBank, SlidersHorizontal,
   GitCompareArrows, Waves, Send, Loader2, Users, Pencil, Trash2, Undo2,
 } from "lucide-react";
 import apiClient from "@/services/apiClient";
@@ -21,21 +21,28 @@ import PayrollManager from "@/components/app/PayrollManager";
 import DriverWithdrawalsPanel from "@/components/app/DriverWithdrawalsPanel";
 import FinanceRefunds from "@/components/app/FinanceRefunds";
 import ReceiptsPanel, { openPdf } from "@/components/app/ReceiptsPanel";
+import ProfitLoss from "@/components/app/finance/ProfitLoss";
+import YearlyRecap from "@/components/app/finance/YearlyRecap";
+import CustomerCredits from "@/components/app/finance/CustomerCredits";
+import RulesDialog from "@/components/app/finance/RulesDialog";
+import useMonthList from "@/components/app/finance/useMonthList";
+import { ListFooter, ScopeToggle } from "@/components/app/finance/ListControls";
 import { Eye, ReceiptText } from "lucide-react";
 import { useAuth } from "@/context/AuthContext";
 import { canAccess } from "@/config/navigationConfig";
-import { CAT_LABEL, lastMonths } from "@/lib/financeLabels";
+import { BASIS, BASIS_LABEL, CAT_LABEL, lastMonths } from "@/lib/financeLabels";
 import { INVOICE_STATUS } from "@/lib/statusLabels";
 
 const TABS = [
   ["pl", "Laba-Rugi", TrendingUp],
+  ["yearly", "Rekap Tahun", CalendarRange],
   ["expenses", "Pengeluaran", Receipt],
   ["invoices", "Invoice", FileText],
   ["receipts", "Kwitansi", ReceiptText],
   ["ar", "Piutang", Wallet],
   ["recon", "Rekonsiliasi", GitCompareArrows],
   ["cashflow", "Arus Kas", Waves],
-  ["refunds", "Refund", Undo2],
+  ["refunds", "Refund & Titipan", Undo2],
   ["payroll", "Payroll", Users],
   ["fees", "Fee Driver", Banknote],
 ];
@@ -46,14 +53,15 @@ const KIND_TONE = { dp: "tone-warning", settlement: "tone-info", full: "tone-neu
 // Ponsel (≈390px): angka rupiah 24px dulu melebar keluar kartu. Sekarang baris KPI selebar halaman
 // (2 kolom < lg, 4 kolom ≥ lg), font mengecil saat kartu sempit, dan angka sangat besar turun baris
 // di spasi ("Rp" / angka), bukan meluap.
-function Kpi({ icon: Icon, label, value, color, isPct }) {
+function Kpi({ icon: Icon, label, value, color, sub }) {
   return (
     <div className="kpi-card min-w-0 !p-3 sm:!p-4" data-testid={`fin-kpi-${label}`}>
       <div className="kpi-top min-w-0">
         <span className="kpi-icon shrink-0" style={{ background: `${color}18` }}><Icon size={16} style={{ color }} /></span>
         <span className="kpi-label truncate">{label}</span>
       </div>
-      <p className="kpi-value tabular-nums break-words !text-[18px] sm:!text-[24px] lg:!text-[18px] xl:!text-[24px]">{isPct ? `${value || 0}%` : formatCurrency(value || 0)}</p>
+      <p className="kpi-value tabular-nums break-words !text-[18px] sm:!text-[24px] lg:!text-[18px] xl:!text-[24px]">{formatCurrency(value || 0)}</p>
+      {sub ? <p className="truncate text-[11px] text-[#6B6B73]" title={sub}>{sub}</p> : null}
     </div>
   );
 }
@@ -76,21 +84,30 @@ async function downloadFile(url, filename) {
 
 export default function Finance() {
   const { user } = useAuth();
-  const months = lastMonths(6);
+  const months = lastMonths(24);
   const [tab, setTab] = useState("pl");
   const [period, setPeriod] = useState(months[0][0]);
   const [summary, setSummary] = useState(null);
   const [exporting, setExporting] = useState("");
+  // Aturan pendapatan berlaku untuk SELURUH halaman (KPI, laba-rugi, rekap, ekspor). Dulu pilihan Kas/Akrual hanya
+  // mengubah satu panel sementara KPI & file ekspor tetap kas. Bawaan = aturan utama dari pengaturan owner.
+  const [controls, setControls] = useState(null);
+  const [basis, setBasis] = useState("");
+  const [rulesOpen, setRulesOpen] = useState(false);
+  useEffect(() => {
+    apiClient.get("/finance/controls").then((r) => { setControls(r.data); setBasis(r.data.revenue_basis); }).catch(() => setBasis("settled"));
+  }, []);
 
   const loadSummary = useCallback(() => {
-    apiClient.get(`/finance/summary?period=${period}`).then((r) => setSummary(r.data)).catch(() => setSummary(null));
-  }, [period]);
+    if (!basis) return;
+    apiClient.get("/finance/summary", { params: { period, basis } }).then((r) => setSummary(r.data)).catch(() => setSummary(null));
+  }, [period, basis]);
   useEffect(() => { loadSummary(); }, [loadSummary]);
 
   const exportReport = async (format) => {
     setExporting(format);
     const ext = format === "pdf" ? "pdf" : "xlsx";
-    await downloadFile(`/finance/export?format=${format}&period=${period}`, `laporan-keuangan-${period}.${ext}`);
+    await downloadFile(`/finance/export?format=${format}&period=${period}&basis=${basis}`, `laporan-keuangan-${period}.${ext}`);
     setExporting("");
   };
 
@@ -100,22 +117,34 @@ export default function Finance() {
   }
 
   const s = summary || {};
+  const main = controls?.revenue_basis;
+  const locked = controls?.books_closed_through;
+  const monthLabel = (months.find(([k]) => k === period) || [period, period])[1];
 
   return (
     <div className="space-y-4" data-testid="finance-page">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="grid w-full grid-cols-2 gap-2 sm:gap-3 lg:grid-cols-4">
-          <Kpi icon={Banknote} label="Pemasukan" value={s.revenue} color="#0058CC" />
+        <div className={`grid w-full grid-cols-2 gap-2 sm:gap-3 ${basis === "settled" ? "lg:grid-cols-5" : "lg:grid-cols-4"}`}>
+          <Kpi icon={Banknote} label="Pendapatan" value={s.revenue} color="#0058CC" sub={basis === "cash" ? BASIS_LABEL.cash : `Uang diterima ${formatCurrency(s.cash_received || 0)}`} />
           <Kpi icon={Receipt} label="Pengeluaran" value={s.expenses} color="#FF3B30" />
           <Kpi icon={TrendingUp} label="Laba Bersih" value={s.profit} color="#34C759" />
-          <Kpi icon={Wallet} label="Piutang (AR)" value={s.outstanding_ar} color="#FF9500" />
+          {basis === "settled" ? <Kpi icon={PiggyBank} label="DP Ditahan" value={s.held} color="#5856D6" sub="Belum menjadi pendapatan" /> : null}
+          <Kpi icon={Wallet} label="Piutang (AR)" value={s.outstanding_ar} color="#FF9500" sub="Posisi hari ini" />
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Calendar size={15} className="text-[#8E8E93]" />
           <Select value={period} onValueChange={setPeriod}>
             <SelectTrigger className="w-[160px]" data-testid="finance-period"><SelectValue /></SelectTrigger>
-            <SelectContent>{months.map(([k, l]) => <SelectItem key={k} value={k}>{l}</SelectItem>)}</SelectContent>
+            <SelectContent>{(months.some(([k]) => k === period) ? months : [[period, monthLabel], ...months]).map(([k, l]) => <SelectItem key={k} value={k}>{l}</SelectItem>)}</SelectContent>
           </Select>
+          <Select value={basis} onValueChange={setBasis}>
+            <SelectTrigger className="w-[230px]" data-testid="finance-basis"><SelectValue placeholder="Aturan pendapatan" /></SelectTrigger>
+            <SelectContent>{BASIS.map(([k, l]) => <SelectItem key={k} value={k}>{l}{k === main ? " (utama)" : ""}</SelectItem>)}</SelectContent>
+          </Select>
+          {locked && period <= locked ? <span className="status-pill tone-neutral" data-testid="finance-locked"><Lock size={11} /> Bulan terkunci</span> : null}
+          {user?.role === "owner" ? (
+            <button className="secondary-button" onClick={() => setRulesOpen(true)} disabled={!controls} data-testid="finance-rules-open"><SlidersHorizontal size={14} /> Aturan &amp; kunci</button>
+          ) : null}
           <button className="secondary-button" disabled={Boolean(exporting)} onClick={() => exportReport("pdf")} data-testid="finance-export-pdf">
             {exporting === "pdf" ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />} PDF
           </button>
@@ -125,6 +154,12 @@ export default function Finance() {
         </div>
       </div>
 
+      {main && basis !== main ? (
+        <p className="rounded-[10px] bg-[#FFF4E5] px-3 py-2 text-[12px] text-[#8C4A00]" data-testid="finance-basis-other">
+          Anda melihat angka &quot;{BASIS_LABEL[basis]}&quot;. Beranda dan Laporan memakai aturan utama: &quot;{BASIS_LABEL[main]}&quot;.
+        </p>
+      ) : null}
+
       <div className="tab-bar">
         {TABS.map(([k, l, Icon]) => (
           <button key={k} className={`tab-button ${tab === k ? "active" : ""}`} onClick={() => setTab(k)} data-testid={`tab-finance-${k}`}>
@@ -133,160 +168,29 @@ export default function Finance() {
         ))}
       </div>
 
-      {tab === "pl" && <ProfitLoss period={period} />}
-      {tab === "expenses" && <Expenses onChanged={loadSummary} />}
-      {tab === "invoices" && <Invoices onChanged={loadSummary} />}
-      {tab === "receipts" && <ReceiptsPanel />}
+      {tab === "pl" && <ProfitLoss period={period} basis={basis} key={rulesKey(controls)} />}
+      {tab === "yearly" && <YearlyRecap period={period} basis={basis} key={rulesKey(controls)} onPick={(m) => { setPeriod(m); setTab("pl"); }} />}
+      {tab === "expenses" && <Expenses period={period} monthLabel={monthLabel} onChanged={loadSummary} />}
+      {tab === "invoices" && <Invoices period={period} monthLabel={monthLabel} onChanged={loadSummary} />}
+      {tab === "receipts" && <ReceiptsPanel period={period} monthLabel={monthLabel} onChanged={loadSummary} />}
       {tab === "ar" && <FinanceReceivables onChanged={loadSummary} />}
       {tab === "recon" && <FinanceReconciliation onChanged={loadSummary} />}
       {tab === "cashflow" && <FinanceCashflow />}
-      {tab === "refunds" && <FinanceRefunds onChanged={loadSummary} />}
+      {tab === "refunds" && <div className="space-y-4"><FinanceRefunds onChanged={loadSummary} /><CustomerCredits onChanged={loadSummary} /></div>}
       {tab === "payroll" && <PayrollManager onChanged={loadSummary} />}
       {tab === "fees" && <DriverWithdrawalsPanel onChanged={loadSummary} />}
+      <RulesDialog open={rulesOpen} onOpenChange={setRulesOpen} controls={controls}
+        onSaved={(c) => { setControls(c); setBasis(c.revenue_basis); loadSummary(); }} />
     </div>
   );
 }
 
-function ProfitLoss({ period }) {
-  const [data, setData] = useState(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
-  // L-22: basis kas (default, laporan lama) atau varian AKRUAL (perlu dikonfirmasi ke konsultan).
-  const [basis, setBasis] = useState("cash");
+// Aturan berubah → panel dimuat ulang walau pilihan aturan di layar sama.
+const rulesKey = (c) => (c ? `${c.revenue_basis}-${c.revenue_month_rule}-${c.cost_follows_booking}` : "awal");
 
-  const load = useCallback(() => {
-    setLoading(true);
-    apiClient.get(`/finance/pl-full?period=${period}&basis=${basis}`)
-      .then((r) => { setData(r.data); setError(null); })
-      .catch(() => setError("Gagal memuat laba-rugi"))
-      .finally(() => setLoading(false));
-  }, [period, basis]);
-  useEffect(() => { load(); }, [load]);
-
-  if (loading) return <LoadingState rows={3} testId="pl-loading" />;
-  if (error) return <ErrorState message={error} onRetry={load} />;
-  if (!data) return <EmptyState title="Belum ada data" description="Laba-rugi belum tersedia untuk periode ini." testId="pl-empty" />;
-
-  const cats = data.expense_by_category || [];
-  const maxCat = Math.max(1, ...cats.map((c) => c.amount));
-  const units = Array.isArray(data.per_unit) ? data.per_unit : [];
-  const profitPositive = (data.profit || 0) >= 0;
-
-  const accrual = data.basis === "accrual";
-  const lines = accrual ? [
-    ["Pendapatan diakui (booking selesai)", data.revenue_breakdown?.services, "#0058CC"],
-    ["Pendapatan denda pembatalan", data.revenue_breakdown?.cancellation_fees, "#0058CC"],
-    ["Biaya Operasional", data.operational_expenses, "#FF3B30"],
-    ["Biaya Perawatan", data.maintenance_cost, "#FF9500"],
-    ["Piutang dihapuskan", data.written_off, "#C0271E"],
-    ["Total Biaya", data.total_cost, "#C0271E"],
-  ] : [
-    ["Pemasukan (cash-in)", data.revenue, "#0058CC"],
-    ["Biaya Operasional", data.operational_expenses, "#FF3B30"],
-    ["Biaya Perawatan", data.maintenance_cost, "#FF9500"],
-    ["Total Biaya", data.total_cost, "#C0271E"],
-  ];
-
-  return (
-    <div className="grid grid-cols-1 gap-4 lg:grid-cols-2" data-testid="pl-panel">
-      <section className="section-card">
-        <div className="section-head">
-          <div className="flex items-center gap-2"><TrendingUp size={16} className="text-[#34C759]" /><h2>Ringkasan Laba-Rugi</h2></div>
-          <div className="flex gap-1" data-testid="pl-basis">
-            {[["cash", "Kas"], ["accrual", "Akrual"]].map(([k, l]) => (
-              <button key={k} className={`tab-button ${basis === k ? "active" : ""}`} onClick={() => setBasis(k)} data-testid={`pl-basis-${k}`}>{l}</button>
-            ))}
-          </div>
-        </div>
-        <div className="section-body space-y-3">
-          {accrual ? (
-            <p className="rounded-[10px] bg-[#FFF4E5] px-3 py-2 text-[11.5px] text-[#8C4A00]" data-testid="pl-accrual-note">{data.basis_note}</p>
-          ) : null}
-          {lines.map(([l, v, c]) => (
-            <div key={l} className="flex items-center justify-between rounded-[10px] border border-[#F2F2F5] px-3 py-2.5">
-              <span className="text-[13px] text-[#3C3C43]">{l}</span>
-              <span className="text-[14px] font-bold tabular-nums" style={{ color: c }}>{formatCurrency(v)}</span>
-            </div>
-          ))}
-          <div className="flex items-center justify-between rounded-[10px] px-3 py-3" style={{ background: profitPositive ? "rgba(52,199,89,0.10)" : "rgba(255,59,48,0.10)" }}>
-            <span className="text-[13px] font-semibold" style={{ color: profitPositive ? "#126E2C" : "#A8221A" }}>Laba Bersih</span>
-            <span className="text-[18px] font-bold tabular-nums" style={{ color: profitPositive ? "#126E2C" : "#A8221A" }}>{formatCurrency(data.profit)}</span>
-          </div>
-          <div className="flex items-center justify-between px-1 text-[12.5px] text-[#6B6B73]">
-            <span className="flex items-center gap-1"><Percent size={13} /> Margin</span>
-            <span className="font-semibold tabular-nums text-[#1C1C1E]">{data.margin || 0}%</span>
-          </div>
-          {accrual ? (
-            <div className="space-y-1 px-1 text-[12px] text-[#6B6B73]" data-testid="pl-accrual-extra">
-              <div className="flex justify-between"><span>Kas diterima periode ini</span><span className="tabular-nums">{formatCurrency(data.cash_received)}</span></div>
-              <div className="flex justify-between"><span>Uang muka diterima (kewajiban, akhir periode)</span><span className="tabular-nums font-semibold text-[#1C1C1E]">{formatCurrency(data.deferred_revenue)}</span></div>
-            </div>
-          ) : null}
-        </div>
-      </section>
-
-      <section className="section-card">
-        <div className="section-head"><div className="flex items-center gap-2"><PieIcon size={16} className="text-[#007AFF]" /><h2>Pengeluaran per Kategori</h2></div></div>
-        <div className="section-body">
-          {(data.operational_expenses || 0) === 0 ? (
-            <p className="py-8 text-center text-[13px] text-[#6B6B73]" data-testid="pl-cat-empty">Belum ada pengeluaran pada periode ini.</p>
-          ) : (
-            <div className="space-y-3" data-testid="pl-cat-list">
-              {cats.map((c) => (
-                <div key={c.category}>
-                  <div className="mb-1 flex items-center justify-between text-[12.5px]">
-                    <span className="text-[#3C3C43]">{CAT_LABEL[c.category] || c.category}</span>
-                    <span className="font-semibold tabular-nums text-[#1C1C1E]">{formatCurrency(c.amount)}</span>
-                  </div>
-                  <div className="h-2 overflow-hidden rounded-full bg-[#F0F1F4]">
-                    <div className="h-full rounded-full bg-[#007AFF]" style={{ width: `${(c.amount / maxCat) * 100}%` }} />
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      </section>
-
-      <section className="section-card lg:col-span-2">
-        <div className="section-head"><div className="flex items-center gap-2"><Truck size={16} className="text-[#AF52DE]" /><h2>Laba-Rugi per Unit (incl. Perawatan)</h2></div></div>
-        <div className="overflow-x-auto">
-          {units.length === 0 ? (
-            <p className="py-8 text-center text-[13px] text-[#6B6B73]" data-testid="pl-unit-empty">Belum ada armada tercatat.</p>
-          ) : (
-            <table className="w-full text-[12.5px]">
-              <thead>
-                <tr className="border-b border-[#EFF0F2] text-left text-[10.5px] uppercase tracking-wide text-[#8E8E93]">
-                  <th className="px-4 py-2.5">Armada</th>
-                  <th className="px-3 py-2.5 text-right">Pendapatan</th>
-                  <th className="px-3 py-2.5 text-right">Operasional</th>
-                  <th className="px-3 py-2.5 text-right"><span className="inline-flex items-center gap-1"><Wrench size={11} /> Perawatan</span></th>
-                  <th className="px-3 py-2.5 text-right">Laba</th>
-                </tr>
-              </thead>
-              <tbody data-testid="pl-unit-list">
-                {units.map((u) => (
-                  <tr key={u.vehicle_id} className="border-b border-[#F6F6F8] hover:bg-[#FAFAFB]" data-testid={`pl-unit-${u.vehicle_id}`}>
-                    <td className="px-4 py-3 font-semibold text-[#1C1C1E]">{u.vehicle_name}</td>
-                    <td className="px-3 py-3 text-right tabular-nums text-[#0058CC]">{formatCurrency(u.revenue)}</td>
-                    <td className="px-3 py-3 text-right tabular-nums text-[#FF3B30]">{formatCurrency(u.operational_expenses)}</td>
-                    <td className="px-3 py-3 text-right tabular-nums text-[#FF9500]">{formatCurrency(u.maintenance)}</td>
-                    <td className="px-3 py-3 text-right tabular-nums font-bold" style={{ color: u.profit >= 0 ? "#126E2C" : "#A8221A" }}>{formatCurrency(u.profit)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
-        </div>
-      </section>
-    </div>
-  );
-}
-
-function Expenses({ onChanged }) {
-  const [rows, setRows] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
+function Expenses({ period, monthLabel, onChanged }) {
+  const list = useMonthList("/expenses", period, "Gagal memuat pengeluaran");
+  const { rows, loading, error, load } = list;
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState(null);
   const [delTarget, setDelTarget] = useState(null);
@@ -297,20 +201,11 @@ function Expenses({ onChanged }) {
     setBusy(true);
     try {
       await apiClient.delete(`/expenses/${delTarget.id}`);
-      toast.success("Pengeluaran dihapus");
+      toast.success("Pengeluaran diarsipkan");
       setDelTarget(null); load(); onChanged && onChanged();
     } catch (e) { toast.error(e?.response?.data?.detail || "Gagal menghapus pengeluaran"); }
     finally { setBusy(false); }
   };
-
-  const load = useCallback(() => {
-    setLoading(true);
-    apiClient.get("/expenses")
-      .then((r) => { setRows(Array.isArray(r.data) ? r.data : []); setError(null); })
-      .catch(() => setError("Gagal memuat pengeluaran"))
-      .finally(() => setLoading(false));
-  }, []);
-  useEffect(() => { load(); }, [load]);
 
   const addBtn = (
     <button className="primary-button" onClick={() => { setEditing(null); setOpen(true); }} data-testid="expense-add"><Plus size={14} /> Tambah Pengeluaran</button>
@@ -318,10 +213,10 @@ function Expenses({ onChanged }) {
 
   return (
     <div className="space-y-3" data-testid="expenses-panel">
-      <div className="flex justify-end">{addBtn}</div>
+      <div className="flex flex-wrap items-center justify-between gap-2"><ScopeToggle list={list} label={monthLabel} testId="expenses" />{addBtn}</div>
       {loading ? <LoadingState testId="expenses-loading" />
         : error ? <ErrorState message={error} onRetry={load} />
-        : rows.length === 0 ? <EmptyState title="Belum ada pengeluaran" description="Catat BBM, tol, uang jalan, dll." testId="expenses-empty" action={addBtn} />
+        : rows.length === 0 ? <EmptyState title="Belum ada pengeluaran" description={list.scope === "month" ? `Tidak ada biaya bertanggal ${monthLabel}.` : "Catat BBM, tol, sewa kantor, dan lainnya."} testId="expenses-empty" action={addBtn} />
         : (
           <section className="section-card">
             <div className="section-head"><div className="flex items-center gap-2"><Receipt size={16} className="text-[#FF3B30]" /><h2>Daftar Pengeluaran</h2></div></div>
@@ -330,7 +225,7 @@ function Expenses({ onChanged }) {
                 <div key={e.id} className="flex items-center justify-between gap-3 px-4 py-3" data-testid={`expense-${e.id}`}>
                   <div className="min-w-0">
                     <p className="text-[13px] font-semibold text-[#1C1C1E]">{CAT_LABEL[e.category] || e.category}{e.booking_code ? ` · ${e.booking_code}` : ""}</p>
-                    <p className="truncate text-[11.5px] text-[#6B6B73]">{e.note || "-"} · {formatDate(e.created_at)}</p>
+                    <p className="truncate text-[11.5px] text-[#6B6B73]">{e.note || "-"} · {formatDate(e.expense_date || e.created_at)}</p>
                   </div>
                   <div className="flex flex-shrink-0 items-center gap-2">
                     <span className="text-[14px] font-bold tabular-nums text-[#FF3B30]">-{formatCurrency(e.amount)}</span>
@@ -340,20 +235,20 @@ function Expenses({ onChanged }) {
                 </div>
               ))}
             </div>
+            <ListFooter list={list} testId="expenses" />
           </section>
         )}
       <ExpenseFormDialog open={open} onOpenChange={setOpen} initial={editing} onSaved={() => { load(); onChanged && onChanged(); }} />
       <ConfirmDialog open={Boolean(delTarget)} onOpenChange={(v) => !v && setDelTarget(null)} title="Hapus pengeluaran?"
-        description={delTarget ? `${CAT_LABEL[delTarget.category] || delTarget.category} ${formatCurrency(delTarget.amount)} akan dihapus permanen.` : ""}
+        description={delTarget ? `${CAT_LABEL[delTarget.category] || delTarget.category} ${formatCurrency(delTarget.amount)} dikeluarkan dari laporan dan disimpan di arsip.` : ""}
         busy={busy} onConfirm={doDelete} testId="expense-delete-confirm" />
     </div>
   );
 }
 
-function Invoices({ onChanged }) {
-  const [rows, setRows] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
+function Invoices({ period, monthLabel, onChanged }) {
+  const list = useMonthList("/invoices", period, "Gagal memuat invoice");
+  const { rows, loading, error, load } = list;
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState(null);
   const [delTarget, setDelTarget] = useState(null);
@@ -365,20 +260,11 @@ function Invoices({ onChanged }) {
     setBusy(true);
     try {
       await apiClient.delete(`/invoices/${delTarget.id}`);
-      toast.success(`Invoice ${delTarget.number} dihapus`);
+      toast.success(`Invoice ${delTarget.number} diarsipkan`);
       setDelTarget(null); load(); onChanged && onChanged();
     } catch (e) { toast.error(e?.response?.data?.detail || "Gagal menghapus invoice"); }
     finally { setBusy(false); }
   };
-
-  const load = useCallback(() => {
-    setLoading(true);
-    apiClient.get("/invoices")
-      .then((r) => { setRows(Array.isArray(r.data) ? r.data : []); setError(null); })
-      .catch(() => setError("Gagal memuat invoice"))
-      .finally(() => setLoading(false));
-  }, []);
-  useEffect(() => { load(); }, [load]);
 
   const setStatus = async (id, status) => {
     try { await apiClient.patch(`/invoices/${id}`, { status }); toast.success("Status invoice diperbarui"); load(); onChanged && onChanged(); }
@@ -401,10 +287,10 @@ function Invoices({ onChanged }) {
 
   return (
     <div className="space-y-3" data-testid="invoices-panel">
-      <div className="flex justify-end">{addBtn}</div>
+      <div className="flex flex-wrap items-center justify-between gap-2"><ScopeToggle list={list} label={monthLabel} testId="invoices" />{addBtn}</div>
       {loading ? <LoadingState testId="invoices-loading" />
         : error ? <ErrorState message={error} onRetry={load} />
-        : rows.length === 0 ? <EmptyState title="Belum ada invoice" description="Terbitkan faktur dari booking." testId="invoices-empty" action={addBtn} />
+        : rows.length === 0 ? <EmptyState title="Belum ada invoice" description={list.scope === "month" ? `Tidak ada invoice yang dibuat pada ${monthLabel}.` : "Terbitkan faktur dari booking."} testId="invoices-empty" action={addBtn} />
         : (
           <section className="section-card">
             <div className="section-head"><div className="flex items-center gap-2"><FileText size={16} className="text-[#007AFF]" /><h2>Daftar Invoice</h2></div></div>
@@ -443,12 +329,13 @@ function Invoices({ onChanged }) {
                 );
               })}
             </div>
+            <ListFooter list={list} testId="invoices" />
           </section>
         )}
       <InvoiceFormDialog open={open} onOpenChange={setOpen} onSaved={() => { load(); onChanged && onChanged(); }} />
       <InvoiceEditDialog open={Boolean(editing)} onOpenChange={(v) => !v && setEditing(null)} invoice={editing} onSaved={() => { load(); onChanged && onChanged(); }} />
       <ConfirmDialog open={Boolean(delTarget)} onOpenChange={(v) => !v && setDelTarget(null)} title="Hapus invoice?"
-        description={delTarget ? `Invoice ${delTarget.number} (${formatCurrency(delTarget.amount)}) akan dihapus permanen.` : ""}
+        description={delTarget ? `Invoice ${delTarget.number} (${formatCurrency(delTarget.amount)}) dikeluarkan dari daftar dan disimpan di arsip.` : ""}
         busy={busy} onConfirm={doDelete} testId="invoice-delete-confirm" />
     </div>
   );

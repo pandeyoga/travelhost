@@ -7,12 +7,13 @@ Panel: exec KPI (+delta), sales funnel (cohort lead), channel mix + ROAS/CPL/CAC
 (ad-spend manual dari settings.marketing_spend), fleet ROI/utilisasi, driver performance,
 AR aging buckets, retention/cohort, forecast moving-average.
 """
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 
 from core_utils import money
-from services.finance import CASH_DATE_EXPR, CASH_PAYMENTS_BASE, accounts_receivable
+from services import revenue as rev
+from services.finance import accounts_receivable
 from services.attribution import channel_label as _channel_label
-from services.geo import business_date, wib_month_expr
+from services.geo import business_date, business_month, parse_input_dt, wib_month_expr
 from services.statuses import BOOKING_REVENUE, TXN_KEY_EXPR, txn_key
 
 # Progres tahap lead (untuk funnel cohort monotonic).
@@ -54,7 +55,14 @@ def parse_range(days=None, start=None, end=None):
 
 
 def _rmatch(field, s, e_excl):
-    return {field: {"$gte": s, "$lt": e_excl}}
+    """Rentang hari WIB [s, e_excl) atas field ISO-UTC. KU-02: dulu tanggal WIB dibandingkan langsung dgn string UTC,
+    sehingga kejadian 00.00–06.59 WIB masuk hari (dan bulan) sebelumnya."""
+    lo, hi = (parse_input_dt(x).isoformat() for x in (s, e_excl))  # tanggal murni = 00.00 WIB
+    return {field: {"$gte": lo, "$lt": hi}}
+
+
+def _last_day(e_excl):
+    return (date.fromisoformat(e_excl) - timedelta(days=1)).isoformat()
 
 
 async def _sum(db, coll, field, match):
@@ -78,24 +86,12 @@ def _delta(cur, prev):
 
 
 # ----------------------------------------------------------------------------- KPIs
-async def _maint_cost(db, s, e_excl) -> float:
-    """Biaya perawatan SELESAI pada rentang (SSOT finance_automation, sama dgn Laporan Keuangan).
-    Dulu BI Cockpit mengabaikannya: laba BI Rp 1,23 jt vs Laporan Keuangan Rp -620 rb utk periode sama."""
-    from services.finance_automation import _MAINT_REALIZED, _maint_date
-    from services.geo import parse_iso
-    lo, hi = parse_iso(s), parse_iso(e_excl)
-    total = 0.0
-    async for m in db.maintenance_records.find(_MAINT_REALIZED, {"_id": 0, "cost": 1, "completed_at": 1,
-                                                                 "created_at": 1, "scheduled_date": 1}):
-        d = parse_iso(_maint_date(m))
-        if d and lo <= d < hi:
-            total += float(m.get("cost", 0) or 0)
-    return total
-
-
-async def _kpis_for(db, s, e_excl):
-    revenue = await _sum(db, "payments", "amount", _rmatch("paid_at", s, e_excl))
-    expenses = await _sum(db, "expenses", "amount", _rmatch("created_at", s, e_excl)) + await _maint_cost(db, s, e_excl)
+async def _kpis_for(db, s, e_excl, bk=None):
+    bk = bk or await rev.load(db)
+    # KU-02: satu sumber dgn Keuangan → Laba-Rugi (aturan utama). Dulu BI menjumlah semua baris payments.
+    lo, hi = s, _last_day(e_excl)
+    revenue = rev.total(rev.revenue_rows(bk, bk.basis, lo, hi))
+    expenses = rev.total(rev.cost_rows(bk, bk.basis, lo, hi))
     # L-65: "jumlah pesanan" = TRANSAKSI (rombongan N unit = 1); `units` tetap per dokumen unit.
     bk_rows = await db.bookings.aggregate([
         {"$match": {**_rmatch("created_at", s, e_excl), "status": {"$ne": "cancelled"}}},
@@ -122,15 +118,17 @@ async def _kpis_for(db, s, e_excl):
 
 
 async def summary_kpis(db, rng):
-    cur = await _kpis_for(db, rng["start"], rng["end_excl"])
-    prev = await _kpis_for(db, rng["prev_start"], rng["prev_end_excl"])
+    bk = await rev.load(db)
+    cur = await _kpis_for(db, rng["start"], rng["end_excl"], bk)
+    prev = await _kpis_for(db, rng["prev_start"], rng["prev_end_excl"], bk)
     ar = await accounts_receivable(db)
     metrics = {}
     for k, v in cur.items():
         metrics[k] = {"value": v, "prev": prev.get(k, 0), "delta_pct": _delta(v, prev.get(k, 0))}
     metrics["outstanding_ar"] = {"value": ar["total_outstanding"], "prev": None, "delta_pct": None}
     metrics["ar_count"] = {"value": ar["count"], "prev": None, "delta_pct": None}
-    return {"range": rng, "metrics": metrics}
+    from services.finance_automation import basis_note
+    return {"range": rng, "metrics": metrics, "basis": bk.basis, "basis_note": basis_note(bk, bk.basis)}
 
 
 # ----------------------------------------------------------------------------- funnel
@@ -265,35 +263,26 @@ async def channels_roi(db, rng, spend_map=None):
 
 # ----------------------------------------------------------------------------- fleet
 async def fleet_roi(db, rng):
-    # L-13/E-11: trip BATAL tidak dihitung (dulu ikut menggelembungkan pendapatan/utilisasi); pendapatan
-    # hanya dari trip SELESAI (satu definisi "pendapatan trip diakui"). L-21: tanpa potong 5000 baris.
+    # KU-04: pendapatan & biaya unit dari sumber yang sama dgn Laba-Rugi per Unit (booking milik unit itu). Dulu hanya
+    # dari trip: booking yang diselesaikan tanpa aplikasi sopir membuat ROI semua unit 0.
+    # L-13/E-11: trip BATAL tidak dihitung sebagai utilisasi.
+    bk = await rev.load(db)
+    lo, hi = rng["start"], _last_day(rng["end_excl"])
+    rev_by_veh, exp_by_veh, cnt_by_veh, dist_by_veh = {}, {}, {}, {}
+    for r in rev.revenue_rows(bk, bk.basis, lo, hi):
+        v = bk.bookings.get(r["booking_id"], {}).get("vehicle_id")
+        rev_by_veh[v] = rev_by_veh.get(v, 0) + r["amount"]
+    for c in rev.cost_rows(bk, bk.basis, lo, hi, maintenance=False):
+        exp_by_veh[c["vehicle_id"]] = exp_by_veh.get(c["vehicle_id"], 0) + c["amount"]
     match = {**_rmatch("created_at", rng["start"], rng["end_excl"]), "status": {"$ne": "cancelled"}}
-    trips = await db.trips.find(match, {"_id": 0, "id": 1, "vehicle_id": 1, "revenue": 1,
-                                        "distance_km": 1, "status": 1}).to_list(None)
-    trip_ids_by_veh = {}
-    rev_by_veh = {}
-    cnt_by_veh = {}
-    dist_by_veh = {}
-    all_trip_ids = []
-    for t in trips:
+    async for t in db.trips.find(match, {"_id": 0, "vehicle_id": 1, "distance_km": 1}):
         v = t.get("vehicle_id")
-        if not v:
-            continue
-        trip_ids_by_veh.setdefault(v, []).append(t["id"])
-        all_trip_ids.append(t["id"])
-        if t.get("status") == "completed":
-            rev_by_veh[v] = rev_by_veh.get(v, 0.0) + float(t.get("revenue", 0) or 0)
         cnt_by_veh[v] = cnt_by_veh.get(v, 0) + 1
         dist_by_veh[v] = dist_by_veh.get(v, 0.0) + float(t.get("distance_km", 0) or 0)
-    exp_by_veh = {}
-    if all_trip_ids:
-        exp_rows = await db.expenses.aggregate([
-            {"$match": {"trip_id": {"$in": all_trip_ids}}},
-            {"$group": {"_id": "$trip_id", "amount": {"$sum": {"$ifNull": ["$amount", 0]}}}},
-        ]).to_list(None)
-        exp_by_trip = {r["_id"]: float(r["amount"]) for r in exp_rows}
-        for v, tids in trip_ids_by_veh.items():
-            exp_by_veh[v] = sum(exp_by_trip.get(t, 0.0) for t in tids)
+    with_trip = set(bk.trip_booking.values())
+    for bid, b in bk.bookings.items():  # perjalanan yang diselesaikan tanpa trip tetap perjalanan
+        if b.get("status") == "completed" and bid not in with_trip and lo <= rev.day(b.get("start_datetime")) <= hi:
+            cnt_by_veh[b.get("vehicle_id")] = cnt_by_veh.get(b.get("vehicle_id"), 0) + 1
     vehicles = await db.vehicles.find({}, {"_id": 0, "id": 1, "name": 1, "code": 1}).to_list(1000)
     out = []
     for v in vehicles:
@@ -411,8 +400,8 @@ async def retention(db, rng):
 
 # ----------------------------------------------------------------------------- forecast
 def _month_keys(n):
-    now = datetime.now(timezone.utc)
-    y, m = now.year, now.month
+    """n bulan terakhir s.d. bulan ini menurut WIB (KU-11: dulu UTC, tgl 1 pukul 00.00–07.00 WIB bulan baru belum muncul)."""
+    y, m = (int(x) for x in business_month().split("-"))
     keys = []
     for _ in range(n):
         keys.append(f"{y:04d}-{m:02d}")
@@ -434,16 +423,10 @@ def _next_months(last_key, horizon):
 
 
 async def forecast(db, months_back=6, horizon=3, metric="revenue"):
-    coll, field, datefield = ("payments", "amount", "paid_at") if metric == "revenue" else \
-        ("bookings", None, "created_at")
     months = _month_keys(months_back)
     if metric == "revenue":
-        rows = await db.payments.aggregate([  # definisi kas yang sama dgn Laba-Rugi/Arus kas
-            {"$match": CASH_PAYMENTS_BASE},
-            {"$group": {"_id": wib_month_expr(CASH_DATE_EXPR),
-                        "t": {"$sum": {"$ifNull": ["$amount", 0]}}}},
-        ]).to_list(1000)
-        by_m = {r["_id"]: float(r["t"]) for r in rows}
+        bk = await rev.load(db)  # aturan utama, sama dgn Laba-Rugi
+        by_m = rev.by_month(rev.revenue_rows(bk, bk.basis))
     else:
         rows = await db.bookings.aggregate([  # L-65: jumlah TRANSAKSI per bulan
             {"$match": {"status": {"$ne": "cancelled"}}},

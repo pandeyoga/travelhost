@@ -465,4 +465,10 @@ KEAMANAN     services/mfa.py (TOTP owner, bawaan OFF) + frontend components/app/
              GET/POST /api/bookings/{id}/public-link[/rotate] (S-12) · docker network data/wa (S-09)
 INFRA        services/migrations.m_unique_small_keys + integrity_monitor.REQUIRED_UNIQUE (L-29 sisa)
 Tes: backend/tests/test_fix_{keuangan2,grup2,keamanan2,merge_r2}.py
+KEUANGAN 23/12  services/revenue.py           SATU sumber pendapatan & biaya semua layar (settled|cash|accrual),
+                                              DP ditahan, jembatan kas ↔ pendapatan. Jangan menjumlah `payments` sendiri
+             services/finance_controls.py   assert_open (kunci bulan) + transaction_date (tanggal mundur) — panggil
+                                              sebelum menulis pembayaran/biaya bertanggal
+             components/app/finance/        ProfitLoss, YearlyRecap, RulesDialog, CustomerCredits, PaymentDateDialog,
+                                              useMonthList
 ```

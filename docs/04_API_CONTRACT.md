@@ -926,3 +926,23 @@ Berubah:
   pembalik salah catat tetap mengurangi. Pembalik penerimaan grup: invoice grup terbuka yang basi di-void & terbit ulang.
 - Rencana alokasi penerimaan grup: baris `dp` hanya sebesar kekurangan DP; sisa pada unit yang sama baris `settlement`.
 - Notifikasi baru `dp_short_after_reversal` (target manager) saat pembalik meninggalkan booking confirmed/ongoing < DP.
+
+## Keuangan 2026-12-23: aturan pendapatan, tanggal, dan kunci bulan
+
+Audit: `docs/audit/2026-12-23-audit-keuangan.md`.
+
+- `basis` = `settled` (saat lunas) | `cash` | `accrual`; kosong = aturan utama. Berlaku di `GET /api/finance/summary`,
+  `/pl-full`, `/pl-detail`, `/yearly`, `/export`. Nilai lain → 400.
+- `GET /api/finance/pl-detail?period=&basis=` → `{revenue[], costs[], held[], held_costs[]}` per booking.
+- `GET /api/finance/yearly?year=&basis=` → 12 bulan `{month, revenue, expenses, profit, cash_received, held}` + `total`.
+- `GET /api/finance/pl-full` + `main_basis`, `basis_note`, `unassigned`, `cash_received` (= kas masuk Arus Kas), dan untuk
+  `settled`: `bridge {opening, received, from_credit, withheld_tax, refunds, recognized, closing}`, `held_costs_total`.
+- `PUT /api/finance/controls` + `revenue_basis`, `revenue_month_rule`, `cost_follows_booking`; 409 selama ada bulan terkunci.
+- `PUT /api/finance/period-lock` `{closed_through}` (owner; kosong = buka). Perubahan bertanggal di bulan terkunci → 409.
+- `PATCH /api/finance/payments/{id}/date` `{paid_at, reason}` (owner; id pembayaran atau penerimaan grup).
+- `POST /api/payments`, `POST …/proofs/{id}/verify` (tunggal dan grup) + `paid_at`; `POST/PATCH /api/expenses` +
+  `expense_date`. Tanggal di masa depan atau lebih dari 400 hari lalu → 400.
+- `GET /api/expenses|invoices|receipts?period=YYYY-MM`. Kategori biaya baru: `gaji_staf`, `sewa_kantor`,
+  `listrik_internet`, `iklan`, `pajak`.
+- `GET /api/dashboard`: `revenue_month` mengikuti aturan utama; + `revenue_basis`, `revenue_note`, `cash_month`,
+  `held_month`; `total_revenue` dihapus.

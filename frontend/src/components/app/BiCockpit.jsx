@@ -154,6 +154,8 @@ export default function BiCockpit() {
             <ChannelsCard channels={data.channels} onEditSpend={() => setSpendOpen(true)} />
           </div>
 
+          {data.summary?.basis_note ? <p className="text-[12px] text-[#6B6B73]" data-testid="bi-basis-note">Pendapatan dan laba: {data.summary.basis_note}</p> : null}
+
           <ForecastCard forecast={data.forecast} />
 
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">

@@ -1,7 +1,7 @@
 """services/finance_export.py — E5 laporan keuangan (PDF reportlab + Excel openpyxl).
 
 Menerima dict dari finance_automation.assemble_finance_report(db, period):
-{period, pl, ar_aging, cashflow, reconciliation}. Tidak menyentuh DB.
+{period, pl, detail, ar_aging, cashflow, reconciliation}. Tidak menyentuh DB.
 """
 from io import BytesIO
 
@@ -12,9 +12,21 @@ from reportlab.lib.units import mm
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
+from services.geo import business_date
 from services.xlsx_safe import defuse_formulas
 
-CAT_LABEL = {"bbm": "BBM", "tol": "Tol", "uang_jalan": "Uang Jalan", "other": "Lainnya"}
+CAT_LABEL = {"bbm": "BBM", "tol": "Tol & Parkir", "uang_jalan": "Uang Jalan", "gaji_driver": "Gaji/Fee Sopir",
+             "sewa_mitra": "Sewa Mitra", "gaji_staf": "Gaji Staf", "sewa_kantor": "Sewa Kantor",
+             "listrik_internet": "Listrik & Internet", "iklan": "Iklan & Promosi", "pajak": "Pajak & Perizinan",
+             "other": "Lainnya", "perawatan": "Perawatan Armada", "piutang_dihapus": "Piutang Dihapus"}
+BASIS_LABEL = {"settled": "Saat lunas (DP ditahan)", "cash": "Saat uang diterima", "accrual": "Saat perjalanan selesai"}
+KIND_LABEL = {"lunas": "Lunas", "tambahan": "Biaya tambahan", "koreksi": "Koreksi", "denda": "Denda batal",
+              "hapus_buku": "Piutang dihapus", "selesai": "Perjalanan selesai", "dp": "DP", "settlement": "Pelunasan",
+              "full": "Pembayaran penuh", "refund": "Refund", "reversal": "Pembalik", "penalty": "Denda"}
+BRIDGE_ROWS = (("opening", "DP ditahan awal bulan"), ("received", "Uang diterima dari pelanggan"),
+               ("from_credit", "Titipan/kredit yang dipakai"), ("withheld_tax", "Potongan PPh 23 pelanggan"),
+               ("refunds", "Dikembalikan ke pelanggan"), ("recognized", "Menjadi pendapatan bulan ini"),
+               ("closing", "DP ditahan akhir bulan"))
 MONTHS_ID = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"]
 
 
@@ -30,6 +42,22 @@ def _mlabel(key):
         return f"{MONTHS_ID[int(str(key)[5:7]) - 1]} {str(key)[:4]}"
     except Exception:
         return str(key)
+
+
+def _date(iso):
+    d = business_date(iso)
+    return d.isoformat() if d else str(iso or "")
+
+
+def _bridge_rows(pl):
+    """(label, nominal bertanda) penghubung DP ditahan; pendapatan mengurangi DP ditahan."""
+    b = pl.get("bridge") or {}
+    return [(label, -b.get(k, 0) if k == "recognized" else b.get(k, 0)) for k, label in BRIDGE_ROWS
+            if k in ("opening", "received", "recognized", "closing") or b.get(k)]
+
+
+def _unit_rows(pl):
+    return [*pl.get("per_unit", []), {"vehicle_name": "Tanpa unit (kantor, gaji)", **(pl.get("unassigned") or {})}]
 
 
 def _grid(rows, widths, aligns=None):
@@ -61,11 +89,13 @@ def finance_report_pdf(data: dict) -> bytes:
     pl = data.get("pl", {})
     el.append(Paragraph("Laporan Keuangan", h1))
     el.append(Paragraph(f"Periode: {_mlabel(data.get('period'))}", small))
+    el.append(Paragraph(f"Aturan pendapatan: {BASIS_LABEL.get(pl.get('basis'), '-')}. {pl.get('basis_note') or ''}", small))
     el.append(Spacer(1, 8))
 
     el.append(Paragraph("Laba-Rugi (incl. Perawatan)", h2))
     pl_rows = [
-        ["Pendapatan (kas masuk)", _rp(pl.get("revenue"))],
+        ["Pos", "Nilai"],
+        ["Pendapatan", _rp(pl.get("revenue"))],
         ["Biaya Operasional", _rp(pl.get("operational_expenses"))],
         ["Biaya Perawatan", _rp(pl.get("maintenance_cost"))],
         ["Total Biaya", _rp(pl.get("total_cost"))],
@@ -75,9 +105,15 @@ def finance_report_pdf(data: dict) -> bytes:
     el.append(_grid(pl_rows, [90 * mm, 70 * mm], aligns=[1]))
     el.append(Spacer(1, 10))
 
+    if pl.get("bridge"):
+        el.append(Paragraph("DP Ditahan (uang diterima yang belum menjadi pendapatan)", h2))
+        el.append(_grid([["Pos", "Nilai"]] + [[a, _rp(v)] for a, v in _bridge_rows(pl)], [90 * mm, 70 * mm], aligns=[1]))
+        el.append(Spacer(1, 10))
+
     el.append(Paragraph("Laba-Rugi per Unit", h2))
     u_rows = [["Armada", "Pendapatan", "Operasional", "Perawatan", "Laba"]]
-    for u in pl.get("per_unit", [])[:14]:
+    units = [u for u in _unit_rows(pl) if any(u.get(k) for k in ("revenue", "operational_expenses", "maintenance"))]
+    for u in units:
         u_rows.append([u.get("vehicle_name"), _rp(u.get("revenue")), _rp(u.get("operational_expenses")),
                        _rp(u.get("maintenance")), _rp(u.get("profit"))])
     el.append(_grid(u_rows, [44 * mm, 30 * mm, 30 * mm, 28 * mm, 28 * mm], aligns=[1, 2, 3, 4]))
@@ -131,12 +167,43 @@ def finance_report_xlsx(data: dict) -> bytes:
         ws.append([lab, pl.get(key)])
     ws.append([])
     ws.append(["Periode", data.get("period")])
+    ws.append(["Aturan pendapatan", BASIS_LABEL.get(pl.get("basis"))])
+    ws.append(["Keterangan", pl.get("basis_note")])
+    ws.append([])
+    ws.append(["Biaya per kategori", None])
+    for c in pl.get("expense_by_category", []):
+        ws.append([CAT_LABEL.get(c["category"], c["category"]), c["amount"]])
     autosize(ws)
+
+    detail = data.get("detail") or {}
+    wr = wb.create_sheet("Rincian Pendapatan")
+    wr.append(["Tanggal dihitung", "Booking", "Pelanggan", "Jenis", "Nilai", "Berangkat"])
+    head(wr, 6)
+    for r in detail.get("revenue", []):
+        wr.append([r["date"], r.get("code"), r.get("customer_name"), KIND_LABEL.get(r["kind"], r["kind"]), r["amount"], _date(r.get("start_datetime"))])
+    autosize(wr)
+    wc = wb.create_sheet("Rincian Biaya")
+    wc.append(["Tanggal dihitung", "Kategori", "Booking", "Catatan", "Nilai"])
+    head(wc, 5)
+    for r in detail.get("costs", []):
+        wc.append([r["date"], CAT_LABEL.get(r["category"], r["category"]), r.get("code"), r.get("note"), r["amount"]])
+    autosize(wc)
+    if pl.get("bridge"):
+        wh = wb.create_sheet("DP Ditahan")
+        wh.append(["Pos", "Nilai", None, None, None, None])
+        head(wh, 2)
+        for a, v in _bridge_rows(pl):
+            wh.append([a, v])
+        wh.append([])
+        wh.append(["Booking", "DP ditahan", "Pelanggan", "Berangkat", "Total booking", "Keterangan"])
+        for r in detail.get("held", []):
+            wh.append([r.get("code"), r["held"], r.get("customer_name"), _date(r.get("start_datetime")), r["total_amount"], r["reason_label"]])
+        autosize(wh)
 
     ws2 = wb.create_sheet("Per Unit")
     ws2.append(["Armada", "Pendapatan", "Operasional", "Perawatan", "Laba"])
     head(ws2, 5)
-    for u in pl.get("per_unit", []):
+    for u in _unit_rows(pl):
         ws2.append([u.get("vehicle_name"), u.get("revenue"), u.get("operational_expenses"),
                     u.get("maintenance"), u.get("profit")])
     autosize(ws2)

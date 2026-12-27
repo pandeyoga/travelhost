@@ -113,7 +113,10 @@ async def remove_cogs_expense(db, subcharter):
     exp_id = subcharter.get("expense_id")
     if not exp_id:
         return
-    exp = await db.expenses.find_one({"id": exp_id}, {"_id": 0, "trip_id": 1})
+    exp = await db.expenses.find_one({"id": exp_id}, {"_id": 0, "trip_id": 1, "expense_date": 1, "created_at": 1})
+    if exp:
+        from services.finance_controls import assert_open
+        await assert_open(db, exp.get("expense_date") or exp.get("created_at"), "Biaya sewa mitra")
     await db.expenses.delete_one({"id": exp_id})
     if exp and exp.get("trip_id"):
         await recompute_trip_profit(db, exp["trip_id"])

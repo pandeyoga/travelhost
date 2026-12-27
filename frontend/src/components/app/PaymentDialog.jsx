@@ -11,6 +11,8 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { PaymentPill } from "@/components/shared/StatusPill";
 import { useAuth } from "@/context/AuthContext";
 import { dpShortfall } from "@/lib/bookingRules";
+import { todayWib } from "@/lib/financeLabels";
+import PaymentDateDialog from "@/components/app/finance/PaymentDateDialog";
 import { formatCurrency, formatDateTime } from "@/utils/formatters";
 
 const METHODS = [{ v: "transfer", l: "Transfer" }, { v: "cash", l: "Tunai" }, { v: "qris", l: "QRIS" }];
@@ -33,6 +35,9 @@ export default function PaymentDialog({ open, onOpenChange, booking, onSaved }) 
   const [withholdingRef, setWithholdingRef] = useState("");
   const [payments, setPayments] = useState([]);
   const [saving, setSaving] = useState(false);
+  const [paidOn, setPaidOn] = useState(todayWib);
+  const [acceptOver, setAcceptOver] = useState(false);
+  const [dateTarget, setDateTarget] = useState(null);
   const [adj, setAdj] = useState({ open: false, label: "", amount: "", reason: "" });
 
   // L-06: booking batal → hanya sisa denda pembatalan (dari baris piutang `fee_outstanding`).
@@ -45,6 +50,8 @@ export default function PaymentDialog({ open, onOpenChange, booking, onSaved }) 
   const dpAmount = Number(booking?.dp_amount || 0);
   const dpShort = Math.min(dpShortfall(booking), remaining);
   const dpOpen = remaining > 0 && dpAmount > 0 && (booking?.status === "hold" || dpShort > 0);
+  // Lebih bayar: kelebihannya menjadi titipan pelanggan, tetapi hanya bila dikonfirmasi (cegah salah ketik).
+  const over = !penaltyMode && type !== "pph23" ? Math.max((Number(amount) || 0) - remaining, 0) : 0;
 
   const loadPayments = () => {
     if (!booking?.id) return;
@@ -56,6 +63,7 @@ export default function PaymentDialog({ open, onOpenChange, booking, onSaved }) 
   useEffect(() => {
     if (!open || !booking?.id) return;
     setAmount(""); setType(penaltyMode ? "penalty" : dpOpen ? "dp" : "settlement"); setMethod("transfer");
+    setPaidOn(todayWib()); setAcceptOver(false);
     setWithholdingRef(""); setAdj({ open: false, label: "", amount: "", reason: "" });
     loadPayments();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -65,7 +73,7 @@ export default function PaymentDialog({ open, onOpenChange, booking, onSaved }) 
     const amt = Number(amount);
     if (!amt || amt <= 0) { toast.error("Nominal pembayaran tidak valid"); return; }
     if (type === "pph23" && !withholdingRef.trim()) { toast.error("Isi nomor bukti potong PPh 23"); return; }
-    const intent = [booking.id, amt, type, method, withholdingRef.trim()].join("|");
+    const intent = [booking.id, amt, type, method, withholdingRef.trim(), paidOn].join("|");
     const key = INTENT_KEYS.get(intent) || newKey(booking.id);
     INTENT_KEYS.set(intent, key);
     setSaving(true);
@@ -73,9 +81,10 @@ export default function PaymentDialog({ open, onOpenChange, booking, onSaved }) 
       await apiClient.post("/payments", {
         booking_id: booking.id, amount: amt, type, method, idempotency_key: key,
         withholding_ref: type === "pph23" ? withholdingRef.trim() : undefined,
+        paid_at: paidOn, accept_overpay: over > 0 && acceptOver ? true : undefined,
       });
       INTENT_KEYS.delete(intent);
-      toast.success("Pembayaran tercatat");
+      toast.success(over > 0 ? `Pembayaran tercatat. ${formatCurrency(over)} menjadi titipan pelanggan` : "Pembayaran tercatat");
       onOpenChange(false);
       onSaved && onSaved();
     } catch (e) {
@@ -158,6 +167,9 @@ export default function PaymentDialog({ open, onOpenChange, booking, onSaved }) 
                   </span>
                   <span className="flex items-center gap-2">
                     <span className="font-semibold tabular-nums text-[#1C1C1E]">{formatCurrency(p.amount)}</span>
+                    {isOwner && Number(p.amount) > 0 && !p.reversed_by && !["refund", "reversal"].includes(p.type) && !p.group_payment_id && !p.credit_id ? (
+                      <button type="button" className="text-[11.5px] font-semibold text-[#007AFF]" onClick={() => setDateTarget(p)} data-testid={`pay-date-${p.id}`}>Tanggal</button>
+                    ) : null}
                     {isOwner && Number(p.amount) > 0 && !p.reversed_by && !["refund", "reversal"].includes(p.type) && !p.group_payment_id ? (
                       <button type="button" className="text-[11.5px] font-semibold text-[#A8221A]" onClick={() => reverse(p)} data-testid={`pay-reverse-${p.id}`}>Balik</button>
                     ) : null}
@@ -194,10 +206,20 @@ export default function PaymentDialog({ open, onOpenChange, booking, onSaved }) 
                 </div>
               </div>
               <div className="space-y-1.5">
+                <Label>{method === "cash" ? "Tanggal diterima" : "Tanggal transfer"}</Label>
+                <Input type="date" max={todayWib()} value={paidOn} onChange={(e) => setPaidOn(e.target.value)} data-testid="pay-date" />
+              </div>
+              <div className="space-y-1.5">
                 <Label>Nominal (Rp)</Label>
                 <Input type="number" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder={String(type === "dp" && dpShort > 0 ? dpShort : remaining)} data-testid="pay-amount" />
                 {type === "pph23" ? (
                   <Input value={withholdingRef} onChange={(e) => setWithholdingRef(e.target.value)} placeholder="Nomor bukti potong PPh 23" data-testid="pay-withholding-ref" />
+                ) : null}
+                {over > 0 ? (
+                  <label className="flex cursor-pointer items-start gap-2 rounded-[10px] bg-[#FFF4E5] px-3 py-2 text-[12.5px] text-[#8C4A00]">
+                    <input type="checkbox" className="mt-0.5" checked={acceptOver} onChange={(e) => setAcceptOver(e.target.checked)} data-testid="pay-accept-overpay" />
+                    <span>Lebih {formatCurrency(over)} dari sisa tagihan. Centang untuk mencatat kelebihannya sebagai titipan pelanggan.</span>
+                  </label>
                 ) : null}
                 <div className="flex flex-wrap gap-x-4 gap-y-1">
                   {dpShort > 0 ? (
@@ -238,11 +260,12 @@ export default function PaymentDialog({ open, onOpenChange, booking, onSaved }) 
         <DialogFooter className="mt-2">
           <button className="secondary-button" onClick={() => onOpenChange(false)} data-testid="pay-cancel">Tutup</button>
           {remaining > 0 ? (
-            <button className="primary-button" disabled={saving} onClick={submit} data-testid="pay-submit">
+            <button className="primary-button" disabled={saving || !paidOn || (over > 0 && !acceptOver)} onClick={submit} data-testid="pay-submit">
               {saving ? <Loader2 size={14} className="animate-spin" /> : null} Catat Pembayaran
             </button>
           ) : null}
         </DialogFooter>
+        <PaymentDateDialog payment={dateTarget} onOpenChange={(v) => !v && setDateTarget(null)} onSaved={() => { loadPayments(); onSaved && onSaved(); }} />
       </DialogContent>
     </Dialog>
   );

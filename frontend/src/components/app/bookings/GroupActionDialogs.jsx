@@ -13,6 +13,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { PAYMENT_METHOD_OPTIONS, paymentMethodLabel } from "@/lib/statusLabels";
+import { todayWib, toWibDate } from "@/lib/financeLabels";
 import { formatCurrency, formatDateTime } from "@/utils/formatters";
 
 const newKey = () => (crypto?.randomUUID?.() || `grp-${Date.now()}-${Math.random()}`);
@@ -269,11 +270,11 @@ export function ReversePaymentDialog({ open, onOpenChange, group, payment, onSav
 // --- Verifikasi bukti transfer pelanggan -----------------------------------------------------------
 // Pratinjau alokasi memakai endpoint yang sama dengan Catat pembayaran grup (tanpa menulis apa pun).
 export function VerifyProofDialog({ open, onOpenChange, group, proof, onSaved }) {
-  const [f, setF] = useState({ amount: "", method: "transfer", note: "" });
+  const [f, setF] = useState({ amount: "", method: "transfer", note: "", date: "" });
   const [preview, setPreview] = useState(null);
   const [saving, setSaving] = useState(false);
   useEffect(() => {
-    if (open) { setF({ amount: String(proof?.amount_claimed || ""), method: "transfer", note: "" }); setPreview(null); }
+    if (open) { setF({ amount: String(proof?.amount_claimed || ""), method: "transfer", note: "", date: toWibDate(proof?.created_at) }); setPreview(null); }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
   const amt = Number(f.amount);
@@ -290,7 +291,7 @@ export function VerifyProofDialog({ open, onOpenChange, group, proof, onSaved })
     setSaving(true);
     try {
       await apiClient.post(`/booking-groups/${group.id}/proofs/${proof.id}/verify`,
-        { amount: amt, method: f.method, ...(f.note.trim() ? { note: f.note.trim() } : {}) });
+        { amount: amt, method: f.method, paid_at: f.date || undefined, ...(f.note.trim() ? { note: f.note.trim() } : {}) });
       toast.success(`Bukti diverifikasi · ${formatCurrency(amt)} dicatat`);
       onOpenChange(false); onSaved();
     } catch (e) { toast.error(errMsg(e, "Verifikasi gagal")); } finally { setSaving(false); }
@@ -319,6 +320,10 @@ export function VerifyProofDialog({ open, onOpenChange, group, proof, onSaved })
               <Label>Metode</Label>
               <MethodSelect value={f.method} onChange={(v) => setF((c) => ({ ...c, method: v }))} testId="gvp-method" />
             </div>
+          </div>
+          <div className="space-y-1.5">
+            <Label>Tanggal transfer</Label>
+            <Input type="date" max={todayWib()} value={f.date} onChange={(e) => setF((c) => ({ ...c, date: e.target.value }))} data-testid="gvp-date" />
           </div>
           <Input value={f.note} onChange={(e) => setF((c) => ({ ...c, note: e.target.value }))} maxLength={400} placeholder="Catatan (opsional)" data-testid="gvp-note" />
           {amt > 0 && claimed > 0 && amt !== claimed ? (

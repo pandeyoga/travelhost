@@ -111,6 +111,7 @@ class ProofVerifyRequest(APIModel):
     amount: Optional[float] = Field(default=None, ge=0)
     method: Optional[str] = Field(default="transfer", max_length=24)
     note: Optional[str] = Field(default="", max_length=400)
+    paid_at: Optional[str] = Field(default=None, max_length=40)  # KU-03: tanggal di bukti transfer
 
 
 class ProofRejectRequest(APIModel):

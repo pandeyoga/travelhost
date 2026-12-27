@@ -21,6 +21,7 @@
 /backend/routers/reports.py             @pandeyoga
 /backend/services/payments_core.py      @pandeyoga
 /backend/services/finance*.py           @pandeyoga
+/backend/services/revenue.py            @pandeyoga
 /backend/services/payroll*.py           @pandeyoga
 /backend/services/driver_fee_ledger.py  @pandeyoga
 /backend/services/subcharter.py         @pandeyoga

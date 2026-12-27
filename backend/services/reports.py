@@ -8,9 +8,8 @@ import re
 from datetime import datetime, timezone
 
 from core_utils import money
-from services.finance import (CASH_DATE_EXPR, CASH_PAYMENTS_BASE, EXPENSE_CATEGORIES, _agg_sum,
-                              accounts_receivable, cash_payments_match)
-from services.geo import business_month, month_range_wib, wib_month_expr
+from services.finance import EXPENSE_CATEGORIES, accounts_receivable
+from services.geo import business_month, month_range_wib
 from services.statuses import BOOKING_STATUSES, TXN_KEY_EXPR
 
 _PERIOD_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
@@ -32,17 +31,6 @@ def _last_months(n: int, end: str = None):
     return list(reversed(keys))
 
 
-async def _maintenance_by_month(db) -> dict:
-    """Biaya perawatan SELESAI per bulan (tanggal selesai) — SSOT finance_automation."""
-    from services.finance_automation import _MAINT_REALIZED, _maint_date, _month
-    out = {}
-    async for m in db.maintenance_records.find(_MAINT_REALIZED, {"_id": 0, "cost": 1, "completed_at": 1,
-                                                                 "created_at": 1, "scheduled_date": 1}):
-        k = _month(_maint_date(m))
-        out[k] = out.get(k, 0.0) + float(m.get("cost", 0) or 0)
-    return out
-
-
 async def summary(db, period=None) -> dict:
     """Ringkasan laporan UNTUK PERIODE `YYYY-MM` (default bulan berjalan).
 
@@ -52,32 +40,18 @@ async def summary(db, period=None) -> dict:
     """
     period = period if period and _PERIOD_RE.match(str(period)) else business_month()
     in_period = month_range_wib(period)  # bulan WIB (E-27)
-    # Totalan via aggregation server-side (tanpa memuat semua dokumen ke memori).
-    # Pemasukan = definisi KAS yang sama dgn Keuangan → Laba-Rugi (tanpa non-kas PPh 23/realokasi,
-    # refund saat ditransfer, tanpa baris `pending`) — dulu Σ semua baris payments sehingga angka beda.
-    revenue_total = await _agg_sum(db, "payments", cash_payments_match(in_period))
-    # Biaya = pengeluaran + perawatan SELESAI (definisi sama dgn Keuangan → Laba-Rugi/pl_full).
-    maint_by_m = await _maintenance_by_month(db)
-    expense_total = await _agg_sum(db, "expenses", {"created_at": in_period}) + maint_by_m.get(period, 0.0)
-    profit_total = money(revenue_total - expense_total)
+    # Pemasukan & biaya = SATU sumber dgn Keuangan → Laba-Rugi (services.revenue, aturan utama).
+    from services import revenue as rev
+    bk = await rev.load(db)
+    income, costs = rev.revenue_rows(bk, bk.basis), rev.cost_rows(bk, bk.basis)
+    rev_by_m, exp_by_m = rev.by_month(income), rev.by_month(costs)
+    revenue_total, expense_total = rev_by_m.get(period, 0), exp_by_m.get(period, 0)
+    profit_total = revenue_total - expense_total
 
     ar = await accounts_receivable(db)
 
-    # Tren 6 bulan yang BERAKHIR di periode terpilih — group by bulan (YYYY-MM) di DB.
+    # Tren 6 bulan yang BERAKHIR di periode terpilih.
     months = _last_months(6, period)
-    rev_rows = await db.payments.aggregate([
-        {"$match": CASH_PAYMENTS_BASE},
-        {"$group": {"_id": wib_month_expr(CASH_DATE_EXPR),
-                    "t": {"$sum": {"$ifNull": ["$amount", 0]}}}},
-    ]).to_list(1000)
-    exp_rows_m = await db.expenses.aggregate([
-        {"$group": {"_id": wib_month_expr({"$ifNull": ["$created_at", ""]}),
-                    "t": {"$sum": {"$ifNull": ["$amount", 0]}}}},
-    ]).to_list(1000)
-    rev_by_m = {r["_id"]: float(r["t"]) for r in rev_rows}
-    exp_by_m = {r["_id"]: float(r["t"]) + maint_by_m.get(r["_id"], 0.0) for r in exp_rows_m}
-    for k, v in maint_by_m.items():
-        exp_by_m.setdefault(k, v)
     revenue_by_month = [
         {"month": k, "revenue": money(rev_by_m.get(k, 0.0)), "expenses": money(exp_by_m.get(k, 0.0)),
          "profit": money(rev_by_m.get(k, 0.0) - exp_by_m.get(k, 0.0))}
@@ -110,14 +84,10 @@ async def summary(db, period=None) -> dict:
     ]
 
     # Breakdown kategori pengeluaran — group by category.
-    cat_rows = await db.expenses.aggregate([
-        {"$match": {"created_at": in_period}},
-        {"$group": {"_id": "$category", "amount": {"$sum": {"$ifNull": ["$amount", 0]}}}},
-    ]).to_list(100)
     cat = {c: 0.0 for c in EXPENSE_CATEGORIES}
-    for r in cat_rows:
-        c = r["_id"] if r["_id"] in cat else "other"
-        cat[c] += float(r["amount"])
+    for r in costs:
+        if r["date"][:7] == period and r["category"] != "perawatan":
+            cat[r["category"] if r["category"] in cat else "other"] += r["amount"]
     expense_by_category = [{"category": c, "amount": money(v)} for c, v in cat.items()]
 
     # Top customer — sort + limit di DB (bukan muat 5000 lalu sort di Python).
@@ -144,8 +114,10 @@ async def summary(db, period=None) -> dict:
         "paid": inv_by.get("paid", 0),
     }
 
+    from services.finance_automation import basis_note
     return {
         "period": period,
+        "basis": bk.basis, "basis_note": basis_note(bk, bk.basis),
         "revenue_total": money(revenue_total),
         "expense_total": money(expense_total),
         "profit_total": profit_total,

@@ -154,6 +154,17 @@ async def build_accrual(db, driver: dict, period_type: str, start: str, end: str
     return compute_totals(payout)
 
 
+async def _payroll_date(db, period_end) -> str:
+    """KU-05: gaji = biaya bulan yang dikerjakan (akhir periode), bukan bulan disetujui. Periode belum berakhir atau
+    bulannya sudah dikunci → tanggal persetujuan."""
+    from services.finance_controls import get_controls, noon_wib
+    from services.geo import business_date
+    end = business_date(period_end)
+    if not end or end >= business_date() or end.isoformat()[:7] <= (await get_controls(db))["books_closed_through"]:
+        return now_iso()
+    return noon_wib(end)
+
+
 async def create_payout_expense(db, payout: dict):
     """Buat expense akrual (kategori gaji_driver) saat payout disetujui. Return expense_id | None.
     Idempoten per payout (L-72/R4-13: dipanggil ulang untuk melengkapi approve yang terputus)."""
@@ -170,7 +181,7 @@ async def create_payout_expense(db, payout: dict):
         "note": f"Payroll {payout.get('driver_name')} · {payout.get('period_start')}—{payout.get('period_end')}",
         "payout_id": payout["id"], "driver_id": payout.get("driver_id"),
         "paid": False, "paid_at": None,
-        "created_at": now_iso(),
+        "expense_date": await _payroll_date(db, payout.get("period_end")), "created_at": now_iso(),
     }
     try:
         await db.expenses.insert_one(exp)

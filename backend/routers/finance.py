@@ -16,12 +16,13 @@ from core_utils import money, new_id, now_iso, safe_doc
 from db import get_db
 from dependencies import require_role, require_section
 from schemas import (ArWriteOff, BillAdjustmentCreate, CashOpeningUpdate, CustomerCreditApply, CustomerCreditRefund,
-                     FinanceControlsUpdate, PaymentReverse)
+                     FinanceControlsUpdate, PaymentDateUpdate, PaymentReverse, PeriodLockUpdate)
 from services.audit import record
 from services.finance import accounts_receivable, profit_loss, refresh_payment_status
 from services import finance_automation as fa
 from services import finance_controls as fc
 from services.finance_export import finance_report_pdf, finance_report_xlsx
+from services.revenue import BASES
 
 router = APIRouter(prefix="/api", tags=["finance"])
 FIN = require_section("finance")
@@ -36,6 +37,12 @@ def _period(period):
     return period or None
 
 
+def _basis(basis):
+    if basis and basis not in BASES:
+        raise HTTPException(status_code=400, detail="basis harus 'settled' (saat lunas), 'cash' (uang diterima), atau 'accrual' (perjalanan selesai)")
+    return basis or None
+
+
 @router.get("/finance/profit-loss")
 async def get_profit_loss(period: str = Query(default=None), user=Depends(FIN)):
     return await profit_loss(get_db(), _period(period))
@@ -48,12 +55,22 @@ async def get_ar(user=Depends(FIN)):
 
 # ----------------------------------------------------------------- E5 Finance Automation
 @router.get("/finance/pl-full")
-async def get_pl_full(period: str = Query(default=None), basis: str = Query(default="cash"), user=Depends(FIN)):
-    """P&L komprehensif: revenue - opex - maintenance, total & per unit (G4).
-    `basis=accrual` → varian akrual (L-22; perlu dikonfirmasi ke konsultan PSAK 115/SAK EP)."""
-    if basis not in ("cash", "accrual"):
-        raise HTTPException(status_code=400, detail="basis harus 'cash' atau 'accrual'")
-    return await fa.pl_full(get_db(), _period(period), basis=basis)
+async def get_pl_full(period: str = Query(default=None), basis: str = Query(default=None), user=Depends(FIN)):
+    """Laba-rugi: total, kategori, per unit. `basis` kosong = aturan utama (pengaturan keuangan); `settled` saat
+    lunas, `cash` saat uang diterima, `accrual` saat perjalanan selesai (L-22; konfirmasi konsultan)."""
+    return await fa.pl_full(get_db(), _period(period), basis=_basis(basis))
+
+
+@router.get("/finance/pl-detail")
+async def get_pl_detail(period: str = Query(default=None), basis: str = Query(default=None), user=Depends(FIN)):
+    """Rincian per booking di balik laba-rugi + daftar DP ditahan (KU-07)."""
+    return safe_doc(await fa.pl_detail(get_db(), _period(period), _basis(basis)))
+
+
+@router.get("/finance/yearly")
+async def get_yearly(year: int = Query(ge=2000, le=2100), basis: str = Query(default=None), user=Depends(FIN)):
+    """Rekap 12 bulan (KU-12)."""
+    return await fa.yearly(get_db(), year, _basis(basis))
 
 
 @router.get("/finance/reconciliation")
@@ -120,6 +137,7 @@ async def ar_write_off_undo(booking_id: str, user=Depends(OWNER)):
     b = await db.bookings.find_one({"id": booking_id, "ar_written_off_at": {"$ne": None}}, {"_id": 0})
     if not b:
         raise HTTPException(status_code=404, detail="Penghapusan piutang tidak ditemukan")
+    await fc.assert_open(db, b.get("ar_written_off_at"), "Penghapusan piutang")
     await db.bookings.update_one({"id": booking_id}, {"$unset": {
         "ar_written_off_at": "", "ar_written_off_by": "", "ar_written_off_amount": "", "ar_write_off_reason": ""}})
     await record(db, actor=user, action="write_off_undo", entity_type="booking", entity_id=booking_id,
@@ -143,6 +161,26 @@ async def put_controls(body: FinanceControlsUpdate, user=Depends(OWNER)):
     await record(db, actor=user, action="update", entity_type="finance_controls", entity_id=fc.CONTROLS_KEY,
                  before=before, after=after, summary="Ubah kontrol keuangan")
     return after
+
+
+@router.put("/finance/period-lock")
+async def put_period_lock(body: PeriodLockUpdate, user=Depends(OWNER)):
+    """KU-08: owner mengunci bulan yang sudah dilaporkan (atau membukanya lagi). Tercatat di audit."""
+    db = get_db()
+    before = await fc.get_controls(db)
+    after = await fc.set_closed_through(db, body.closed_through)
+    await record(db, actor=user, action="update", entity_type="finance_controls", entity_id="period_lock",
+                 before={"books_closed_through": before["books_closed_through"]}, after={"books_closed_through": after["books_closed_through"]},
+                 summary=f"Kunci bulan s.d. {body.closed_through}" if body.closed_through else
+                 f"Buka kunci bulan (sebelumnya s.d. {before['books_closed_through'] or '-'})")
+    return after
+
+
+@router.patch("/finance/payments/{payment_id}/date")
+async def patch_payment_date(payment_id: str, body: PaymentDateUpdate, user=Depends(OWNER)):
+    """KU-03: luruskan tanggal bayar (juga id penerimaan grup). Owner saja, beralasan, tercatat di audit."""
+    from services.payments_core import change_payment_date
+    return await change_payment_date(get_db(), payment_id, body.paid_at, body.reason, user)
 
 
 @router.get("/finance/cash-opening")
@@ -274,8 +312,11 @@ async def reverse_payment(payment_id: str, body: PaymentReverse, user=Depends(OW
         raise HTTPException(status_code=409, detail=(  # L-18: pembalik grup = per PENERIMAAN (semua baris unit + titipan)
             "Pembayaran grup tidak dibalik per unit — balik penerimaannya di halaman grup (Balik penerimaan)"))
     if money(pay.get("credit_amount")) > 0:
-        raise HTTPException(status_code=409, detail=(
-            "Pembayaran ini membawa kredit pelanggan (lebih bayar) — kembalikan kreditnya dulu lewat Kredit pelanggan"))
+        # KU-15: kredit yang SUDAH dikembalikan penuh tidak lagi menghalangi (dulu tetap ditolak selamanya).
+        cr = await db.customer_credits.find_one({"idempotency_key": f"overpay:{payment_id}"}, {"_id": 0, "refunded": 1})
+        if money((cr or {}).get("refunded")) < money(pay["credit_amount"]):
+            raise HTTPException(status_code=409, detail=(
+                "Pembayaran ini membawa kredit pelanggan (lebih bayar) — kembalikan kreditnya dulu lewat Kredit pelanggan"))
     ts = now_iso()
     rev = {"id": new_id("pay"), "booking_id": pay["booking_id"], "amount": -amount, "type": "reversal",
            "method": pay.get("method"), "reverses": payment_id, "note": f"Pembalik: {body.reason.strip()}",
@@ -429,8 +470,8 @@ async def refund_customer_credit(credit_id: str, body: CustomerCreditRefund, use
 
 @router.get("/finance/export")
 async def export_finance(format: str = Query(default="excel"), period: str = Query(default=None),
-                         user=Depends(FIN)):
-    data = await fa.assemble_finance_report(get_db(), _period(period))
+                         basis: str = Query(default=None), user=Depends(FIN)):
+    data = await fa.assemble_finance_report(get_db(), _period(period), _basis(basis))
     label = data.get("period", "")
     if format == "pdf":
         blob = finance_report_pdf(data)
@@ -445,16 +486,18 @@ async def export_finance(format: str = Query(default="excel"), period: str = Que
 
 
 @router.get("/finance/summary")
-async def get_summary(period: str = Query(default=None), user=Depends(FIN)):
+async def get_summary(period: str = Query(default=None), basis: str = Query(default=None), user=Depends(FIN)):
     db = get_db()
     # KPI header = angka Laba-Rugi yang SAMA (pl_full: opex + perawatan selesai). Dulu header
     # memakai profit_loss tanpa perawatan → dua "Laba Bersih" berbeda di satu halaman.
-    pl = await fa.pl_full(db, _period(period))
+    pl = await fa.pl_full(db, _period(period), _basis(basis))
     ar = await accounts_receivable(db)
     invoices_total = await db.invoices.count_documents({"status": {"$ne": "void"}})
     invoices_unpaid = await db.invoices.count_documents({"status": {"$nin": ["paid", "void"]}})
     return {
         "period": pl["period"],
+        "basis": pl["basis"], "main_basis": pl["main_basis"], "basis_note": pl["basis_note"],
+        "held": (pl.get("bridge") or {}).get("closing"), "cash_received": pl["cash_received"],
         "revenue": pl["revenue"],
         "expenses": pl["total_cost"],
         "profit": pl["profit"],

@@ -21,6 +21,7 @@ from services import pdf_layout as pl
 from services.audit import record
 from services.availability import named_lock
 from services.exporter import invoice_xlsx
+from services.geo import month_range_wib
 
 router = APIRouter(prefix="/api", tags=["invoices"])
 FIN = require_section("finance")
@@ -40,8 +41,11 @@ def _with_next(inv: dict) -> dict:
 @router.get("/invoices")
 async def list_invoices(status: str = Query(default=None), kind: str = Query(default=None), booking_id: str = Query(default=None),
                         limit: int = Query(default=300, le=1000), skip: int = Query(default=0, ge=0),
-                        group_id: str = Query(default=None, max_length=40), user=Depends(FIN)):
+                        group_id: str = Query(default=None, max_length=40),
+                        period: str = Query(default=None, pattern=r"^\d{4}-(0[1-9]|1[0-2])$"), user=Depends(FIN)):
     query = {"archived": {"$ne": True}}  # invoice terhapus = arsip (E-13), tak tampil di daftar
+    if period:  # KU-07: daftar mengikuti bulan yang dipilih (tanggal dibuat)
+        query["created_at"] = month_range_wib(period)
     if group_id:  # H-07: invoice grup (scope=group) milik satu grup multi-unit
         query["group_id"] = group_id
     if status:
@@ -399,6 +403,7 @@ async def get_invoice(invoice_id: str, user=Depends(FIN)):
 # ------------------------------------------------------------------ kwitansi (receipt)
 @router.get("/receipts")
 async def list_receipts(booking_id: str = Query(default=None), only_issued: bool = Query(default=False),
+                        period: str = Query(default=None, pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
                         limit: int = Query(default=300, le=1000), user=Depends(FIN)):
     """Daftar pembayaran + status kwitansinya (receipt_no terisi = sudah terbit)."""
     db = get_db()
@@ -407,6 +412,8 @@ async def list_receipts(booking_id: str = Query(default=None), only_issued: bool
     # → diganti baris penerimaan grup di bawah (dulu tampil per unit dgn tombol Terbitkan yang selalu 409).
     q = {"amount": {"$gt": 0}, "cash_effect": {"$nin": [False, "none", "out"]}, "apply_state": {"$ne": "pending"},
          "group_payment_id": {"$in": [None, ""]}}
+    if period:  # KU-07: menurut tanggal transfer
+        q["paid_at"] = month_range_wib(period)
     if booking_id:
         q["booking_id"] = booking_id
     if only_issued:
@@ -418,7 +425,7 @@ async def list_receipts(booking_id: str = Query(default=None), only_issued: bool
         b = codes.get(r.get("booking_id")) or {}
         r.update({"booking_code": b.get("code"), "customer_name": b.get("customer_name"), "vehicle_name": b.get("vehicle_name"),
                   "scope": "booking", "reversed": bool(r.get("reversed_by"))})
-    gq = {"kind": "receipt", "state": "applied", "amount": {"$gt": 0}}
+    gq = {"kind": "receipt", "state": "applied", "amount": {"$gt": 0}, **({"paid_at": q["paid_at"]} if period else {})}
     if booking_id:
         bk = await db.bookings.find_one({"id": booking_id}, {"_id": 0, "group_id": 1}) or {}
         gq["group_id"] = bk.get("group_id") or "__none__"

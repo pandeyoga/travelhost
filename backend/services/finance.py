@@ -74,7 +74,18 @@ async def refresh_payment_status(db, booking_id: str):
 
 # === Phase 5: agregasi keuangan (profit-loss, AR, invoice numbering) ===
 
-EXPENSE_CATEGORIES = ("bbm", "tol", "uang_jalan", "gaji_driver", "sewa_mitra", "other")
+# KU-09: biaya kantor punya kategori sendiri (dulu semuanya "Lainnya"). Kunci baru cukup ditambah di sini + label
+# di finance_export.CAT_LABEL dan frontend/src/lib/financeLabels.js.
+EXPENSE_CATEGORIES = ("bbm", "tol", "uang_jalan", "gaji_driver", "sewa_mitra", "gaji_staf", "sewa_kantor",
+                      "listrik_internet", "iklan", "pajak", "other")
+
+# KU-03: tanggal biaya terjadi (`expense_date`); baris lama tanpa field itu memakai tanggal input.
+EXPENSE_DATE_EXPR = {"$ifNull": ["$expense_date", {"$ifNull": ["$created_at", ""]}]}
+
+
+def expense_date_match(period: str) -> dict:
+    rng = month_range_wib(period)
+    return {"$expr": {"$and": [{"$gte": [EXPENSE_DATE_EXPR, rng["$gte"]]}, {"$lt": [EXPENSE_DATE_EXPR, rng["$lt"]]}]}}
 
 
 async def sum_expenses(db, query=None) -> float:
@@ -104,7 +115,7 @@ async def profit_loss(db, period=None) -> dict:
 
     # Pengeluaran periode + breakdown kategori — via aggregation ($group), bukan scan penuh.
     exp_rows = await db.expenses.aggregate([
-        {"$match": {"created_at": month_range_wib(period)}},
+        {"$match": expense_date_match(period)},
         {"$group": {"_id": "$category", "amount": {"$sum": {"$ifNull": ["$amount", 0]}}}},
     ]).to_list(100)
     expense_total = sum(float(r["amount"]) for r in exp_rows)

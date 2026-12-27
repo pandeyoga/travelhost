@@ -123,6 +123,11 @@ def test_fleet_roi_and_driver_performance_ignore_cancelled_trips():
         return round(v.get("revenue") or 0), round(p.get("revenue") or 0)
     before = rev(*_run(go))  # trip lain hari ini (data uji/E2E) ikut terhitung → bandingkan selisih, bukan angka mutlak
     now = _now()
+    # KU-04: pendapatan armada berasal dari BOOKING unit itu (lunas hari ini), bukan dari kolom trip.
+    db.bookings.insert_one(_bk(tag, status="completed", vehicle_id=veh["id"], total_amount=1000000, paid_amount=1000000,
+                               start_datetime=now, end_datetime=now))
+    db.payments.insert_one({"id": f"pay_{tag}", "booking_id": f"bk_{tag}", "amount": 1000000, "type": "settlement",
+                            "cash_effect": "in", "paid_at": now})
     db.trips.insert_many([
         {"id": f"trp_{tag}a", "booking_id": f"bk_{tag}", "vehicle_id": veh["id"], "driver_id": drv["id"],
          "status": "completed", "revenue": 1000000, "created_at": now},
@@ -293,8 +298,8 @@ def test_accrual_pl_recognizes_completed_bookings_and_defers_deposits():
         assert acc["deferred_revenue"] >= 900000
         assert requests.get(f"{API}/finance/pl-full?basis=xyz", headers=owner, timeout=20).status_code == 400
         assert requests.get(f"{API}/finance/pl-full?period=2026-13", headers=owner, timeout=20).status_code == 400
-        cash = requests.get(f"{API}/finance/pl-full", headers=owner, timeout=30).json()
-        assert cash["basis"] == "cash"
+        assert requests.get(f"{API}/finance/pl-full", headers=owner, timeout=30).json()["basis"] == "settled"  # bawaan
+        assert requests.get(f"{API}/finance/pl-full?basis=cash", headers=owner, timeout=30).json()["basis"] == "cash"
     finally:
         _clean(db, f"bk_{tag}a", f"bk_{tag}b")
 
